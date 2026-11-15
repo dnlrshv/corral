@@ -17,6 +17,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Optional structured outputs for `anthropic-sdk` seats (`options.structured_output`), plus `options.effort`; replies are rendered back into the existing text contracts.
 - `corral instructions lint`: deterministic checks for agent instruction files (caps emphasis without a reason, repeated exclamation emphasis, retired model IDs, thinking scaffolds, numeric word caps, history narratives, migration-relative phrasing, grader vocabulary, dead paths, dead make/package-script targets, skill trigger-description bloat), with suppression comments, JSON output and the `instructions-lint` pre-commit hook.
 - `corral instructions sync`: repo-scope managed pointer blocks, digest-based edit protection, check/dry-run reports, and byte-preserving atomic writes. The command is opt-in.
+- Repo instruction sync mirrors skills byte for byte with executable bits, provenance-based drift protection, optional relative symlinks, and explicit pruning of owned extras and orphans.
 
 ### Fixed
 

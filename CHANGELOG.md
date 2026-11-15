@@ -13,6 +13,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Optional `corral quota serve` and `collect --push` for sharing quota observations and refusals across hosts, with pool-scoped writer tokens, authenticated reads, and a collector freshness endpoint.
 - Opt-in pooled mode (`mode: pooled`, per-repository exceptions) and `corral quota run`, which delegates one task to the pool the engine picks: launch commands from trusted user configuration only, atomic per-host reservations, a per-worktree lock, pool-local cooldowns after early quota refusals, and retries only with `--replay-safe`.
 - `preflight.effort` config key and `corral preflight --effort`. `null` omits the parameter for models that reject it.
+- Seat status `incomplete` for refusals and output-limit stops; per-seat `options.max_tokens`.
 
 ### Fixed
 
@@ -28,6 +29,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - The default preflight model is `claude-haiku-5-5` (was `claude-haiku-4-5-20251001`), sent with `effort: low`.
 - Retro prompts ask for one plain rule sentence with its reason and no longer describe scoring; prompts state the configured evidence floor.
 - Proposal rule lines render as `- <statement>`; `modality` is kept in the registry only.
+- `retro.max_tokens` defaults to 16000 and now also bounds verifier calls (previously fixed at 1000); `retro.verification_timeout_s` and `retro.drafting_timeout_s` default to 900.
 
 ### Consumer action
 
@@ -36,6 +38,8 @@ Every release section must include a `### Consumer action` subsection, even when
 - Upgrade the `anthropic` package in environments that install `corral[preflight]`. A `preflight.model` override must name a model that supports structured outputs. Code that imported the internal preflight retry module or YAML parser must switch to `corral.preflight.contract`.
 - To keep Claude Haiku 4.5, set `preflight.model: claude-haiku-4-5-20251001` and `preflight.effort: null`, because that model rejects the effort parameter. Briefs on the new default can end with `fallback_reason: llm_refused` when a safety classifier declines; the brief then falls back as it does when the model is unavailable.
 - Existing `- **MUST** ...` lines from earlier proposals stay until edited; rewrite them by hand if wanted. Registry entries need no change.
+- Endpoints that cap output below 16000 tokens: set `options.max_tokens` on those seats, or set `retro.max_tokens`.
+- Code that switches on `SeatStatus` values must handle `incomplete`.
 
 ## [0.2.1] - 2026-09-28
 

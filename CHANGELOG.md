@@ -16,6 +16,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Seat status `incomplete` for refusals and output-limit stops; per-seat `options.max_tokens`.
 - Optional structured outputs for `anthropic-sdk` seats (`options.structured_output`), plus `options.effort`; replies are rendered back into the existing text contracts.
 - `corral instructions lint`: instruction discovery, suppression comments, text and JSON reports, and deterministic repeated-emphasis and retired-model checks.
+- Instruction lint checks unreasoned emphasis, thinking scaffolds, word caps, historical and migration-relative wording, grader vocabulary, and reasons in generated rules; registered governance anchors are exempt from checks that would edit their wording.
 
 ### Fixed
 

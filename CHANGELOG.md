@@ -19,6 +19,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - `corral instructions sync`: repo-scope managed pointer blocks, digest-based edit protection, check/dry-run reports, and byte-preserving atomic writes. The command is opt-in.
 - Repo instruction sync mirrors skills byte for byte with executable bits, provenance-based drift protection, optional relative symlinks, and explicit pruning of owned extras and orphans.
 - A rules layer (`corral.rules`) with packaged defaults, repository rules, an external personal overlay, and `corral rules show`.
+- Typed executor briefs (`corral-executor-brief-v1`) with contract validation, submit/steer/continue plumbing, `--brief FILE`, and `corral executor-brief check`.
 
 ### Fixed
 

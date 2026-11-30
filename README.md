@@ -1,10 +1,33 @@
 # corral
 
-**corral is repository infrastructure for teams operating fleets of coding agents on a shared codebase.** It gives Claude, Codex, Qwen, and other agents a common map of the code, explicit high-risk surfaces, task briefs, durable gotchas, and an evidence-governed way to improve instructions. It was extracted from a production trading system operated day-to-day by a fleet of Claude/Codex/Qwen agents; the source deployment's telemetry covers 10,000+ agent sessions across 6+ months.
+I run a production trading system that is maintained mostly by AI coding agents: Claude,
+Codex and Qwen working in parallel on one repository, more than 10,000 agent sessions over six
+months. Most of the problems I ran into were not about model quality. They were the problems
+any growing team has. Agents loaded half the repository to change one line. They edited risky
+code without knowing it was risky. They repeated a mistake another agent had already fixed the
+week before. And the instructions grew by accretion until nobody could tell which rule
+mattered.
 
-## Why
+corral is what I built to deal with that, extracted from that system so other teams can use
+it. It gives every agent a map of the code, marks the areas where a change needs extra care,
+hands each task a short brief instead of the whole repository, remembers past mistakes, and
+lets the instructions improve only when there is evidence for a change and a human approves it.
 
-corral is designed around four mechanisms:
+```mermaid
+flowchart LR
+  T[task] --> P[preflight brief<br/>code map · surfaces · gotchas]
+  P --> A[agent works]
+  A --> H[surface checks<br/>edit · commit · CI]
+  H --> M[merge]
+  M --> TL[telemetry]
+  TL --> R[weekly retrospective<br/>verified by another model]
+  R --> G[proposed instruction change<br/>human review]
+  G --> P
+```
+
+## How it works
+
+It rests on four mechanisms:
 
 1. **Code map → agents load briefs, not repo dumps.** Deterministic symbol, import, call, SQL, file, configuration, and pipeline-manifest edges form a queryable graph. Impact and lineage queries bound what an agent needs to load for a task.
 2. **Surface guardrails → high-risk edits are visible.** A repository-owned `surfaces.yaml` marks sensitive paths and validation obligations. Editor reminders, staged-change hooks, and CI checks flag matching edits at edit, commit, and merge time.

@@ -1,17 +1,21 @@
 # corral
 
-I run a production trading system that is maintained mostly by AI coding agents: Claude,
-Codex and Qwen working in parallel on one repository, more than 10,000 agent sessions over six
-months. Most of the problems I ran into were not about model quality. They were the problems
-any growing team has. Agents loaded half the repository to change one line. They edited risky
+I lead product development at [Qubera](https://qubera.ch), a private-market intelligence
+platform for LPs, and most of its code is written by AI coding agents working in parallel on
+one repository. I use the same approach on a market-analysis and
+signals system of my own, which has run more than 10,000 agent sessions over six months.
+
+The hard part was never getting an agent to write code. It was what any growing team runs
+into, at agent speed. Agents loaded half the repository to change one line. They edited risky
 code without knowing it was risky. They repeated a mistake another agent had already fixed the
 week before. And the instructions grew by accretion until nobody could tell which rule
-mattered.
+mattered. On a personal project that is an annoyance; in a product with real customers, every
+change has to be safe to ship.
 
-corral is what I built to deal with that, extracted from that system so other teams can use
-it. It gives every agent a map of the code, marks the areas where a change needs extra care,
-hands each task a short brief instead of the whole repository, remembers past mistakes, and
-lets the instructions improve only when there is evidence for a change and a human approves it.
+corral is the framework I built to deal with that. It gives every agent a map of the code,
+marks the areas where a change needs extra care, hands each task a short brief instead of the
+whole repository, remembers past mistakes, and lets the instructions improve only when there is
+evidence for a change and a human approves it.
 
 ```mermaid
 flowchart LR

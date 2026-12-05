@@ -1,0 +1,170 @@
+import json
+from datetime import datetime, timedelta
+
+import pytest
+
+from corral.cli import main
+from corral.execution.store import Store
+from corral.quota import cli
+from corral.quota.collectors import transport
+from corral.quota.schema import UTC
+from corral.quota.store import QuotaStore
+
+NOW = datetime(2026, 12, 5, 21, tzinfo=UTC)
+RESET = "2026-12-05T23:10:00Z"
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "corral.yaml").write_text("quota_file: overlays/registry.yaml\n")
+    overlay = repo / "overlays"
+    overlay.mkdir()
+    document = {
+        "schema_version": 1, "accounts": {"acct-a": {"home_contexts": ["ctx-1"]}},
+        "pools": {"pool-a": {
+            "account": "acct-a", "kind": "subscription", "profile_pools": ["profile-a"],
+            "constraints": ["acct-a:5h", "acct-a:weekly"], "collector": {"type": "manual"},
+        }},
+    }
+
+    def write(data=document):
+        (overlay / "registry.yaml").write_text(json.dumps(data))
+
+    write()
+    child = repo / "child"
+    child.mkdir()
+    monkeypatch.chdir(child)
+    return repo, tmp_path / "state/corral/controller.sqlite", document, write
+
+
+def test_record_refusal_and_snapshot_local_store(project, capsys):
+    _, db, _, _ = project
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "41", "--resets-at", RESET]) == 0
+    assert main(["quota", "refusal", "pool-a", "--constraint", "acct-a:weekly", "--until", RESET]) == 0
+    assert main(["quota", "snapshot", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "schema_version": 1, "as_of": "2026-12-05T21:00:00Z", "pools": [{
+            "schema_version": 1, "observed_at": "2026-12-05T21:00:00Z", "collector": "manual",
+            "pool": "pool-a", "kind": "subscription", "confidence": "live", "diagnostic": None,
+            "constraints": [{
+                "id": "acct-a:5h", "pct_used": 41, "resets_at": RESET, "window_minutes": 300,
+            }],
+            "balance": None, "age_seconds": 0, "effective_confidence": "live",
+        }],
+    }
+    store = QuotaStore(Store(db))
+    assert len(store.history("pool-a")) == 1
+    assert store.refusals("pool-a") == [{
+        "schema_version": 1, "observed_at": "2026-12-05T21:00:00Z", "pool": "pool-a",
+        "constraint": "acct-a:weekly", "until": RESET,
+    }]
+    assert main(["quota", "snapshot"]) == 0
+    assert "41% used" in capsys.readouterr().out
+
+
+def test_snapshot_confidence_uses_config_and_fixed_time(project, monkeypatch, capsys):
+    _, _, data, write = project
+    write(data | {"engine": {
+        "cached_after_minutes": 1, "stale_after_minutes": 2, "stale_label_after_minutes": 3,
+        "unknown_after_hours": 0.1, "unvalidated": {"arbitrary": True},
+    }})
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "100", "--resets-at", RESET]) == 0
+    for minutes, label in [(0, "live"), (1, "cached"), (2, "estimated"), (3, "stale"), (6, "unknown")]:
+        monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=minutes))
+        assert main(["quota", "snapshot", "--json"]) == 0
+        row, = json.loads(capsys.readouterr().out)["pools"]
+        assert row["confidence"] == "live"
+        assert row["effective_confidence"] == label
+        assert row["age_seconds"] == minutes * 60
+        assert row["constraints"][0]["pct_used"] == 100
+        assert "provider_exhausted" not in row["constraints"][0]
+        assert "blocked_until" not in row
+
+
+def test_record_is_partial_and_latest_is_not_merged(project, monkeypatch, capsys):
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "10", "--resets-at", RESET]) == 0
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=1))
+    assert main(["quota", "record", "pool-a", "acct-a:weekly", "20", "--resets-at", RESET]) == 0
+    assert main(["quota", "snapshot", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["pools"]
+    assert [constraint["id"] for constraint in row["constraints"]] == ["acct-a:weekly"]
+
+
+def test_record_aliases_do_not_get_reinterpreted_as_subcommands(project):
+    _, _, data, write = project
+    data["pools"]["codemap"] = {**data["pools"].pop("pool-a"), "constraints": ["query"]}
+    write()
+    assert main(["quota", "record", "codemap", "query", "10", "--resets-at", RESET]) == 0
+
+
+@pytest.mark.parametrize("args", [
+    ["record", "pool-a", "acct-a:missing", "4", "--resets-at", RESET],
+    ["record", "pool-a", "acct-a:5h", "120", "--resets-at", RESET],
+    ["record", "pool-a", "acct-a:5h", "40", "--resets-at", "not an ISO timestamp"],
+    ["refusal", "pool-a", "--constraint", "acct-a:5h", "--until", "not ISO"],
+    ["snapshot", "--state", "/dev/null"],
+    ["collect", "--only", "not-configured"],
+])
+def test_cli_invalid_usage_is_clean(project, capsys, args):
+    assert main(["quota", *args]) == 1
+    captured = capsys.readouterr()
+    assert "quota:" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_check_is_local_only_and_reports_readiness(project, monkeypatch, capsys):
+    _, db, data, write = project
+    data["pools"]["pool-a"]["collector"] = {"type": "command", "argv": ["fixture"]}
+    write()
+    monkeypatch.setattr(transport.shutil, "which", lambda *_a, **_k: "/tmp/fixture")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("check made a quota call")
+
+    monkeypatch.setattr(transport.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(transport, "build_opener", forbidden)
+    assert main(["quota", "check"]) == 0
+    assert capsys.readouterr().out == "pool-a ok\n"
+    assert not db.exists()
+    monkeypatch.setattr(transport.shutil, "which", lambda *_a, **_k: None)
+    assert main(["quota", "check"]) == 1
+    assert capsys.readouterr().out == "pool-a unavailable\n"
+    assert not db.exists()
+
+
+def test_cli_collect_only_writes_to_explicit_state(project, monkeypatch, capsys, tmp_path):
+    repo, db, data, write = project
+    data["pools"]["pool-a"]["collector"] = {
+        "type": "alibaba_token_plan", "name": "reader-a", "binary": "./fixture", "home": ".",
+    }
+    data["pools"]["pool-b"] = {
+        **data["pools"]["pool-a"], "profile_pools": ["profile-b"],
+        "collector": {"type": "command", "argv": ["must-not-run"]},
+    }
+    write()
+    monkeypatch.setattr(transport.shutil, "which", lambda *_a, **_k: "/tmp/fixture")
+
+    def output(argv, _env, _timeout):
+        assert argv[1:] == ["usage", "token-plan", "--output", "json"]
+        return b'{"hasQuotaData":true,"per5HourPercentage":0.5,"per5HourResetTime":1796512200000}'
+
+    monkeypatch.setattr(transport, "local_output", output)
+    state = tmp_path / "explicit"
+    assert main(["quota", "--config", str(repo / "corral.yaml"), "--state", str(state),
+                 "collect", "--only", "reader-a"]) == 0
+    assert capsys.readouterr().out.strip() == "pool-a live ok"
+    assert not db.exists()
+    latest = QuotaStore(Store(state / "controller.sqlite")).latest_per_pool()
+    assert list(latest) == ["pool-a"]
+    assert latest["pool-a"]["constraints"][0]["pct_used"] == 50
+
+
+def test_cli_aggregator_not_available_without_loading_config(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["quota", "collect", "--push"]) == 1
+    assert "aggregator not available until M3" in capsys.readouterr().err

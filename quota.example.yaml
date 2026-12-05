@@ -1,0 +1,43 @@
+# Copy to your own quota.yaml and configure the collector sources locally.
+# Account, pool, profile-pool, and context names below are fictional.
+schema_version: 1
+default_context: ctx-1
+contexts:
+  repositories:
+    example-org/example-repo: ctx-1
+accounts:
+  acct-a: {home_contexts: [ctx-1]}
+  acct-b: {home_contexts: [ctx-1]}
+  acct-c: {home_contexts: [ctx-1]}
+pools:
+  pool-a:
+    account: acct-a
+    kind: subscription
+    profile_pools: [profile-a]
+    constraints: [acct-a:5h, acct-a:weekly]
+    collector: {type: manual}
+  pool-b:
+    account: acct-a
+    kind: subscription
+    profile_pools: [profile-b]
+    constraints: [acct-a:weekly]  # Deliberately shares the account's weekly limit.
+    collector: {type: manual}
+  pool-c:
+    account: acct-b
+    kind: subscription
+    profile_pools: [profile-c]
+    constraints: [acct-b:5h, acct-b:weekly, acct-b:monthly]
+    collector:
+      type: alibaba-token-plan
+      binary: /example/bin/quota-cli
+      home: ~/.example-cli-home
+  pool-d:
+    account: acct-c
+    kind: metered
+    profile_pools: [profile-d]
+    collector: {type: metered-balance, adapter: deepseek, auth_env: EXAMPLE_QUOTA_AUTH}
+engine:
+  cached_after_minutes: 5
+  stale_after_minutes: 30       # Label becomes estimated; M1 does not extrapolate.
+  stale_label_after_minutes: 120
+  unknown_after_hours: 48

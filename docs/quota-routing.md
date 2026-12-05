@@ -449,8 +449,8 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
    - Expected: borrowing weight `= S_ref·(7.1 − 1.2)·a_5h ≈ 5.9·S_ref`. Against one personal
      home pool at pace (`m' = 1`, share 0.9), the org pool's raw target is ≈ 0.85 on the first
      tick, so most personal work moves there until its pace ratio falls towards 1.2.
-   - Two days before reset with 60% left and home burn `0.4 %/h`: `m_home = 3.1` (`m' ≈ 3.0`),
-     borrowing weight ≈ `1.8·S_ref`, raw target ≈ 0.64.
+   - Two days before reset with 60% left and home burn `0.4 %/h`: `m_home = 3.1` (`m' ≈ 2.9`),
+     borrowing weight ≈ `1.7·S_ref`, raw target ≈ 0.63.
    - The same account resetting in 6 days with home burn `0.6 %/h` gives `m_home = 1.04`, so
      the borrowing weight is 0.
    - Queued home work of 20 pct cuts `m_home` before borrowing starts.

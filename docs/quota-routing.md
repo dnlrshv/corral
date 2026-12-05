@@ -1,0 +1,471 @@
+# Quota-aware routing — design spec (draft 2)
+
+Status: draft for discussion. Nothing here is implemented yet. Draft 2 replaces draft 1's
+greedy reset-order allocation with a damped pace controller, after two adversarial review
+rounds.
+
+## 1. Problem
+
+People and teams that run agents across several AI subscriptions (Claude, ChatGPT/Codex,
+Gemini/Antigravity, Qwen token plans, …) and metered APIs (DeepSeek, Kimi, …) waste quota in
+two ways:
+
+- **Expiry waste.** A pool that resets soon still has a large share left. The remainder is lost
+  at reset.
+- **Early exhaustion.** A pool is drawn faster than it can sustain and runs dry days before
+  reset. Its work then spills onto other pools or paid APIs.
+
+Routing today runs on static instructions ("use Qwen for reviews") that go stale as soon as a
+window resets. Motivating case: one week the weekly Codex pool ran out, so reviews moved to a
+Qwen token plan. Codex then reset, but the instruction stayed. Reviews kept drawing on Qwen's
+*monthly* pool while the renewed weekly Codex pool went unused.
+
+## 2. Goals and non-goals
+
+Goals:
+
+1. **Use every subscription pool as close to 100% as possible**, each budgeted to run out just
+   before its reset.
+2. **Relative, not threshold-based.** Work shifts towards pools that are on pace to leave quota
+   unused and away from pools on pace to run dry. Every healthy pool keeps a positive share.
+   There are no fixed floors, reserves or "never below X%" rules.
+3. **Never block the user.** Only a provider-confirmed exhausted window removes a pool, and only
+   until that window resets. Everything else is advice and weighting, and a user can always
+   override it.
+4. **Quality first.** Quota only chooses among profiles already eligible for the task. It never
+   widens eligibility or authorizes a route.
+5. **Secondary accounts.** An account that belongs to another context (for example an
+   organization subscription used for personal work, or the reverse, for any provider) is
+   borrowed mainly for capacity that would otherwise expire unused.
+6. **One engine, two outputs:** an advisory brief for chat orchestrators and opt-in automatic
+   routing for corral's dispatcher.
+7. **Provider-neutral and consumer-neutral.** corral owns the snapshot format, collectors, the
+   engine and a read endpoint. Dashboards and bots are consumers.
+
+Non-goals: billing, a UI, enforcing organization policy, storing credentials, joint
+optimization across a full job queue (v1 is a feedback controller, section 6).
+
+## 3. Concepts
+
+| Term | Meaning |
+| --- | --- |
+| **Account** | One subscription or API account, labelled in the user's overlay (e.g. `acct-a`). Never e-mails or provider ids. |
+| **Pool** | The routable unit: what a profile draws on. Id is free-form, and corral's existing `Profile.quota_pool` values map to pools explicitly in config (no implicit `<account>/<bucket>` parsing). |
+| **Constraint** | One limit with its own reset: `5h`, `weekly`, `monthly` or `credits`. A pool lists every constraint it debits. Two pools can **share** one constraint, for example an account-wide weekly limit debited by two model buckets, so shared headroom is never counted twice. |
+| **Pool kind** | `subscription` (resetting constraints), `metered` (pay per use, optional local monthly spend target), `rate_limit_only`. |
+| **Source** | How observations arrive: a collector, or `manual`. Kept separate from kind. |
+| **Context** | A tag for whose work a task is, e.g. `org` or `personal`. Task tag first, then the repository→context map, then `default_context`. |
+| **Home / borrowing** | Each account lists its home contexts. Work from any other context *borrows* the account. |
+
+## 4. Architecture
+
+```
+collectors (on hosts that hold logins) ──push──► aggregator  (corral quota serve)
+                                                   observation ledger (corral Store)
+                                                   engine (pure function)
+                                                   GET /v1/quota/snapshot | /advice | /healthz
+                                                     ▲            ▲            ▲
+                                       corral dispatcher   chat hooks   dashboards, bots
+```
+
+- **Collectors run where the logins live.** Subscription logins (OAuth sessions, CLI auth)
+  refresh on the user's workstation. Copying them to a server either stops working when the
+  token expires or risks invalidating the workstation login. Each such host runs
+  `corral quota collect --push` on a timer.
+- **The aggregator** is any always-on host. It holds no provider credentials.
+- **Single host works with no setup:** `collect` writes the local Store, and `advise` or
+  `snapshot` read it directly.
+- **Degradation:** observations age `live → cached → estimated → stale → unknown` (6.7).
+  Missing data never blocks.
+
+## 5. Snapshot format (schema v1)
+
+One observation per pool per collection run:
+
+```json
+{
+  "schema_version": 1,
+  "observed_at": "2026-12-05T21:00:00Z",
+  "collector": "codex-app-server",
+  "pool": "pool-b",
+  "kind": "subscription",
+  "confidence": "live",
+  "diagnostic": null,
+  "constraints": [
+    {"id": "acct-b:5h", "pct_used": 41.0, "resets_at": "2026-12-05T23:10:00Z", "window_minutes": 300},
+    {"id": "acct-b:weekly", "pct_used": 12.5, "resets_at": "2026-12-11T08:00:00Z", "window_minutes": 10080,
+     "provider_exhausted": false}
+  ],
+  "balance": null
+}
+```
+
+- `diagnostic` is a typed code (`auth_expired`, `rate_limited`, `parse_error`, `unavailable`,
+  …), never raw provider text. Raw text could leak details into agent prompts and dashboards.
+- `provider_exhausted` is set only when the provider itself says so (6.6).
+- Metered pools use `balance` (`amount`, `currency`, and `mtd_spend` from the provider, never
+  derived from corral's partial usage ledger).
+- Payloads are bounded and strictly validated: unknown keys are rejected, any value that looks
+  like a credential is refused, and `observed_at` must increase monotonically per pool.
+
+The aggregator's snapshot (`GET /v1/quota/snapshot`) returns the latest observation per pool,
+plus the derived fields from section 6: `burn_pct_per_h`, `need_pct_per_h`, `pace_ratio`,
+`projected_left_at_reset_pct`, `exhausts_at`, `blocked_until`, `effective_confidence` and
+`age_seconds`, per constraint and per pool.
+
+## 6. Engine
+
+The engine is a pure function `(observations, refusals, dispatch records, config, now) →
+derived state + weights`. It is deterministic and tested with numeric fixtures (section 11).
+
+### 6.1 Per-constraint quantities
+
+For constraint `c`:
+
+- `R` = remaining fraction (`1 − pct_used/100`).
+- `T` = hours until `resets_at`.
+- `b` = burn rate: total pct/hour from **all** usage. Snapshots see interactive chat use too,
+  and that is what we want to forecast (6.2).
+- `q` = queued work already committed to this constraint, in pct (from the dispatcher's
+  estimated job sizes; 0 when unknown).
+- **Pace ratio** `m = R / (b·T + q)`: remaining quota over projected use until reset. Above 1,
+  the pool is on pace to leave quota unused. Below 1, it is on pace to run dry before reset.
+  With `q = 0` this equals `need / b`, where `need = R / T`.
+- `projected_left = R − b·T − q`. When it is negative, `exhausts_at` is when `R` reaches 0 at
+  burn `b` after the queue.
+
+### 6.2 Burn estimation
+
+- Segment observations by **reset epoch**. Never fit a slope across a reset.
+- Within an epoch, `b` is a robust slope of `pct_used` over the epoch's samples. A fit needs at
+  least 2 samples over at least 30 minutes.
+- **Plateaus** where the constraint (or a constraint it depends on, such as 5h for weekly) was
+  exhausted are excluded. A capped period says nothing about demand.
+- **Prior:** the median unconstrained burn of the last 3 epochs of the same constraint. It is
+  blended with the current-epoch slope by sample weight, so the estimate is sensible right
+  after a reset and converges to live data within a few hours.
+- No token-based calibration and no cross-provider work units. The controller in 6.3 is
+  unit-free: it multiplies each pool's *own* routed share by its *own* pace ratio.
+- **Known limit.** Total burn mixes routable work with interactive and pinned use. The
+  controller can only move *routed* work, so a pool that interactive use alone drains too fast
+  can only be relieved, not fixed. The chat advice (7.3) is how interactive use gets steered.
+
+### 6.3 Pool weights (the pace controller)
+
+For each eligible pool `a`:
+
+1. **Long-term pace.** `m_long = min` over the pool's `weekly` and `monthly` constraints of `m`.
+   The tightest constraint binds. It is passed through a **soft log-clip**,
+   `m' = exp(L·tanh(ln m / L))` with `L = ln 10`. This bounds `m'` to `(0.1, 10)` while keeping
+   the order: a pool at 0.01 still ranks below one at 0.09. A pool with near-zero burn gets
+   `m' → 10`.
+2. **Short-term availability.** `a_5h = clip(R_5h / (b_5h·T_5h + q_5h), 0, 1)`:
+   - It is 1 when `b_5h = 0` and `q_5h = 0`.
+   - It is `a_min` (default 0.05) when `R_5h = 0` without a provider-confirmed block.
+   - It scales the pool's *current* weight only. `m_long` is untouched, so when the 5h window
+     reopens, the pool's full long-term urgency returns at once.
+3. **Base share** `s_a` = the pool's share of recently routed work over a trailing window
+   (default 24 h), counted in estimated job size (6.8), with a **floor only**:
+   `s_a = max(actual_a, s_floor)`, where `s_floor = λ·prior_a` (`λ` = 0.2; prior is uniform, or
+   the overlay's `prior_weight`). The floor keeps unused pools from staying at zero, and it
+   leaves any pool above the floor untouched. So when every pool is exactly on pace (`m' = 1`),
+   the current split is a fixed point.
+4. **Reset-proximity bias (continuous).** When every eligible pool has more capacity than
+   demand, some waste is unavoidable. It should land on the pools that reset **later**, because
+   extra demand can still rescue them. Multiply by `(T_min / T_a)^γ_eff`, where `T_a` is the
+   hours to the pool's binding reset and
+   `γ_eff = γ · clip((min_a m'_a − 1) / 0.25, 0, 1)`. The bias fades in smoothly as the
+   *least* under-used pool moves from on-pace (`m' = 1`) to 25% under-used, so there is no jump
+   when any one pool crosses 1. `γ` defaults to 0.5.
+5. **Raw weight:** `w_a = s_a · m'_a · a_5h · bias_a · pref(role, a)`. Raw targets are
+   `w_a / Σw`.
+6. **Damping:** the published target moves at most a fraction `η` (default 0.5) of the way from
+   the current actual share to the raw target per tick (15 min). Together with the smoothed
+   burn estimate, this keeps the `s·m` feedback from oscillating. This replaces draft 1's
+   hysteresis.
+
+Why this meets the goals:
+
+- Each tick moves work towards pools with expiring headroom and away from pools that are
+  running dry, in proportion to how far each is from its own pace.
+- At equilibrium, every pool sits at the same pace ratio. With the bias, sooner-resetting pools
+  drain fully first.
+- No healthy pool reaches zero, and none needs a fixed floor on its *target* share.
+- Because `s_a` is measured on *actual* routed work, cross-role coupling corrects itself. If UI
+  work is pinned or preferred to one pool, that pool's share rises and its pace ratio falls, so
+  other roles move elsewhere on later ticks. No joint per-role optimization is needed.
+- Role preferences (`pref`) are deliberate multipliers, and they may reverse the quota ranking
+  for a role. That is their purpose, and the feedback keeps the overall pace on target.
+
+### 6.4 Secondary accounts (borrowing)
+
+A home request uses the weight from 6.3. A borrowing request sees only the account's
+**expected surplus**:
+
+- `m_home` = the 6.1 pace ratio over the account's binding long constraint. `b` is the observed
+  total burn, which already includes interactive home use. `q` is queued home work in pct over
+  the same horizon.
+- Borrowing weight: `w_borrow = s_a · max(0, m'_home − 1 − δ) · a_5h · pref`. The uncertainty
+  margin `δ` comes from the spread of the burn estimate (default floor 0.2).
+  - A pool on pace to use everything for home work contributes nothing.
+  - A pool that resets in 10 hours with most of its quota left contributes a lot.
+- In-flight borrowed work across **all** borrowing contexts counts once, as `q` on the shared
+  constraint.
+- There is no fixed delay or reset-hour threshold.
+- **Never block:** if no home pool is eligible or available for the request (every one is
+  blocked, or none is authorized), borrowing pools fall back to their 6.3 home weight. The
+  advice and the decision record carry a `borrowed_without_surplus` warning.
+
+### 6.5 Metered pools (one allocation)
+
+Metered pools never take unpinned work while subscriptions can serve it at pace. They join the
+same normalization:
+
+- `m̄_sub` = the share-weighted mean of `m'·a_5h` over eligible subscription pools.
+- `w_metered = max(actual_metered, (1 − m̄_sub)₊ · Σs_sub) · min(10, 1 / m̄_sub) · price_rank`.
+  - When subscriptions are under pace (`m̄_sub > 1`), metered work shrinks towards 0.
+  - At `m̄_sub = 1`, metered keeps its current share, so a sustainable split such as 60%
+    subscriptions and 40% metered stays put.
+  - When subscriptions are over pace (`m̄_sub < 1`), metered work grows from 0, seeded by the
+    unsustained fraction.
+- When every eligible subscription is blocked, metered pools take the work.
+- `price_rank` orders multiple metered pools (cheapest highest). An off-peak multiplier is
+  deferred to v2.
+- The local monthly spend target is advice. Exceeding it produces a warning, not a block.
+- With no metered pool configured, subscriptions keep their shares, and the advice reports each
+  `exhausts_at`.
+
+All shares are normalized together and sum to 1, so demand is never allocated twice.
+
+### 6.6 Blocking and refusals
+
+A pool is **blocked** only by provider-authoritative evidence:
+
+- A collector observation with `provider_exhausted: true` (or the provider's equivalent).
+- A classified quota refusal recorded by a harness wrapper or the dispatcher
+  (`corral quota refusal <pool> --constraint <id> --until <t>`), with its constraint and expiry.
+  Generic 429s, auth failures and outages are diagnostics, not exhaustion.
+
+A blocked pool returns at `blocked_until`. The engine then refreshes, or treats the pool as
+`unknown` and allows an attempt. A reading of 100% from an `estimated` or `stale` observation
+does not block; it drives `m` and `a_5h` down. On a confirmed refusal, unpinned work that is
+safe to retry moves to the next authorized candidate. An exact pin reports the refusal and the
+alternatives, and never switches silently.
+
+### 6.7 Staleness
+
+- After `stale_after` (default 30 min), a constraint is extrapolated from its burn estimate
+  (`estimated`). It never extrapolates through a reset; past a reset it falls back to the prior.
+- After `unknown_after` (default 48 h), the pool becomes `unknown`: `m' = 1`, `a_5h = 1`,
+  still eligible, and flagged in every output.
+
+### 6.8 Single-task selection (dispatcher)
+
+Weighted deficit scheduling: pick the eligible candidate with the largest
+`target_share − assigned_share`. `assigned_share` counts completed **and in-flight** work by
+estimated job size from the moment of assignment, so a burst of 20 launches spreads instead of
+piling onto one pool. Completions reconcile the estimate. The deficit is rebased on reset or
+eligibility changes. Ties go to the earliest binding reset, then profile id. A zero weight is
+not a block: if every candidate is at zero, the dispatcher still picks one (with the 6.4
+warning when it borrows). Flapping is handled by the damping in 6.3; the dispatcher keeps no
+other hysteresis.
+
+## 7. Outputs
+
+### 7.1 CLI
+
+| Command | Purpose |
+| --- | --- |
+| `corral quota collect [--only <collector>] [--push]` | Run collectors and write to the local Store; optionally push to the aggregator. Run on a timer, every 5–15 min. |
+| `corral quota record <pool> <constraint> <pct_used> --resets-at <t>` | Manual reading. |
+| `corral quota refusal <pool> --constraint <id> --until <t>` | Record a classified provider refusal. |
+| `corral quota snapshot [--json]` | Derived state. |
+| `corral quota advise [--role R] [--repo P \| --context C] [--format text\|json]` | Ranked advice. |
+| `corral quota serve` | Aggregator. |
+| `corral quota check` | Validate config and probe collectors (no model calls). |
+
+### 7.2 HTTP
+
+- `POST /v1/quota/observations` and `POST /v1/quota/refusals`. Each writer token is scoped to
+  the pool ids configured for it.
+- `GET /v1/quota/snapshot`, `GET /v1/quota/advice?role=&context=&repo=&format=`,
+  `GET /v1/quota/healthz` (collector freshness).
+- Binds to loopback by default. Remote use requires an encrypted, authenticated transport (a
+  private overlay network or TLS) and authenticated reads.
+- Standard library only.
+
+### 7.3 Advice brief
+
+The brief is JSON (`as_of`, `expires_at`, `context`, `role`, `ranking[]` with `pool`, `share`,
+`why`, plus `warnings[]` and `blocked[]`), with a text form meant to go straight into an agent's
+context:
+
+```
+Quota advice (21:00, valid until 21:30) for review/personal:
+1. pool-b (Codex): ~70% of work. Weekly resets in 5.5d with 88% left; on pace to leave ~60%.
+2. pool-a (Claude): ~25%. On pace.
+3. pool-c (Qwen): ~5%. Monthly resets in 24d and is running ahead of pace.
+Nothing blocked. Refresh with `corral quota advise` after the valid-until time; never reuse old advice.
+```
+
+`expires_at` is the earliest of the freshness deadline and the next relevant reset or unblock.
+Text advice changes are smoothed for display only; the dispatcher always reads raw targets.
+
+### 7.4 Integration
+
+- **Dispatcher (opt-in quota-routed mode).** The candidate set is built server-side, after host,
+  harness, repository, workspace, route and account authorization. Quota then ranks those
+  candidates and never adds one. The request distinguishes a *fallback default* (quota may
+  override it) from a *pin* (honored as is). Deterministic work is never rerouted. The chosen
+  profile, the pool and the snapshot `as_of` are persisted per attempt, and the request identity
+  stays stable across retries. This is a new admission step in the service, not just an extra
+  argument to `profiles.resolve`.
+- **Chat orchestrators.** A Claude Code hook template (`SessionStart`, plus a
+  `UserPromptSubmit` that injects only when the advice changed or expired). Instruction files
+  point to the command, never to a conclusion: "choose executors with `corral quota advise
+  --role <role>`; do not rely on remembered quota conclusions". This removes stale
+  "use provider X" rules. Templates for other harnesses come later.
+- **Other consumers** read `/v1/quota/snapshot` and keep their own policies on top, such as a
+  bot's 95% gate or a review reserve. corral does not embed consumer-specific gates.
+
+## 8. Collectors
+
+A collector plugin provides `probe()` and `collect() → [observation]`. Collectors follow the
+seat security model:
+
+- An explicit credential source per collector, and only the configured provider destination.
+- A default-deny environment, and argv-only subprocesses.
+- Credentials never reach the Store or the push payload. The push token is separate from
+  provider credentials.
+
+v1 ports proven collectors and keeps the set small:
+
+| Collector | Source |
+| --- | --- |
+| `claude-oauth-usage` | Claude subscription usage endpoint with the locally stored OAuth token. One instance per account (config dir or keychain entry). |
+| `codex-app-server` | `codex app-server` JSON-RPC `account/rateLimits/read`, all buckets. Fallback: the newest local session-log rate-limit record (`cached`). |
+| `antigravity-agy` | `agy -p /quota --output-format json`. |
+| `alibaba-token-plan` | `bl usage token-plan --output json` (official `bailian-cli`). Needs a one-time `bl auth login --oauth`, after which the session renews itself. `hasQuotaData` tells no data apart from zero use. |
+| `metered-balance` | Per-provider balance adapters (DeepSeek, Moonshot), polled at most hourly. |
+| `command` | User-supplied argv printing schema-v1 JSON. |
+| `manual` | `corral quota record`. |
+
+## 9. Configuration
+
+The generic schema lives in corral (`quota.yaml`, referenced from `corral.yaml`). Everything
+named after real accounts, hosts and preferences lives in the user's overlay. Checked-in
+examples use fictional aliases only.
+
+```yaml
+schema_version: 1
+default_context: ctx-1
+contexts:
+  repositories: {example-org/app: ctx-2, example-user/tool: ctx-1}
+accounts:
+  acct-a: {home_contexts: [ctx-1]}
+  acct-b: {home_contexts: [ctx-2]}
+  acct-c: {home_contexts: [ctx-1, ctx-2]}
+pools:
+  pool-a:
+    account: acct-a
+    kind: subscription
+    profile_pools: [vendor-a-main]        # existing Profile.quota_pool values mapped here
+    constraints: [acct-a:5h, acct-a:weekly]
+    collector: {type: claude-oauth-usage, config_dir: "~/.vendor-a-1"}
+  pool-a2:
+    account: acct-b
+    kind: subscription
+    profile_pools: [vendor-a-second]
+    constraints: [acct-b:5h, acct-b:weekly]
+    collector: {type: claude-oauth-usage, config_dir: "~/.vendor-a-2"}
+  pool-c:
+    account: acct-c
+    kind: subscription
+    profile_pools: [vendor-c-plan]
+    constraints: [acct-c:monthly]
+    collector: {type: alibaba-token-plan}
+  pool-m:
+    account: acct-c
+    kind: metered
+    profile_pools: [vendor-d-api]
+    monthly_spend_target_usd: 30
+    collector: {type: metered-balance, adapter: vendor-d, auth_env: VENDOR_D_KEY}
+role_preferences:
+  ui: {pool-a: 1.0, pool-a2: 1.0, pool-c: 0.3}
+engine: {stale_after_minutes: 30, unknown_after_hours: 48, lambda: 0.2, gamma: 0.5, eta: 0.5,
+         m_soft_clip: 10, a_min: 0.05, borrow_delta_floor: 0.2, share_window_hours: 24}
+aggregator: {url: "https://aggregator.example:8787", read_token_env: CORRAL_QUOTA_READ_TOKEN}
+```
+
+## 10. Rollout
+
+1. **M1: snapshot + collectors + store.** Schema, validation, `collect`, `record`, `refusal`,
+   `snapshot`, `check`. Parity check: the same readings as the existing production collector
+   for each provider it covers.
+2. **M2: engine + advise + hook.** Section 6 as a pure module with the numeric fixtures from
+   section 11, `advise` text and JSON, the Claude Code hook template.
+3. **M3: aggregator.** `serve`, scoped writers, authenticated reads, freshness.
+4. **M4: dispatcher quota-routed mode** (7.4, 6.8), opt-in per repository.
+5. **M5: consumers migrate** off their own collectors.
+
+Deferred to v2: off-peak pricing, token-based calibration from isolated measurements, hook
+templates for other harnesses, joint queue optimization.
+
+## 11. Acceptance fixtures (numeric)
+
+These assume one controller tick before damping, `λ = 0.2`, a uniform prior and `q = 0`, unless
+stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
+
+1. **Stale instruction.**
+   - Inputs: Codex weekly, 5% used, `T = 144 h`, `b = 0.20 %/h`, so `m = 3.30` (`m' ≈ 3.0`).
+     Qwen monthly, 45% used, `T = 576 h`, `b = 0.15 %/h`, so `m = 0.64` (`m' ≈ 0.64`). Recent
+     routed review share: Codex 0.3, Qwen 0.7 (both above the 0.1 floor). No preference.
+   - Expected: raw targets ≈ 0.67 / 0.33 for Codex / Qwen. Codex ranks first, and the share
+     keeps moving towards Codex on later ticks while its pace ratio stays above Qwen's.
+2. **Under-used soon-resetting pool.**
+   - Inputs: Gemini 50% used, `T = 72 h`, `b = 0.42 %/h` (on pace to leave ~20%), so
+     `m = 1.65`. Codex 40% used, `T = 120 h`, `b = 0.5 %/h`, so `m = 1.0`. Claude 20% used,
+     `T = 168 h`, `b = 0.6 %/h`, so `m = 0.79`. Equal shares. Bias off because the least
+     under-used pool has `m' < 1`.
+   - Expected: raw targets ≈ 0.48 / 0.29 / 0.23 for Gemini / Codex / Claude, from the soft-clip
+     values. Claude stays above 0.
+3. **Fixed point.** Two pools at exactly `m' = 1` with a 90/10 routed split: the targets stay
+   90/10.
+4. **No starvation.** A monthly pool has had no routed work for 7 days and has headroom
+   (`s = s_floor = 0.1`, `m' ≈ 10`). Its raw target is above 0 on every tick, and its actual
+   share rises until its pace ratio meets the weekly pool's.
+5. **5h ceiling.**
+   - Inputs: weekly `m = 2`, with `R_5h = 2%`, `b_5h = 4 %/h` and `T_5h = 1 h`.
+   - Expected: `a_5h = 0.5`, so the weight halves. After the 5h reset, with a full window and
+     unchanged burn, `a_5h = 1` and `m_long` is unchanged.
+6. **Borrowing.**
+   - Inputs: the org account resets in 10 h at 10% used, with home burn `0.5 %/h`, so
+     `m_home = 18` (`m' ≈ 7.1`).
+   - Expected: borrowing weight `= s·(7.1 − 1.2)·a_5h ≈ 5.9·s`. This exceeds a personal home
+     pool at pace (`m' = 1`) with an equal or smaller base share.
+   - The same account resetting in 6 days with home burn `0.6 %/h` gives `m_home = 1.04`, so
+     the borrowing weight is 0.
+   - Queued home work of 20 pct cuts `m_home` before borrowing starts.
+7. **Sustainable overflow.**
+   - Subscriptions at `m̄_sub = 1` with a 60/40 subscription/metered split: the split stays put.
+   - At `m̄_sub = 0.8` with no current metered share: metered is seeded at `0.2·Σs_sub · 1.25`,
+     and all shares sum to 1.
+   - With no metered pool configured: subscriptions keep their shares, and the advice lists each
+     `exhausts_at`.
+8. **Refusal.** A classified weekly refusal blocks the pool until `--until`, and unpinned retry
+   work moves to the next candidate. A 100% reading from a stale observation does not block.
+9. **Burst.** 20 tasks launched within one tick split across pools within ±1 task of the target
+   shares (in-flight accounting).
+10. **Pin.** A job pinned to the metered pool runs there, and the response states the
+    opportunity cost.
+11. **Borrow fallback.** A personal request where every eligible pool is a zero-surplus org pool
+    still dispatches, with `borrowed_without_surplus`.
+
+## 12. Open questions
+
+1. **Bias γ.** Is 0.5 the right strength for "sooner-resetting pools drain first" in abundance?
+2. **Share window.** Is a trailing 24 h of routed work the right memory for the controller,
+   compared with 6 h (faster, noisier)?
+3. **Hook cadence.** Inject advice at session start and on change, or before every delegation?
+4. **Aggregator transport.** Is a private overlay network plus scoped bearer tokens enough, or
+   do we need TLS as well?

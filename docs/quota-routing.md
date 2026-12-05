@@ -164,8 +164,13 @@ For each eligible pool `a`:
    - It is `a_min` (default 0.05) when `R_5h = 0` without a provider-confirmed block.
    - It scales the pool's *current* weight only. `m_long` is untouched, so when the 5h window
      reopens, the pool's full long-term urgency returns at once.
-3. **Base share** `s_a` = the pool's share of recently routed work over a trailing window
-   (default 24 h), counted in estimated job size (6.8), with a **floor only**:
+3. **Base share** `s_a` = the pool's share of recently routed work: an exponentially decayed
+   average of estimated job size (6.8) with a half-life of 24 **active** hours. Hours in which
+   no work is routed anywhere do not count, so a night or a workday away does not erase the
+   controller's memory. A focused 6-hour session followed by 20 idle hours resumes with the same
+   shares. A reset does not clear shares: a reset changes the pool's pace ratio at once (fresh
+   window, lots left, so a high `m`), and that is what moves the work. The share has a **floor
+   only**:
    `s_a = max(actual_a, s_floor)`, where `s_floor = λ·prior_a` (`λ` = 0.2; prior is uniform, or
    the overlay's `prior_weight`). The floor keeps unused pools from staying at zero, and it
    leaves any pool above the floor untouched. So when every pool is exactly on pace (`m' = 1`),
@@ -174,9 +179,19 @@ For each eligible pool `a`:
    demand, some waste is unavoidable. It should land on the pools that reset **later**, because
    extra demand can still rescue them. Multiply by `(T_min / T_a)^γ_eff`, where `T_a` is the
    hours to the pool's binding reset and
-   `γ_eff = γ · clip((min_a m'_a − 1) / 0.25, 0, 1)`. The bias fades in smoothly as the
-   *least* under-used pool moves from on-pace (`m' = 1`) to 25% under-used, so there is no jump
-   when any one pool crosses 1. `γ` defaults to 0.5.
+
+   `γ_eff = clip((min_a m'_a − 1) / 0.25, 0, 1) · (γ_base + (γ_max − γ_base) · u)`
+
+   - The first factor fades the bias in smoothly as the *least* under-used pool moves from
+     on-pace (`m' = 1`) to 25% under-used, so there is no jump when any one pool crosses 1.
+   - `u = clip(1 − T_min / (f · W_min), 0, 1)` is how close the soonest-resetting pool is to its
+     reset. `W_min` is that constraint's window length and `f` defaults to 0.25: the last ~42 h
+     of a weekly window, or the last ~7.5 days of a monthly one. So the drain-first bias tightens
+     from `γ_base` = 0.5 to `γ_max` = 1 as a still-under-used pool nears its reset.
+   - Example: Gemini resets in 1 day and Claude in 7, both on pace to leave 30% unused. Far from
+     reset this gives about 73/27; in the last stretch, about 87/13.
+   - Independently of the bias, an under-used pool's own pace ratio `m = R / (b·T)` already
+     climbs as `T` shrinks.
 5. **Raw weight:** `w_a = s_a · m'_a · a_5h · bias_a · pref(role, a)`. Raw targets are
    `w_a / Σw`.
 6. **Damping:** the published target moves at most a fraction `η` (default 0.5) of the way from
@@ -325,11 +340,15 @@ Text advice changes are smoothed for display only; the dispatcher always reads r
   profile, the pool and the snapshot `as_of` are persisted per attempt, and the request identity
   stays stable across retries. This is a new admission step in the service, not just an extra
   argument to `profiles.resolve`.
-- **Chat orchestrators.** A Claude Code hook template (`SessionStart`, plus a
-  `UserPromptSubmit` that injects only when the advice changed or expired). Instruction files
-  point to the command, never to a conclusion: "choose executors with `corral quota advise
-  --role <role>`; do not rely on remembered quota conclusions". This removes stale
-  "use provider X" rules. Templates for other harnesses come later.
+- **Chat orchestrators.** Both of these, together:
+  - A Claude Code hook template (`SessionStart`, plus a `UserPromptSubmit` that injects only
+    when the advice changed or expired), so a session never acts on old advice.
+  - An instruction line: "before delegating to another agent or model, run `corral quota
+    advise --role <role>` and follow it; do not rely on remembered quota conclusions". The
+    command is local, so it costs no model quota.
+
+  Instruction files point to the command, never to a conclusion. This removes stale "use
+  provider X" rules. Templates for other harnesses come later.
 - **Other consumers** read `/v1/quota/snapshot` and keep their own policies on top, such as a
   bot's 95% gate or a review reserve. corral does not embed consumer-specific gates.
 
@@ -397,8 +416,9 @@ pools:
     collector: {type: metered-balance, adapter: vendor-d, auth_env: VENDOR_D_KEY}
 role_preferences:
   ui: {pool-a: 1.0, pool-a2: 1.0, pool-c: 0.3}
-engine: {stale_after_minutes: 30, unknown_after_hours: 48, lambda: 0.2, gamma: 0.5, eta: 0.5,
-         m_soft_clip: 10, a_min: 0.05, borrow_delta_floor: 0.2, share_window_hours: 24}
+engine: {stale_after_minutes: 30, unknown_after_hours: 48, lambda: 0.2, gamma_base: 0.5, eta: 0.5,
+         m_soft_clip: 10, a_min: 0.05, borrow_delta_floor: 0.2, share_half_life_active_hours: 24,
+         gamma_max: 1.0, gamma_ramp_fraction: 0.25}
 aggregator: {url: "https://aggregator.example:8787", read_token_env: CORRAL_QUOTA_READ_TOKEN}
 ```
 
@@ -469,11 +489,16 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
 11. **Borrow fallback.** A personal request where every eligible pool is a zero-surplus org pool
     still dispatches, with `borrowed_without_surplus`.
 
-## 12. Open questions
+## 12. Decisions (owner, 2026-12-05)
 
-1. **Bias γ.** Is 0.5 the right strength for "sooner-resetting pools drain first" in abundance?
-2. **Share window.** Is a trailing 24 h of routed work the right memory for the controller,
-   compared with 6 h (faster, noisier)?
-3. **Hook cadence.** Inject advice at session start and on change, or before every delegation?
-4. **Aggregator transport.** Is a private overlay network plus scoped bearer tokens enough, or
-   do we need TLS as well?
+1. **Drain-first bias:** `γ` 0.5 normally, rising to 1 as a still-under-used pool nears its
+   reset (6.3 step 4).
+2. **Share memory:** an exponentially decayed average with a 24-active-hour half-life; idle time
+   does not decay it (6.3 step 3).
+3. **Chat advice:** both the hook (session start and on change) and a run of `corral quota
+   advise` before each delegation (7.4).
+4. **Transport:** the generic docs say "private network or TLS". The owner's deployment uses
+   Tailscale only: the aggregator listens on the tailnet interface, with one write token per
+   collector host scoped to its pools and a separate read token. This lives in the personal
+   overlay.
+5. **Secondary accounts** take a large share when much of them is about to expire unused (6.4).

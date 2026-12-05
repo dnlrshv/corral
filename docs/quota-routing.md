@@ -205,8 +205,13 @@ A home request uses the weight from 6.3. A borrowing request sees only the accou
 - `m_home` = the 6.1 pace ratio over the account's binding long constraint. `b` is the observed
   total burn, which already includes interactive home use. `q` is queued home work in pct over
   the same horizon.
-- Borrowing weight: `w_borrow = s_a · max(0, m'_home − 1 − δ) · a_5h · pref`. The uncertainty
-  margin `δ` comes from the spread of the burn estimate (default floor 0.2).
+- Borrowing weight: `w_borrow = S_ref · max(0, m'_home − 1 − δ) · a_5h · pref`, where `S_ref`
+  is the mean base share of the request's eligible home pools. It is *not* the borrowed pool's
+  own recent share: a secondary account usually has little borrowed history, and multiplying by
+  that would make it ramp up far too slowly when a lot of it is about to expire. The uncertainty
+  margin `δ` comes from the spread of the burn estimate (default floor 0.2). The borrowed share
+  limits itself: as borrowing raises the pool's burn, `m'_home` falls towards `1 + δ` and the
+  weight goes to 0.
   - A pool on pace to use everything for home work contributes nothing.
   - A pool that resets in 10 hours with most of its quota left contributes a lot.
 - In-flight borrowed work across **all** borrowing contexts counts once, as `q` on the shared
@@ -441,8 +446,11 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
 6. **Borrowing.**
    - Inputs: the org account resets in 10 h at 10% used, with home burn `0.5 %/h`, so
      `m_home = 18` (`m' ≈ 7.1`).
-   - Expected: borrowing weight `= s·(7.1 − 1.2)·a_5h ≈ 5.9·s`. This exceeds a personal home
-     pool at pace (`m' = 1`) with an equal or smaller base share.
+   - Expected: borrowing weight `= S_ref·(7.1 − 1.2)·a_5h ≈ 5.9·S_ref`. Against one personal
+     home pool at pace (`m' = 1`, share 0.9), the org pool's raw target is ≈ 0.85 on the first
+     tick, so most personal work moves there until its pace ratio falls towards 1.2.
+   - Two days before reset with 60% left and home burn `0.4 %/h`: `m_home = 3.1` (`m' ≈ 3.0`),
+     borrowing weight ≈ `1.8·S_ref`, raw target ≈ 0.64.
    - The same account resetting in 6 days with home burn `0.6 %/h` gives `m_home = 1.04`, so
      the borrowing weight is 0.
    - Queued home work of 20 pct cuts `m_home` before borrowing starts.

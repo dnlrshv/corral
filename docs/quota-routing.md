@@ -1,8 +1,9 @@
 # Quota-aware routing — design spec (draft 2)
 
-Status: draft for discussion. Nothing here is implemented yet. Draft 2 replaces draft 1's
-greedy reset-order allocation with a damped pace controller, after two adversarial review
-rounds.
+Status: design draft. [M1 quota collection and local snapshots](quota-collection.md) are
+implemented. The engine, advice, aggregator, and routing are still design only. Draft 2
+replaces draft 1's greedy reset-order allocation with a damped pace controller, after two
+adversarial review rounds.
 
 ## 1. Problem
 

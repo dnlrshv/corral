@@ -119,17 +119,19 @@ class Store:
         finally:
             db.close()
 
-    def put_once(self, kind, key, value):
+    def put_once(self, kind, key, value, *, db=None):
+        if db is None:
+            with self.transaction() as opened:
+                return self.put_once(kind, key, value, db=opened)
         raw = canonical(value)
-        with self.transaction() as db:
-            old = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
-                             (kind, key)).fetchone()
-            if old:
-                if old[0] != raw:
-                    raise ValueError("conflicting idempotency identity")
-                return False
-            db.execute("INSERT INTO records VALUES(?,?,?)", (kind, key, raw))
-            return True
+        old = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                         (kind, key)).fetchone()
+        if old:
+            if old[0] != raw:
+                raise ValueError("conflicting idempotency identity")
+            return False
+        db.execute("INSERT INTO records VALUES(?,?,?)", (kind, key, raw))
+        return True
 
     def get(self, kind, key):
         with self.transaction() as db:

@@ -7,6 +7,9 @@
 # seats.example.yaml for the complete adapter schema.
 seats_file: seats.yaml
 
+# Optional quota registry, read only by quota commands. See quota.example.yaml.
+quota_file: quota.yaml
+
 governance:
   # The registry is repository data. The JSON Schema is packaged with corral
   # unless governance.schema points at an adopter-owned replacement.

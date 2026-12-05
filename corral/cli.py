@@ -9,6 +9,7 @@ Subcommands:
 - ``corral preflight``      — generate a per-task preflight brief.
 - ``corral memory validate``— validate agent-memory files against schemas.
 - ``corral telemetry ...``  — capture/roll up agent session telemetry.
+- ``corral quota ...`` — collect and inspect local quota observations.
 - ``corral governance ...`` — instruction gate, replay, corpus, budgets, and
   the staleness report.
 
@@ -446,6 +447,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     telemetry_ci_outcome.set_defaults(handler=_cmd_telemetry_ci_outcome)
 
+    # -- corral quota --------------------------------------------------------
+    from corral.quota.cli import add_quota_parser
+
+    add_quota_parser(sub)
+
     # -- corral retro --------------------------------------------------------
     retro = sub.add_parser("retro", help="Retrospective model-seat tooling")
     retro_sub = retro.add_subparsers(dest="retro_command", required=True)
@@ -619,9 +625,8 @@ def main(argv: list[str] | None = None) -> int:
     # `corral codemap query` delegates to the query CLI, which owns its own
     # richer argument parser. Hand it the remainder verbatim — argparse
     # REMAINDER cannot swallow leading ``--option`` tokens.
-    for index in range(len(argv) - 1):
-        if argv[index : index + 2] == ["codemap", "query"]:
-            return _cmd_codemap_query_simple(argv[index + 2 :])
+    if argv[:2] == ["codemap", "query"]:
+        return _cmd_codemap_query_simple(argv[2:])
     parser = build_parser()
     args = parser.parse_args(argv)
     handler = getattr(args, "handler", None)

@@ -1,6 +1,6 @@
 {
   "claude": {
-    "five_hour": {"utilization": 0.41, "resets_at": "2026-12-05T23:10:00Z"},
+    "five_hour": {"utilization": 41.0, "resets_at": "2026-12-05T23:10:00Z"},
     "seven_day": {"utilization": 12.5, "resets_at": "2026-12-11T08:00:00Z"},
     "provider_metadata": "fixture@example.test"
   },

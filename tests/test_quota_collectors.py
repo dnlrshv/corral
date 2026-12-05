@@ -174,6 +174,16 @@ def test_claude_file_two_windows_and_store_cache(setup, tmp_path, monkeypatch, r
     assert HTTP_RAW.decode() not in str(store.store.records(POLL_STATE))
 
 
+@pytest.mark.parametrize("utilization", [0.0, 0.9, 1.0])
+def test_claude_small_utilization_is_percent_not_fraction(setup, tmp_path, monkeypatch, utilization):
+    # Regression: the usage API reports percent, so 1.0 means 1% used, not 100%.
+    build, _ = setup
+    oauth_file(tmp_path)
+    fake_http(monkeypatch, {"seven_day": {"utilization": utilization, "resets_at": RESET}})
+    result, = build("claude-oauth-usage").collect()
+    assert [r["pct_used"] for r in result["constraints"]] == [utilization]
+
+
 def test_claude_keychain_is_explicit_and_isolated(setup, monkeypatch, responses):
     build, _ = setup
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-inherit")

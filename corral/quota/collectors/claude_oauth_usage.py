@@ -87,9 +87,9 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
             try:
                 if not isinstance(raw, dict):
                     raise QuotaError("invalid Claude quota window")
+                # The usage API reports utilization in percent (0-100). A reading of
+                # 1.0 means 1%, not 100%: never rescale small values as fractions.
                 pct = number(raw.get("utilization"))
-                # Preserve the ported API normalization for fractional readings.
-                pct = pct * 100 if pct <= 1 else pct
                 if not 0 <= pct <= 100:
                     raise QuotaError("invalid Claude utilization")
                 readings.append(window(

@@ -489,15 +489,19 @@ def _unknown(pool: Pool, warning: str, params: EngineParams,
 # --------------------------------------------------------------------------- shares
 
 
-def routed_shares(assignments: list[dict], pools: Iterable[str], params: EngineParams) -> dict[str, float]:
+def routed_shares(assignments: list[dict], pools: Iterable[str], params: EngineParams,
+                  context: str | None = None) -> dict[str, float]:
     """Decayed share of routed work per pool, on an active-hours clock (spec 6.3 step 3).
+
+    With ``context``, only work recorded for that context (or with no context) counts.
 
     Gaps between assignments longer than ``share_idle_gap_hours`` count only up to that
     gap, so a night or a workday away does not erase the controller's memory.
     """
     wanted = set(pools)
     rows = sorted((timestamp(a["at"]), a["pool"], float(a["size"])) for a in assignments
-                  if a["pool"] in wanted)
+                  if a["pool"] in wanted
+                  and (context is None or a.get("context") in (None, context)))
     if not rows:
         return {pool: 0.0 for pool in wanted}
     gap = timedelta(hours=params.share_idle_gap_hours)
@@ -700,7 +704,10 @@ def damp(raw: dict[str, float], baseline: dict[str, float] | None, eta: float) -
     if total <= _EPS:
         return dict(raw)
     start = {pid: value / total for pid, value in start.items()}
-    moved = {pid: start[pid] + eta * (value - start[pid]) for pid, value in raw.items()}
+    # Damping smooths moves between pools with a target; it never revives a pool the
+    # allocator set to zero (no surplus to borrow, or no weight at all).
+    moved = {pid: (start[pid] + eta * (value - start[pid])) if value > 0 else 0.0
+             for pid, value in raw.items()}
     total = sum(moved.values())
     return {pid: value / total for pid, value in moved.items()} if total > _EPS else dict(raw)
 

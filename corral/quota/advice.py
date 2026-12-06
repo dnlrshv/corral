@@ -9,7 +9,8 @@ from typing import Any
 from corral.quota.aging import Aging
 from corral.quota.config import QuotaConfig
 from corral.quota.engine import (
-    Allocation, EngineParams, PoolState, Request, all_states, allocate, routed_shares,
+    Allocation, EngineParams, PoolState, Request, all_states, allocate, resolve_context,
+    routed_shares,
 )
 from corral.quota.schema import SCHEMA_VERSION, iso, timestamp
 
@@ -100,7 +101,7 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     obs, refusals, assignments = histories(store, config)
     states = all_states(config, obs, refusals, now, params, aging)
     request = Request(role=role, context=context, repo=repo, pin=pin)
-    shares = routed_shares(assignments, config.pools, params)
+    shares = routed_shares(assignments, config.pools, params, resolve_context(config, request))
     allocation = allocate(config, states, now, params, request, shares, previous)
     expires = _expires(config, states, allocation, now, aging)
     held = bool(hold) and now < timestamp(hold["expires_at"]) \

@@ -334,7 +334,8 @@ def test_soft_clip_keeps_order_and_bounds():
 def test_damping_moves_halfway(tmp_path):
     from corral.quota.engine import damp
 
-    assert damp({"a": 1.0, "b": 0.0}, {"a": 0.5, "b": 0.5}, 0.5) == pytest.approx({"a": 0.75, "b": 0.25})
+    assert damp({"a": 0.8, "b": 0.2}, {"a": 0.5, "b": 0.5}, 0.5) == pytest.approx({"a": 0.65, "b": 0.35})
+    assert damp({"a": 1.0, "b": 0.0}, {"a": 0.5, "b": 0.5}, 0.5) == {"a": 1.0, "b": 0.0}  # no revival
     assert damp({"a": 1.0}, None, 0.5) == {"a": 1.0}
 
 
@@ -1044,3 +1045,23 @@ def test_clearance_of_an_earlier_window_does_not_lift_the_block(tmp_path):
     histories["b"] = [obs("b", NOW - timedelta(minutes=5), [("acct:5h", 99.0, reset, 300)], exhausted=False)]
     states, _ = states_for(config, histories)
     assert states["a"].blocked_until is None                  # same-window clearance still works
+
+
+def test_damping_never_revives_a_zero_weight_pool(tmp_path):
+    config = write_config(tmp_path, {
+        "p1": {"account": "pers", "constraints": ["pers:weekly"]},
+        "p2": {"account": "pers2", "constraints": ["pers2:weekly"]},
+        "org": {"account": "org", "constraints": ["org:weekly"]},
+    }, accounts={"pers": ["personal"], "pers2": ["personal"], "org": ["org"]})
+    histories = {pid: linear(pid, f"{acct}:weekly", 50.0, 0.5, 100, 10080)
+                 for pid, acct in (("p1", "pers"), ("p2", "pers2"), ("org", "org"))}
+    states, params = states_for(config, histories)
+    rows = [{"pool": "org", "size": 8, "at": iso(NOW), "context": "org"},
+            {"pool": "p1", "size": 1, "at": iso(NOW), "context": "personal"},
+            {"pool": "p2", "size": 1, "at": iso(NOW), "context": None}]
+    # Org work recorded for the org context does not count towards personal shares...
+    assert routed_shares(rows, config.pools, params, "personal")["org"] == 0
+    # ...and even with org-heavy history, damping cannot revive the on-pace org pool.
+    shares = routed_shares(rows, config.pools, params)
+    result = allocate(config, states, NOW, params, Request(context="personal"), shares)
+    assert result.raw.get("org", 0) == 0 and result.targets.get("org", 0) == 0

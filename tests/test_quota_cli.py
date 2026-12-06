@@ -167,7 +167,8 @@ def test_cli_collect_only_writes_to_explicit_state(project, monkeypatch, capsys,
     assert latest["pool-a"]["constraints"][0]["pct_used"] == 50
 
 
-def test_cli_aggregator_not_available_without_loading_config(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
+def test_cli_push_requires_configured_aggregator_url(project, capsys):
+    _, db, _, _ = project
     assert main(["quota", "collect", "--push"]) == 1
-    assert "aggregator not available until M3" in capsys.readouterr().err
+    assert capsys.readouterr().err == "quota: push_url_not_configured\n"
+    assert not db.exists()

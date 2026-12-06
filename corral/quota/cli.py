@@ -18,6 +18,7 @@ from corral.quota.aging import snapshot as quota_snapshot
 from corral.quota.collectors import groups
 from corral.quota.collectors.base import observation
 from corral.quota.config import QuotaConfig, load_quota_config
+from corral.quota.push import push_observations
 from corral.quota.schema import SCHEMA_VERSION, UTC, Diagnostic, QuotaError, iso, timestamp
 from corral.quota.store import QuotaStore
 
@@ -45,7 +46,7 @@ def add_quota_parser(sub) -> None:
     commands = quota.add_subparsers(dest="quota_command", required=True)
     collect = commands.add_parser("collect", help="Collect quota without making model calls")
     collect.add_argument("--only", help="Select a collector name or type")
-    collect.add_argument("--push", action="store_true", help="Reserved for milestone M3")
+    collect.add_argument("--push", action="store_true", help="Also send the run to the configured aggregator")
     record = commands.add_parser("record", help="Record a manually observed quota reading")
     record.add_argument("pool")
     record.add_argument("constraint")
@@ -93,9 +94,9 @@ def _registry(path: Path | None) -> QuotaConfig:
 def _run(args: argparse.Namespace) -> int:
     command = args.quota_command
     try:
-        if command == "collect" and args.push:
-            raise QuotaError("aggregator not available until M3")
         config = _registry(args.config)
+        if command == "collect" and args.push and config.aggregator.url is None:
+            raise QuotaError("push_url_not_configured")
         now = utc_now()
         if command == "check":
             ready = True
@@ -152,6 +153,7 @@ def _run(args: argparse.Namespace) -> int:
 
 def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -> int:
     ok = True
+    pending = []
     for group in groups(config, args.only):
         rows = group.build(config, store, utc_now()).collect()
         kind = group.pools[0].collector.type
@@ -169,6 +171,17 @@ def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -
                 ok = False
             print(row["pool"], row["confidence"], diagnostic or "ok",
                   "" if written else "(already observed)")
+            if args.push:
+                if written:
+                    pending.append(row)
+                else:
+                    # A cached repeat can recover a missed push. Send the immutable
+                    # local reading, not the collector's relabelled copy or an older fallback.
+                    latest = store.history(row["pool"], limit=1)
+                    if latest and latest[0]["observed_at"] == row["observed_at"]:
+                        pending.append(latest[0])
+    if args.push:
+        push_observations(config.aggregator, pending)
     return 0 if ok else 1
 
 

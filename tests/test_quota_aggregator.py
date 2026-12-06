@@ -2,8 +2,10 @@ import json
 import secrets
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
 
@@ -12,7 +14,10 @@ import pytest
 from corral.cli import main
 from corral.execution.store import Store
 from corral.quota import cli
+from corral.quota.collectors.base import window
+from corral.quota.collectors.claude_oauth_usage import ClaudeOAuthUsage
 from corral.quota.config import load_quota_config
+from corral.quota.push import push_observations
 from corral.quota.schema import UTC, QuotaError, iso
 from corral.quota.server import create_server
 from corral.quota.store import QuotaStore
@@ -23,6 +28,7 @@ UNTIL = "2026-12-05T23:10:00Z"
 READ_ENV = "CORRAL_TEST_QUOTA_READ"
 WRITER_ENV = "CORRAL_TEST_QUOTA_WRITER"
 OTHER_WRITER_ENV = "CORRAL_TEST_QUOTA_OTHER_WRITER"
+PUSH_ENV = "CORRAL_TEST_QUOTA_PUSH"
 
 
 def reading(minutes=0, **changes):
@@ -291,3 +297,108 @@ def test_aggregator_config_accepts_supported_origins(setup, url, normalized):
     setup.doc["aggregator"]["url"] = url
     setup.write()
     assert load_quota_config(setup.repo / "quota.yaml").aggregator.url == normalized
+
+
+def configure_push(setup, port):
+    setup.doc["aggregator"].update(url=f"http://127.0.0.1:{port}", push_token_env=PUSH_ENV)
+    setup.write()
+
+
+def collect_push(state):
+    return main(["quota", "--state", str(state), "collect", "--push"])
+
+
+def test_collect_push_writes_locally_first_and_posts_one_batch(running, store, setup, tmp_path, monkeypatch):
+    configure_push(setup, running.server_port)
+    rows = [reading(), reading(pool="pool-b")]
+    command = {"type": "command", "name": "reader-a", "argv": [
+        sys.executable, "-c", f"print({json.dumps(rows)!r})",
+    ]}
+    for pool in setup.doc["pools"].values():
+        pool["collector"] = command
+    # The server still uses the original registry, but scopes must be loaded at startup.
+    # Use two readings from one command and let the receiving writer reject one of them.
+    setup.write()
+    monkeypatch.setenv(PUSH_ENV, setup.tokens[WRITER_ENV])
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "")
+    state = tmp_path / "local"
+    received = []
+    finish = running.finish_request
+
+    def finish_request(*args):
+        local = QuotaStore(Store(state / "controller.sqlite"))
+        received.append(local.latest_per_pool())
+        finish(*args)
+
+    monkeypatch.setattr(running, "finish_request", finish_request)
+    assert collect_push(state) == 1
+    assert received == [{"pool-a": rows[0], "pool-b": rows[1]}]
+    assert store.latest_per_pool() == {"pool-a": rows[0]}
+    if any(token.encode() in (state / "controller.sqlite").read_bytes() for token in setup.tokens.values()):
+        pytest.fail("credential escaped into the local Store", pytrace=False)
+
+
+def test_cached_collect_push_recovers_a_failed_push_without_changing_local_data(
+        running, store, setup, tmp_path, monkeypatch, capsys):
+    setup.doc["pools"]["pool-a"]["collector"] = {
+        "type": "claude-oauth-usage", "name": "reader-a", "config_dir": ".",
+    }
+    configure_push(setup, running.server_port)
+    calls = []
+
+    def fetch(_):
+        calls.append(True)
+        return {"windows": [asdict(window(("5h",), "5h", 41, UNTIL, 300))]}
+
+    monkeypatch.setattr(ClaudeOAuthUsage, "fetch", fetch)
+    monkeypatch.setenv(PUSH_ENV, setup.tokens[READ_ENV])
+    state = tmp_path / "local"
+    assert collect_push(state) == 1
+    assert capsys.readouterr().err == "quota: push_unauthorized\n"
+    local = QuotaStore(Store(state / "controller.sqlite"))
+    assert local.history("pool-a") == [reading()]
+    assert store.history("pool-a") == []
+
+    monkeypatch.setenv(PUSH_ENV, setup.tokens[WRITER_ENV])
+    assert collect_push(state) == 0
+    assert collect_push(state) == 0
+    assert calls == [True]
+    assert local.history("pool-a") == store.history("pool-a") == [reading()]
+
+
+def test_push_does_not_follow_redirects(setup, monkeypatch):
+    requests = []
+
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            requests.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(307)
+            self.send_header("Location", "/unexpected")
+            self.end_headers()
+
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Redirect) as server:
+        configure_push(setup, server.server_port)
+        config = load_quota_config(setup.repo / "quota.yaml")
+        monkeypatch.setenv(PUSH_ENV, setup.tokens[WRITER_ENV])
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            with pytest.raises(QuotaError, match="^push_redirect_refused$"):
+                push_observations(config.aggregator, [reading()])
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    assert requests == [PREFIX + "/observations"]

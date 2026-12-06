@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timedelta
 
 from corral.execution.store import Store, canonical, digest
-from corral.quota.schema import QuotaError, iso, safe_alias, timestamp
+from corral.quota.schema import QuotaError, iso, number, safe_alias, timestamp
 from corral.quota.schema import validate_observation, validate_refusal
 
 OBSERVATION = "quota.observation.v1"
 REFUSAL = "quota.refusal.v1"
 POLL_STATE = "quota.poll-state.v1"
+ASSIGNMENT = "quota.assignment.v1"
+ADVICE = "quota.advice.v1"
+MAX_ASSIGNMENTS = 5000
 _POOL_RANGE = "kind=? AND key>? AND key<?"
+
+
+class NonMonotonicObservation(QuotaError):
+    """A different observation would violate the append order for this pool."""
 
 
 def _bounds(kind: str, pool: str) -> tuple[str, str, str]:
@@ -29,8 +37,9 @@ class QuotaStore:
     def __init__(self, store: Store):
         self.store = store
 
-    def append_observation(self, value: dict, *, skip_cached: bool = False) -> bool:
-        """Reject non-increasing times atomically, or skip a reused cached reading."""
+    def append_observation(self, value: dict, *, skip_cached: bool = False,
+                           allow_duplicate: bool = False) -> bool:
+        """Reject non-increasing times atomically, with opt-in cache and replay handling."""
         row = validate_observation(value)
         key = _key(row)
         with self.store.transaction() as db:
@@ -39,9 +48,15 @@ class QuotaStore:
                 _bounds(OBSERVATION, row["pool"]),
             ).fetchone()
             if previous is not None and key <= previous[0]:
+                if allow_duplicate:
+                    existing = db.execute(
+                        "SELECT value FROM records WHERE kind=? AND key=?", (OBSERVATION, key),
+                    ).fetchone()
+                    if existing is not None and existing[0] == canonical(row):
+                        return False
                 if skip_cached and row["confidence"] in {"cached", "unknown"}:
                     return False
-                raise QuotaError("observed_at must increase per pool")
+                raise NonMonotonicObservation("observed_at must increase per pool")
             return self.store.put_once(OBSERVATION, key, row, db=db)
 
     def append_refusal(self, value: dict) -> bool:
@@ -76,6 +91,72 @@ class QuotaStore:
                 (OBSERVATION, OBSERVATION),
             ).fetchall()
         return {row["pool"]: row for (raw,) in rows if (row := json.loads(raw))}
+
+    def append_assignment(self, pool: str, size: float, at: datetime, *,
+                          role: str | None = None, context: str | None = None) -> None:
+        """Record routed work (estimated job size) for the controller's base shares."""
+        size = number(size)
+        if not 0 < size <= 1_000_000:
+            raise QuotaError("assignment size must be within (0, 1e6]")
+        row = {"pool": safe_alias(pool), "size": size, "at": iso(at),
+               "role": safe_alias(role) if role else None,
+               "context": safe_alias(context) if context else None}
+        self.store.put_once(ASSIGNMENT, iso(at) + "!" + uuid.uuid4().hex, row)
+
+    def assignments(self) -> list[dict]:
+        """The newest assignments, oldest first."""
+        with self.store.transaction() as db:
+            rows = db.execute(
+                "SELECT value FROM records WHERE kind=? ORDER BY key DESC LIMIT ?",
+                (ASSIGNMENT, MAX_ASSIGNMENTS),
+            ).fetchall()
+        return [json.loads(row[0]) for row in reversed(rows)]
+
+    def save_advice(self, scope: str, as_of: datetime, targets: dict[str, float], *,
+                    expires_at: str, blocked: list[str]) -> None:
+        """Remember the last published advice per request scope, for damping and holding."""
+        state = {"as_of": iso(as_of), "expires_at": iso(timestamp(expires_at)),
+                 "targets": {safe_alias(k): float(v) for k, v in targets.items()},
+                 "blocked": sorted(safe_alias(pool) for pool in blocked)}
+        with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (ADVICE, scope)).fetchone()
+            # Never let a slower, older call overwrite a newer publication.
+            if row and timestamp(json.loads(row[0])["as_of"]) > as_of:
+                return
+            db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)",
+                       (ADVICE, scope, canonical(state)))
+
+    def shorten_advice(self, scope: str, as_of: str, expires_at: str) -> None:
+        """Move the stored deadline earlier, only if ``as_of`` is still the stored publication."""
+        with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (ADVICE, scope)).fetchone()
+            if not row:
+                return
+            state = json.loads(row[0])
+            if state["as_of"] != as_of or timestamp(expires_at) >= timestamp(state["expires_at"]):
+                return
+            state["expires_at"] = iso(timestamp(expires_at))
+            db.execute("UPDATE records SET value=? WHERE kind=? AND key=?",
+                       (canonical(state), ADVICE, scope))
+
+    def last_advice(self, scope: str) -> dict | None:
+        with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (ADVICE, scope)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def latest_per_collector_pool(self) -> list[dict]:
+        with self.store.transaction() as db:
+            rows = db.execute(
+                """SELECT value FROM records WHERE kind=? AND key IN (
+                     SELECT MAX(key) FROM records WHERE kind=?
+                     GROUP BY substr(key, 1, instr(key, '!') - 1), json_extract(value, '$.collector')
+                   ) ORDER BY key""",
+                (OBSERVATION, OBSERVATION),
+            ).fetchall()
+        return [json.loads(raw) for (raw,) in rows]
 
     def claim_poll(self, source: tuple, now: datetime, interval: timedelta) -> tuple[bool, dict | None]:
         """Reserve a poll interval across CLI processes, even if the request fails.

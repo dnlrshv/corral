@@ -41,6 +41,14 @@ def _tls_context() -> ssl.SSLContext:
     return context
 
 
+def direct_opener(*, tls: bool = True):
+    """Ignore ambient proxies and do not follow redirects, even to the same origin."""
+    handlers = [ProxyHandler({}), _NoRedirect()]
+    if tls:
+        handlers.append(HTTPSHandler(context=_tls_context()))
+    return build_opener(*handlers)
+
+
 def retry_after(exc: HTTPError, now: datetime) -> timedelta:
     raw = exc.headers.get("Retry-After", "") if exc.headers is not None else ""
     try:
@@ -58,7 +66,7 @@ def http_json(url: str, credential: str, timeout: float, at: datetime, headers: 
         raise CollectorError(Diagnostic.NO_CREDENTIAL)
     request = Request(url, headers={**(headers or {}), "Authorization": f"Bearer {credential}"})
     try:
-        opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=_tls_context()))
+        opener = direct_opener()
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:

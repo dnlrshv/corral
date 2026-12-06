@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from corral.quota.endpoint import aggregator_url, bind_host, bind_port
 from corral.quota.schema import KINDS, MAX_ITEMS, SCHEMA_VERSION, WINDOW_MINUTES, QuotaError
 from corral.quota.schema import fields, number, safe_alias
 from corral.redaction import check_outbound_safe
@@ -64,6 +65,22 @@ class Pool:
 
 
 @dataclass(frozen=True)
+class WriterConfig:
+    token_env: str
+    pools: frozenset[str]
+
+
+@dataclass(frozen=True)
+class AggregatorConfig:
+    url: str | None = None
+    bind: str = "127.0.0.1"
+    port: int = 8787
+    read_token_env: str | None = None
+    writers: dict[str, WriterConfig] = field(default_factory=dict)
+    push_token_env: str | None = None
+
+
+@dataclass(frozen=True)
 class QuotaConfig:
     accounts: dict[str, tuple[str, ...]]
     pools: dict[str, Pool]
@@ -73,7 +90,7 @@ class QuotaConfig:
     default_context: str | None
     engine: Any = None
     role_preferences: Any = None
-    aggregator: Any = None
+    aggregator: AggregatorConfig = field(default_factory=AggregatorConfig)
 
 
 def _mapping(value: Any) -> dict:
@@ -98,6 +115,39 @@ def _text(value: Any) -> str:
     ):
         raise QuotaError("invalid collector option value")
     return value
+
+
+def _env_name(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 255 or not _ENV_NAME.fullmatch(value):
+        raise QuotaError("invalid credential environment variable name")
+    return value
+
+
+def _aggregator(value: Any, pools: dict[str, Pool]) -> AggregatorConfig:
+    raw = fields(value, set(), {"url", "bind", "port", "read_token_env", "writers", "push_token_env"})
+    read_env = _env_name(raw["read_token_env"]) if "read_token_env" in raw else None
+    push_env = _env_name(raw["push_token_env"]) if "push_token_env" in raw else None
+    server_envs = {read_env}
+    writers = {}
+    entries = _mapping(raw.get("writers", {}))
+    if len(entries) > MAX_ITEMS:
+        raise QuotaError("too many aggregator writers")
+    for key, entry in entries.items():
+        name = safe_alias(key)
+        row = fields(entry, {"token_env", "pools"})
+        env = _env_name(row["token_env"])
+        if env in server_envs:
+            raise QuotaError("aggregator read and writer token variables must be distinct")
+        server_envs.add(env)
+        scope = frozenset(_aliases(row["pools"]))
+        if not scope or not scope <= pools.keys():
+            raise QuotaError("aggregator writer requires configured pools")
+        writers[name] = WriterConfig(env, scope)
+    return AggregatorConfig(
+        url=aggregator_url(raw["url"]) if "url" in raw else None,
+        bind=bind_host(raw.get("bind", "127.0.0.1")), port=bind_port(raw.get("port", 8787)),
+        read_token_env=read_env, writers=writers, push_token_env=push_env,
+    )
 
 
 def _path(value: Any, root: Path) -> str:
@@ -230,10 +280,33 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
         identity = collector.type, collector.options, collector.timeout
         if names.setdefault(collector.name, identity) != identity:
             raise QuotaError("collector name refers to different sources")
+    preferences = _preferences(data.get("role_preferences"), pools)
+    engine = data.get("engine")
+    if engine is not None and not isinstance(engine, dict):
+        raise QuotaError("engine must be a mapping")
     return QuotaConfig(
         accounts, pools, profile_pools, lengths, repositories, default_context,
-        data.get("engine"), data.get("role_preferences"), data.get("aggregator"),
+        engine, preferences, _aggregator(data.get("aggregator", {}), pools),
     )
+
+
+def _preferences(value: Any, pools: dict) -> dict | None:
+    """role -> {pool: multiplier >= 0}. A multiplier of 0 makes the pool ineligible."""
+    if value is None:
+        return None
+    result = {}
+    for role, table in _mapping(value).items():
+        entries = {}
+        for pool, weight in _mapping(table).items():
+            pool = safe_alias(pool)
+            if pool not in pools:
+                raise QuotaError("role preference refers to an unknown pool")
+            weight = number(weight)
+            if weight < 0:
+                raise QuotaError("role preference must be non-negative")
+            entries[pool] = weight
+        result[safe_alias(role)] = entries
+    return result
 
 
 def load_quota_config(path: Path) -> QuotaConfig:

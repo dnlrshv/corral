@@ -3,7 +3,10 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from corral.quota.config import QuotaConfig
 from corral.quota.schema import CONFIDENCES, QuotaError, number, timestamp
+from corral.quota.schema import SCHEMA_VERSION, iso
+from corral.quota.store import QuotaStore
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,13 @@ class Aging:
             raise QuotaError("quota aging thresholds must be non-negative and ordered")
         return aging
 
+    def safe_snapshot(self, observation: dict, now: datetime) -> dict | None:
+        """``snapshot`` that returns None for a stored row that can no longer be evaluated."""
+        try:
+            return self.snapshot(observation, now)
+        except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+            return None
+
     def snapshot(self, observation: dict, now: datetime) -> dict:
         age = max(0.0, (now - timestamp(observation["observed_at"])).total_seconds())
         confidence = max(
@@ -44,3 +54,24 @@ class Aging:
             )),
         )
         return {**observation, "age_seconds": age, "effective_confidence": CONFIDENCES[confidence]}
+
+
+def snapshot(config: QuotaConfig, store: QuotaStore, now: datetime) -> dict:
+    """The shared CLI and HTTP snapshot: latest reading per pool plus engine-derived state."""
+    from corral.quota.advice import derived  # the engine imports this module
+
+    aging = Aging.from_engine(config.engine)
+    state = derived(store, config, now)
+    pools, invalid = [], []
+    for pool, row in store.latest_per_pool().items():
+        if pool not in config.pools:
+            continue
+        labelled = aging.safe_snapshot(row, now)
+        if labelled is None:
+            invalid.append(pool)  # e.g. a stored row from before timestamps were bounded
+        else:
+            pools.append({**labelled, "derived": state.get(pool)})
+    result = {"schema_version": SCHEMA_VERSION, "as_of": iso(now), "pools": pools}
+    if invalid:
+        result["invalid_pools"] = sorted(invalid)
+    return result

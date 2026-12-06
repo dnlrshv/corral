@@ -47,6 +47,9 @@ def test_record_refusal_and_snapshot_local_store(project, capsys):
     assert main(["quota", "refusal", "pool-a", "--constraint", "acct-a:weekly", "--until", RESET]) == 0
     assert main(["quota", "snapshot", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
+    derived = result["pools"][0].pop("derived")
+    assert derived["blocked_until"] == RESET  # the refusal is active
+    assert [item["id"] for item in derived["constraints"]] == ["acct-a:5h"]
     assert result == {
         "schema_version": 1, "as_of": "2026-12-05T21:00:00Z", "pools": [{
             "schema_version": 1, "observed_at": "2026-12-05T21:00:00Z", "collector": "manual",
@@ -164,7 +167,8 @@ def test_cli_collect_only_writes_to_explicit_state(project, monkeypatch, capsys,
     assert latest["pool-a"]["constraints"][0]["pct_used"] == 50
 
 
-def test_cli_aggregator_not_available_without_loading_config(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
+def test_cli_push_requires_configured_aggregator_url(project, capsys):
+    _, db, _, _ = project
     assert main(["quota", "collect", "--push"]) == 1
-    assert "aggregator not available until M3" in capsys.readouterr().err
+    assert capsys.readouterr().err == "quota: push_url_not_configured\n"
+    assert not db.exists()

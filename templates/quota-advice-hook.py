@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEADLINE_S = 10
+DEADLINE_S = 20
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -57,7 +57,9 @@ def _repo(cwd: str | None) -> str | None:
     else:                                                  # a local path: /srv/git/owner/name.git
         path = url
     parts = path.strip("/").removesuffix(".git").split("/")
-    repo = "/".join(parts[-2:]) if len(parts) >= 2 else ""
+    if len(parts) < 2 or any(part in ("", ".", "..") for part in parts[-2:]):
+        return None
+    repo = "/".join(parts[-2:])
     return repo if _REPO.fullmatch(repo) else None
 
 
@@ -92,7 +94,9 @@ def main() -> int:
         if name == "UserPromptSubmit" and cache.is_file():
             old = json.loads(cache.read_text())
             expires = datetime.fromisoformat(old["expires_at"].replace("Z", "+00:00"))
-            if old.get("signature") == signature and datetime.now(timezone.utc) < expires:
+            sooner = datetime.fromisoformat(advice["expires_at"].replace("Z", "+00:00")) < expires
+            if old.get("signature") == signature and datetime.now(timezone.utc) < expires \
+                    and not sooner:
                 return 0
         print(text.rstrip())
         sys.stdout.flush()

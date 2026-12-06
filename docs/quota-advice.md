@@ -49,6 +49,9 @@ with the same deadline, unless that deadline passed or the eligible or blocked p
 
 `role_preferences` multiply a pool's weight for one role; `0` makes a pool ineligible for that role.
 
+Collect every 15 minutes or so: advice reads up to 10,000 readings per pool (about 104 days at
+that cadence), enough for burn priors from three earlier monthly windows.
+
 ## Engine settings
 
 All optional, under `engine:` in `quota.yaml`:
@@ -70,8 +73,8 @@ All optional, under `engine:` in `quota.yaml`:
 
 [`templates/quota-advice-hook.py`](../templates/quota-advice-hook.py) prints the advice at
 session start and again on a prompt only when the ranking, blocked pools or warnings changed or
-the advice expired, tracked per session. It makes one `advise --format bundle` call with a
-10-second limit, maps the path of the session's git remote to `--repo` (never its host or
+the advice expired or now expires sooner, tracked per session. It makes one `advise --format bundle` call with a
+20-second limit, maps the path of the session's git remote to `--repo` (never its host or
 credentials), takes extra arguments from `CORRAL_QUOTA_HOOK_ARGS` (for example
 `--config /path/corral.yaml`), and prints nothing on any error. Pair it with an
 instruction line such as:

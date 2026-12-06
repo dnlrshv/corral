@@ -393,15 +393,23 @@ def constraint_state(config: QuotaConfig, rows: list[dict], constraint_id: str, 
 
 def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: dict[str, list[dict]],
                refusals: list[dict], now: datetime, params: EngineParams, aging: Aging,
-               queued: dict[str, float] | None = None) -> PoolState:
-    """State of one pool. Shared constraints use every pool's readings of that constraint."""
-    own = sorted(own, key=_at)
+               queued: dict[str, float] | None = None,
+               cache: dict[str, ConstraintState] | None = None) -> PoolState:
+    """State of one pool. Shared constraints use every pool's readings of that constraint;
+    ``cache`` computes each constraint once however many pools share it."""
+    own = sorted(_valid_rows(own), key=_at)
     warnings = []
     if own and own[-1]["diagnostic"] is not None:
         warnings.append(f"last collection reported {own[-1]['diagnostic']}")
-    states = [constraint_state(config, by_constraint[cid], cid, now, params, aging, refusals,
-                               (queued or {}).get(cid, 0.0))
-              for cid in pool.constraints if by_constraint.get(cid)]
+    cache = {} if cache is None else cache
+    states = []
+    for cid in pool.constraints:
+        if not by_constraint.get(cid):
+            continue
+        if cid not in cache:
+            cache[cid] = constraint_state(config, by_constraint[cid], cid, now, params, aging,
+                                          refusals, (queued or {}).get(cid, 0.0))
+        states.append(cache[cid])
     if states:
         confidence = min((s.confidence for s in states), key=CONFIDENCES.index)
     elif own:
@@ -448,8 +456,20 @@ def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: 
                      tuple(warnings))
 
 
-def _unknown(pool: Pool, warning: str, params: EngineParams) -> PoolState:
-    return PoolState(pool, "unknown", (), 1.0, 1.0, None, None, params.borrow_delta_floor,
+def _valid_rows(rows: list[dict]) -> list[dict]:
+    valid = []
+    for row in rows:
+        try:
+            _at(row)
+        except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+            continue
+        valid.append(row)
+    return valid
+
+
+def _unknown(pool: Pool, warning: str, params: EngineParams,
+             blocked: datetime | None = None) -> PoolState:
+    return PoolState(pool, "unknown", (), 1.0, 1.0, None, blocked, params.borrow_delta_floor,
                      (warning,))
 
 
@@ -575,7 +595,8 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
         allocation.warnings.append("borrowed_without_surplus: no home pool is available")
 
     # Reset-proximity bias over known, available subscription pools (spec 6.3 step 4).
-    known = [p for p in subscriptions if states[p.id].known and states[p.id].binding is not None]
+    known = [p for p in subscriptions if states[p.id].known and states[p.id].binding is not None
+             and states[p.id].binding.hours_to_reset is not None]
     bias = {p.id: 1.0 for p in available}
     if known:
         # Unknown pools count as on pace (m' = 1), which keeps the abundance bias off.
@@ -600,19 +621,23 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
                          * preference(config, request.role, p.id))
     if not fallback_borrow and borrow_subs:
         s_ref = sum(base[p.id] for p in home_subs) / len(home_subs)
-        # Pools that share a donor's binding constraint share one surplus, not one each.
-        sharing: dict[str, int] = {}
+        # Pools that share a donor's binding constraint share one surplus: the group gets it
+        # once (at its best availability) and splits it by each pool's availability.
+        groups: dict[str, list[Pool]] = {}
         for p in borrow_subs:
-            if states[p.id].binding is not None:
-                sharing[states[p.id].binding.id] = sharing.get(states[p.id].binding.id, 0) + 1
-        for p in borrow_subs:
-            state = states[p.id]
-            surplus = max(0.0, state.m_long - 1.0 - state.delta) if state.known else 0.0
-            if state.binding is not None:
-                surplus /= sharing[state.binding.id]
-            # No reset bias here: the surplus already reflects how soon the donor resets.
-            weights[p.id] = s_ref * surplus * state.a_5h * preference(config, request.role, p.id)
-            allocation.borrowing.add(p.id)
+            key = states[p.id].binding.id if states[p.id].binding is not None else "pool:" + p.id
+            groups.setdefault(key, []).append(p)
+        for members in groups.values():
+            total_a = sum(states[p.id].a_5h for p in members)
+            best_a = max(states[p.id].a_5h for p in members)
+            for p in members:
+                state = states[p.id]
+                surplus = max(0.0, state.m_long - 1.0 - state.delta) if state.known else 0.0
+                part = state.a_5h / total_a if total_a > _EPS else 1.0 / len(members)
+                # No reset bias here: the surplus already reflects how soon the donor resets.
+                weights[p.id] = (s_ref * surplus * best_a * part
+                                 * preference(config, request.role, p.id))
+                allocation.borrowing.add(p.id)
     if metered:
         sub_ids = [p.id for p in subscriptions]
         s_sub = sum(base[pid] for pid in sub_ids)
@@ -678,17 +703,37 @@ def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
                 by_constraint.setdefault(item["id"], {})[(pid, observation["observed_at"])] = observation
     ordered: dict[str, list[dict]] = {}
     for cid, rows in by_constraint.items():
-        try:
-            ordered[cid] = sorted(rows.values(), key=_at)
-        except (QuotaError, ValueError, OverflowError):
-            ordered[cid] = []
+        valid = []
+        for row in rows.values():
+            try:
+                valid.append((_at(row), row))
+            except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+                continue                  # e.g. a stored row from before timestamps were bounded
+        # Ties: an exhaustion flag sorts after a clearance, so the conservative reading wins.
+        valid.sort(key=lambda pair: (pair[0], _item(pair[1], cid).get("provider_exhausted") is True))
+        ordered[cid] = [row for _, row in valid]
     shared_refusals = [row for rows in refusals.values() for row in rows]
     states = {}
+    cache: dict[str, ConstraintState] = {}
     for pid, pool in config.pools.items():
         mine = [r for r in shared_refusals if r["constraint"] in pool.constraints or r["pool"] == pid]
         try:
             states[pid] = pool_state(config, pool, histories.get(pid, []), ordered, mine,
-                                     now, params, aging)
+                                     now, params, aging, cache=cache)
         except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
-            states[pid] = _unknown(pool, "stored readings could not be evaluated", params)
+            # Keep any active refusal even when the readings cannot be evaluated.
+            states[pid] = _unknown(pool, "stored readings could not be evaluated", params,
+                                   _safe_refusal_block(mine, now))
     return states
+
+
+def _safe_refusal_block(refusals: list[dict], now: datetime) -> datetime | None:
+    active = []
+    for refusal in refusals:
+        try:
+            until = timestamp(refusal["until"])
+        except (QuotaError, KeyError, TypeError):
+            continue
+        if until > now:
+            active.append(until)
+    return max(active) if active else None

@@ -71,3 +71,23 @@ def test_local_path_origin_maps_to_repo(tmp_path):
     bin_dir, log = fake_corral(tmp_path)
     run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "cwd": str(repo)})
     assert "--repo acme/app" in log.read_text()
+
+
+
+def test_dot_dot_origin_is_not_a_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "../app.git"], check=True)
+    bin_dir, log = fake_corral(tmp_path)
+    run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "cwd": str(repo)})
+    assert "--repo" not in log.read_text()
+
+
+def test_an_earlier_deadline_is_printed_again(tmp_path):
+    bin_dir, _ = fake_corral(tmp_path)
+    run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "session_id": "s1"})
+    sooner = {**BUNDLE, "advice": {**BUNDLE["advice"], "expires_at": "2998-01-01T00:00:00Z"}}
+    bin_dir, _ = fake_corral(tmp_path, sooner)
+    again = run(tmp_path, bin_dir, {"hook_event_name": "UserPromptSubmit", "session_id": "s1"})
+    assert "pool-a" in again.stdout

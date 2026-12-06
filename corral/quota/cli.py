@@ -205,13 +205,13 @@ def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, no
     result = advise(store, config, now, role=args.role, context=context, pin=args.pin,
                     previous=previous, hold=last if within_tick else None)
     blocked = [row["pool"] for row in result["blocked"]]
-    if result["held"]:
-        # Same targets within the tick: keep their as_of, but remember a shortened deadline
-        # so they cannot be re-issued past it.
-        if timestamp(result["expires_at"]) < timestamp(last["expires_at"]):
-            store.save_advice(scope, timestamp(last["as_of"]), last["targets"],
-                              expires_at=result["expires_at"], blocked=blocked)
-    elif not args.pin and not args.no_record and result["targets"]:
+    if args.pin or args.no_record or not result["targets"]:
+        pass
+    elif result["held"]:
+        # Same targets within the tick: remember a shortened deadline so they cannot be
+        # re-issued past it (only if that publication is still the stored one).
+        store.shorten_advice(scope, last["as_of"], result["expires_at"])
+    else:
         store.save_advice(scope, now, result["targets"], expires_at=result["expires_at"],
                           blocked=blocked)
     if args.format == "json":

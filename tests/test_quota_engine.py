@@ -731,7 +731,7 @@ def test_an_alias_of_the_same_donor_adds_no_borrowing_capacity(tmp_path):
 
 def test_small_drop_without_reset_time_splits_the_fit():
     rows = [obs("p", NOW - timedelta(hours=3 - k), [("p:weekly", pct, NOW, 10080)])
-            for k, pct in enumerate([40.0, 42.0, 0.5, 2.5])]
+            for k, pct in enumerate([40.0, 42.0, 41.7, 43.7])]   # a 0.3-point drop: a reset
     for row in rows:
         row["constraints"][0]["resets_at"] = None
     burn = estimate_burn(rows, "p:weekly", rows[-1]["constraints"][0], NOW, 10080,
@@ -745,6 +745,18 @@ def test_full_usage_without_reset_time_is_not_neutral(tmp_path):
     row["constraints"][0]["resets_at"] = None
     states, _ = states_for(config, {"p": [row]})
     assert states["p"].m_long == pytest.approx(0.1)
+
+    class Fake:
+        def history(self, pool, limit=None):
+            return [row]
+
+        def refusals(self, pool):
+            return []
+
+        def assignments(self):
+            return []
+
+    assert advise(Fake(), config, NOW)["targets"] == {"p": 1.0}   # no crash without a reset time
 
 
 def test_paid_overflow_uses_one_aggregate_share(tmp_path):
@@ -808,3 +820,82 @@ def test_cli_hold_remembers_a_shortened_deadline(tmp_path, capsys, monkeypatch):
     assert second["held"] is True and second["targets"] == first["targets"]
     assert second["expires_at"].startswith(soon[:16])        # deadline shortened to 12:02
     assert third["held"] is False                            # recomputed after 12:02, not re-issued
+
+
+
+# ----------------------------------------------------------------- review round 3
+
+
+def test_equal_time_clearance_does_not_beat_exhaustion(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "acct", "constraints": ["acct:weekly"]},
+        "b": {"account": "acct", "constraints": ["acct:weekly"]},
+    })
+    reset, at = NOW + timedelta(days=2), NOW - timedelta(minutes=1)
+    histories = {"a": [obs("a", at, [("acct:weekly", 100.0, reset, 10080)], exhausted=True)],
+                 "b": [obs("b", at, [("acct:weekly", 99.0, reset, 10080)], exhausted=False)]}
+    states, _ = states_for(config, histories)
+    assert states["a"].blocked_until == reset and states["b"].blocked_until == reset
+
+
+def test_legacy_row_does_not_hide_a_refusal_or_valid_readings(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]},
+                                     "b": {"account": "b", "constraints": ["b:weekly"]}})
+    legacy = obs("a", NOW, [("a:weekly", 10.0, NOW + timedelta(days=1), 10080)])
+    legacy["observed_at"] = "9999-12-31T23:59:50Z"
+    good = linear("a", "a:weekly", 50.0, 0.5, 100, 10080)
+    refusal = {"pool": "a", "constraint": "a:weekly", "observed_at": iso(NOW),
+               "until": iso(NOW + timedelta(hours=2)), "schema_version": 1}
+    states, params = states_for(config, {"a": good + [legacy],
+                                         "b": linear("b", "b:weekly", 50.0, 0.5, 100, 10080)},
+                                {"a": [refusal]})
+    assert states["a"].confidence == "live" and states["a"].blocked_until is not None
+    assert "a" not in allocate(config, states, NOW, params, Request()).targets
+
+
+def test_alias_with_a_full_five_hour_window_keeps_the_group_surplus(tmp_path):
+    def borrowed(with_alias):
+        pools = {"home": {"account": "h", "constraints": ["h:weekly"]},
+                 "donor": {"account": "d", "constraints": ["d:weekly"]}}
+        if with_alias:
+            pools["alias"] = {"account": "d", "constraints": ["d:weekly", "d:5h"]}
+        config = write_config(tmp_path, pools, accounts={"h": ["personal"], "d": ["org"]})
+        histories = {"home": linear("home", "h:weekly", 50.0, 0.5, 100, 10080),
+                     "donor": linear("donor", "d:weekly", 10.0, 0.5, 10, 10080)}
+        if with_alias:
+            histories["alias"] = [obs("alias", NOW, [("d:5h", 100.0, NOW + timedelta(hours=2), 300)])]
+        states, params = states_for(config, histories)
+        result = allocate(config, states, NOW, params, Request(context="personal"))
+        return sum(v for pid, v in result.raw.items() if pid != "home")
+
+    assert borrowed(True) == pytest.approx(borrowed(False), abs=0.01)
+
+
+def test_many_aliases_with_long_histories_stay_fast(tmp_path):
+    import time
+
+    pools = {f"p{i}": {"account": "acct", "constraints": ["acct:weekly"]} for i in range(12)}
+    config = write_config(tmp_path, pools)
+    reset = NOW + timedelta(days=3)
+    rows = [obs("p0", NOW - timedelta(minutes=15 * k), [("acct:weekly", 50.0 - 0.01 * k, reset, 10080)])
+            for k in range(2000)]
+    histories = {pid: [{**row, "pool": pid} for row in rows] for pid in pools}
+    started = time.perf_counter()
+    states_for(config, histories)
+    assert time.perf_counter() - started < 5
+
+
+def test_no_record_and_stale_holds_never_rewrite_a_newer_publication(tmp_path):
+    from corral.execution.store import Store
+    from corral.quota.store import QuotaStore
+
+    store = QuotaStore(Store(tmp_path / "s.sqlite"))
+    store.save_advice("s", NOW, {"a": 1.0}, expires_at=iso(NOW + timedelta(minutes=30)), blocked=[])
+    store.save_advice("s", NOW + timedelta(minutes=3), {"a": 0.5, "b": 0.5},
+                      expires_at=iso(NOW + timedelta(minutes=33)), blocked=[])
+    store.save_advice("s", NOW + timedelta(minutes=1), {"a": 1.0},          # late, older call
+                      expires_at=iso(NOW + timedelta(minutes=31)), blocked=[])
+    store.shorten_advice("s", iso(NOW), iso(NOW + timedelta(minutes=2)))     # stale hold
+    last = store.last_advice("s")
+    assert last["targets"] == {"a": 0.5, "b": 0.5}
+    assert last["expires_at"] == iso(NOW + timedelta(minutes=33))

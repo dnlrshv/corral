@@ -119,8 +119,27 @@ class QuotaStore:
                  "targets": {safe_alias(k): float(v) for k, v in targets.items()},
                  "blocked": sorted(safe_alias(pool) for pool in blocked)}
         with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (ADVICE, scope)).fetchone()
+            # Never let a slower, older call overwrite a newer publication.
+            if row and timestamp(json.loads(row[0])["as_of"]) > as_of:
+                return
             db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)",
                        (ADVICE, scope, canonical(state)))
+
+    def shorten_advice(self, scope: str, as_of: str, expires_at: str) -> None:
+        """Move the stored deadline earlier, only if ``as_of`` is still the stored publication."""
+        with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (ADVICE, scope)).fetchone()
+            if not row:
+                return
+            state = json.loads(row[0])
+            if state["as_of"] != as_of or timestamp(expires_at) >= timestamp(state["expires_at"]):
+                return
+            state["expires_at"] = iso(timestamp(expires_at))
+            db.execute("UPDATE records SET value=? WHERE kind=? AND key=?",
+                       (canonical(state), ADVICE, scope))
 
     def last_advice(self, scope: str) -> dict | None:
         with self.store.transaction() as db:

@@ -7,7 +7,7 @@ from corral.cli import main
 from corral.execution.store import Store
 from corral.quota import cli
 from corral.quota.collectors import transport
-from corral.quota.schema import UTC
+from corral.quota.schema import UTC, iso
 from corral.quota.store import QuotaStore
 
 NOW = datetime(2026, 12, 5, 21, tzinfo=UTC)
@@ -172,3 +172,53 @@ def test_cli_push_requires_configured_aggregator_url(project, capsys):
     assert main(["quota", "collect", "--push"]) == 1
     assert capsys.readouterr().err == "quota: push_url_not_configured\n"
     assert not db.exists()
+
+
+def test_bank_adds_counts_lists_active_manual_credits_and_clears(project, monkeypatch, capsys):
+    later = iso(NOW + timedelta(hours=4))
+    assert main(["quota", "bank", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+    for args in (["--expires", later], ["--expires", RESET, "--count", "2"], ["--expires", RESET]):
+        assert main(["quota", "bank", "pool-a", *args]) == 0
+    assert main(["quota", "bank", "--list"]) == 0
+    assert capsys.readouterr().out == f"pool-a {RESET} 3\npool-a {later} 1\n"
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(hours=3))
+    assert main(["quota", "bank", "--list"]) == 0
+    assert capsys.readouterr().out == f"pool-a {later} 1\n"
+    assert main(["quota", "bank", "pool-a", "--clear"]) == 0
+    assert main(["quota", "bank", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_expect_reset_replaces_lists_and_clears(project, monkeypatch, capsys):
+    for time, delta in [
+        ("+12h", timedelta(hours=12)), ("+2d", timedelta(days=2)), ("+90m", timedelta(minutes=90)),
+        (RESET, timedelta(hours=2, minutes=10)), ("2026-12-06T00:10+01:00", timedelta(hours=2, minutes=10)),
+    ]:
+        assert main(["quota", "expect-reset", "pool-a", "--at", time]) == 0
+        assert main(["quota", "expect-reset", "--list"]) == 0
+        assert capsys.readouterr().out == f"pool-a {iso(NOW + delta)}\n"
+    assert main(["quota", "expect-reset", "pool-a", "--clear"]) == 0
+    assert main(["quota", "expect-reset", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "41", "--resets-at", RESET]) == 0
+    assert main(["quota", "expect-reset", "pool-a", "--at", "+90m"]) == 0
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=10))
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "1", "--resets-at", RESET]) == 0
+    assert main(["quota", "expect-reset", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("args", [
+    ["bank", "pool-a", "--expires", RESET, "--count", "0"],
+    ["bank", "pool-a", "--clear", "--count", "2"],
+    ["bank", "pool-a", "--list"],
+    ["bank", "pool-a", "--expires", iso(NOW)],
+    ["expect-reset", "pool-a", "--at", "+0m"],
+    ["expect-reset", "pool-a", "--at", "+999999999d"],
+    ["expect-reset", "unknown", "--at", "+1h"],
+])
+def test_reset_commands_validate_inputs(project, capsys, args):
+    assert main(["quota", *args]) == 1
+    assert capsys.readouterr().err.startswith("quota: ")

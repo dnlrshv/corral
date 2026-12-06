@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
@@ -56,6 +57,17 @@ def add_quota_parser(sub) -> None:
     refusal.add_argument("pool")
     refusal.add_argument("--constraint", required=True)
     refusal.add_argument("--until", required=True)
+    bank = commands.add_parser("bank", help="Manage manually banked resets")
+    expect = commands.add_parser("expect-reset", help="Manage expected ad-hoc resets")
+    for parser, option in ((bank, "--expires"), (expect, "--at")):
+        parser.add_argument("pool", nargs="?")
+        action = parser.add_mutually_exclusive_group(required=True)
+        action.add_argument(option, dest="reset_time",
+                            help="Timezone-qualified ISO timestamp" +
+                            (" or +12h, +2d, +90m" if parser is expect else ""))
+        action.add_argument("--clear", action="store_true")
+        action.add_argument("--list", action="store_true")
+    bank.add_argument("--count", type=int, help="Number of credits to add (default 1)")
     snapshot = commands.add_parser("snapshot", help="Show the latest stored observation per pool")
     snapshot.add_argument("--json", action="store_true")
     check = commands.add_parser("check", help="Validate config and check local collector readiness")
@@ -79,7 +91,7 @@ def add_quota_parser(sub) -> None:
     from corral.quota.run import add_run_parser
 
     run_parser = add_run_parser(commands)
-    for parser in (collect, record, refusal, snapshot, check, advise, assign, serve, run_parser):
+    for parser in (collect, record, refusal, bank, expect, snapshot, check, advise, assign, serve, run_parser):
         _options(parser, argparse.SUPPRESS)
         parser.set_defaults(handler=_run)
 
@@ -123,6 +135,9 @@ def _run(args: argparse.Namespace) -> int:
             return 0
         if command == "advise":
             return _advise(args, config, store, now)
+        if command in {"bank", "expect-reset"}:
+            _reset_plan(args, config, store, now)
+            return 0
         if command == "assign":
             if args.pool not in config.pools:
                 raise QuotaError("pool is not configured")
@@ -157,6 +172,64 @@ def _run(args: argparse.Namespace) -> int:
     except (sqlite3.Error, StoreSchemaError, OSError):
         print("quota: could not access the local Store", file=sys.stderr)
     return 1
+
+
+def _reset_time(value: str) -> datetime:
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if at.tzinfo is not None:
+            return timestamp(iso(at))
+    except (ValueError, OverflowError):
+        pass
+    raise QuotaError("expected a timezone-qualified ISO timestamp")
+
+
+def _expected_time(value: str, now: datetime) -> datetime:
+    if match := re.fullmatch(r"\+([0-9]{1,9})([dhm])", value):
+        amount = int(match[1])
+        try:
+            return now + timedelta(minutes=amount * {"d": 1440, "h": 60, "m": 1}[match[2]])
+        except OverflowError:
+            raise QuotaError("expected reset time out of range") from None
+    return _reset_time(value)
+
+
+def _reset_plan(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, now: datetime) -> None:
+    banked = args.quota_command == "bank"
+    count = getattr(args, "count", None)
+    if count is not None and args.reset_time is None:
+        raise QuotaError("--count requires --expires")
+    if args.list:
+        if args.pool is not None:
+            raise QuotaError("--list does not take a pool")
+        if banked:
+            for pool, credits in store.banked_resets().items():
+                if pool in config.pools:
+                    for at, n in sorted(credits.items(), key=lambda entry: timestamp(entry[0])):
+                        if timestamp(at) > now:
+                            print(pool, at, n)
+        else:
+            from corral.quota.advice import HISTORY_LIMIT
+            from corral.quota.engine import active_expectation, constraint_histories
+
+            expected = {pid: row for pid, row in store.expected_resets().items()
+                        if pid in config.pools and timestamp(row["at"]) > now}
+            if expected:
+                ordered = constraint_histories(
+                    {pid: store.history(pid, limit=HISTORY_LIMIT) for pid in config.pools}, now)
+                for pool, row in expected.items():
+                    at = active_expectation(row, config.pools[pool].constraints, ordered, now)
+                    if at:
+                        print(pool, iso(at))
+        return
+    if args.pool not in config.pools:
+        raise QuotaError("pool is not configured")
+    if args.clear:
+        store.clear_reset(args.pool, banked=banked)
+    elif banked:
+        store.bank_reset(args.pool, _reset_time(args.reset_time), 1 if count is None else count, now)
+    else:
+        store.expect_reset(args.pool, _expected_time(args.reset_time, now), now)
 
 
 def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -> int:
@@ -228,7 +301,7 @@ def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, no
         store.shorten_advice(scope, last["as_of"], result["expires_at"])
     else:
         store.save_advice(scope, now, result["targets"], expires_at=result["expires_at"],
-                          blocked=blocked)
+                          blocked=blocked, planning_horizons=result.get("planning_horizons"))
     if args.format == "json":
         print(json.dumps(result, sort_keys=True))
     elif args.format == "bundle":

@@ -1,4 +1,4 @@
-"""Append-only quota observations and refusals in the execution Store."""
+"""Quota history and local planning state in the execution Store."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from sqlite3 import Connection
 
 from corral.execution.store import Store, canonical, digest
-from corral.quota.schema import QuotaError, iso, number, safe_alias, timestamp
+from corral.quota.schema import QuotaError, iso, number, reset_count, safe_alias, timestamp
 from corral.quota.schema import validate_observation, validate_refusal
 
 OBSERVATION = "quota.observation.v1"
@@ -18,6 +18,8 @@ POLL_STATE = "quota.poll-state.v1"
 ASSIGNMENT = "quota.assignment.v1"
 COOLDOWN = "quota.cooldown.v1"
 ADVICE = "quota.advice.v1"
+BANK = "quota.bank.v1"
+EXPECTED_RESET = "quota.expected-reset.v1"
 MAX_ASSIGNMENTS = 5000
 _POOL_RANGE = "kind=? AND key>? AND key<?"
 
@@ -71,6 +73,37 @@ class QuotaStore:
     def append_refusal(self, value: dict) -> bool:
         row = validate_refusal(value)
         return self.store.put_once(REFUSAL, _key(row) + "!" + row["constraint"], row)
+
+    def bank_reset(self, pool: str, expires_at: datetime, count: int, now: datetime) -> None:
+        pool = safe_alias(pool)
+        expiry = iso(timestamp(iso(expires_at)))
+        if expires_at <= now or reset_count(count) == 0:
+            raise QuotaError("banking requires a future expiry and a positive count")
+        with self.store.transaction() as db:
+            old = db.execute("SELECT value FROM records WHERE kind=? AND key=?", (BANK, pool)).fetchone()
+            credits = {at: n for at, n in json.loads(old[0]).items() if timestamp(at) > now} if old else {}
+            credits[expiry] = reset_count(credits.get(expiry, 0) + count)
+            db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)", (BANK, pool, canonical(credits)))
+
+    def expect_reset(self, pool: str, at: datetime, now: datetime) -> None:
+        pool = safe_alias(pool)
+        if at <= now:
+            raise QuotaError("expected reset must be in the future")
+        row = {"at": iso(timestamp(iso(at))), "recorded_at": iso(timestamp(iso(now)))}
+        with self.store.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)",
+                       (EXPECTED_RESET, pool, canonical(row)))
+
+    def clear_reset(self, pool: str, *, banked: bool) -> None:
+        kind = BANK if banked else EXPECTED_RESET
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind=? AND key=?", (kind, safe_alias(pool)))
+
+    def banked_resets(self) -> dict[str, dict[str, int]]:
+        return self.store.records(BANK)
+
+    def expected_resets(self) -> dict[str, dict]:
+        return self.store.records(EXPECTED_RESET)
 
     def history(self, pool: str, *, limit: int | None = None) -> list[dict]:
         """Observations newest first. Limit applies within the pool."""
@@ -181,11 +214,13 @@ class QuotaStore:
         return [json.loads(row[0]) for row in reversed(rows)]
 
     def save_advice(self, scope: str, as_of: datetime, targets: dict[str, float], *,
-                    expires_at: str, blocked: list[str]) -> None:
+                    expires_at: str, blocked: list[str], planning_horizons: dict | None = None) -> None:
         """Remember the last published advice per request scope, for damping and holding."""
         state = {"as_of": iso(as_of), "expires_at": iso(timestamp(expires_at)),
                  "targets": {safe_alias(k): float(v) for k, v in targets.items()},
                  "blocked": sorted(safe_alias(pool) for pool in blocked)}
+        if planning_horizons:
+            state["planning_horizons"] = planning_horizons
         with self.store.transaction() as db:
             row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
                              (ADVICE, scope)).fetchone()

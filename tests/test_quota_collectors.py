@@ -466,6 +466,37 @@ def test_codex_rpc_all_buckets_and_scoped_process(setup, monkeypatch, responses,
     assert set(kwargs["env"]) <= {"PATH", "HOME", "LANG", "CODEX_HOME"}
 
 
+def test_codex_keeps_only_available_reset_credit_counts_and_expiries(setup, monkeypatch, responses):
+    build, store = setup
+    plugin = build("codex-app-server", windows={"codex/primary": "acct-a:5h"})
+
+    def credit(status, hours, reset_type="codexRateLimits"):
+        return {"status": status, "resetType": reset_type, "id": "private-credit-id",
+                "title": "private title", "description": "private description",
+                "grantedAt": NOW.timestamp(), "expiresAt": (NOW + timedelta(hours=hours)).timestamp()}
+
+    raw = responses["codex"] | {"rateLimitResetCredits": {"availableCount": 5, "credits": [
+        credit("available", 24), credit("used", 1), credit("available", 0),
+        credit("expired", 3), credit("available", 12), credit("available", 1, "other"),
+    ]}}
+    payload = json.dumps({"id": 2, "result": raw}).encode() + b"\n"
+    fake_rpc(monkeypatch, [b'{"id":1,"result":{}}\n', payload])
+    row, = plugin.collect()
+    store.append_observation(row)
+    saved, = store.history("pool-a")
+    assert saved["reset_credits"] == {
+        "available": 2, "expires_at": ["2026-12-06T09:00:00Z", "2026-12-06T21:00:00Z"],
+    }
+    assert "private" not in json.dumps(saved)
+
+    raw["rateLimitResetCredits"]["credits"] = [credit("available", n) for n in range(20, 0, -1)]
+    monkeypatch.setattr(codex_app_server, "_read_live", lambda *_args: raw)
+    row, = plugin.collect()
+    assert row["reset_credits"]["available"] == 20
+    assert len(row["reset_credits"]["expires_at"]) == 16
+    assert row["reset_credits"]["expires_at"][0] == "2026-12-05T22:00:00Z"
+
+
 @pytest.mark.parametrize(("chunks", "diagnostic"), [
     ([], "unavailable"),
     (None, "timeout"),
@@ -498,6 +529,7 @@ def test_codex_fallback_uses_newest_valid_record_and_its_own_age(setup, monkeypa
     assert row["confidence"] == "cached" and row["diagnostic"] == "unavailable"
     assert row["observed_at"] == "2026-12-05T20:50:00Z"
     assert row["constraints"][0]["pct_used"] == 2
+    assert "reset_credits" not in row
     assert store.append_observation(row)
     assert not store.append_observation(row, skip_cached=True)
 

@@ -12,7 +12,9 @@ from corral.quota.collectors.base import CollectorError, WindowProvider, window
 from corral.quota.collectors.transport import (
     MAX_RESPONSE_BYTES, binary_ready, environment, epoch, provider_reset, read_chunk,
 )
-from corral.quota.schema import WINDOW_MINUTES, Diagnostic, QuotaError, load_json, number, timestamp
+from corral.quota.schema import (
+    MAX_RESET_EXPIRIES, WINDOW_MINUTES, Diagnostic, QuotaError, iso, load_json, number, timestamp,
+)
 
 _FALLBACK_TAIL_BYTES = 4 * 1024 * 1024
 _LABELS = {minutes: label for label, minutes in WINDOW_MINUTES.items()}
@@ -56,6 +58,27 @@ def _buckets(raw):
                 minutes, row.get("providerExhausted", row.get("provider_exhausted")),
             ))
     return readings
+
+
+def _reset_credits(raw: dict, now) -> dict | None:
+    data = raw.get("rateLimitResetCredits")
+    if not isinstance(data, dict) or not isinstance(data.get("credits"), list):
+        return None
+    expiries = []
+    for credit in data["credits"]:
+        if not isinstance(credit, dict) or credit.get("status") != "available" \
+                or credit.get("resetType") != "codexRateLimits":
+            continue
+        try:
+            expires = timestamp(epoch(credit.get("expiresAt")))
+        except QuotaError:
+            # The optional credit metadata must not discard otherwise good window readings.
+            return None
+        if expires > now:
+            expiries.append(expires)
+    # Count the eligible rows, not the aggregate, which cannot distinguish type or elapsed expiry.
+    return {"available": len(expiries),
+            "expires_at": [iso(at) for at in sorted(expiries)[:MAX_RESET_EXPIRIES]]}
 
 
 class _RPC:
@@ -174,12 +197,13 @@ class CodexAppServer(WindowProvider):
             problem = self.probe()
             if problem is not None:
                 raise CollectorError(problem)
-            readings = _buckets(_read_live(
+            raw = _read_live(
                 self.options["binary"], self.options["config_dir"], self.timeout,
-            ))
+            )
+            readings = _buckets(raw)
             if not readings:
                 raise CollectorError(Diagnostic.NO_QUOTA_DATA)
-            return self.readings(readings)
+            return self.readings(readings, reset_credits=_reset_credits(raw, self.now))
         except CollectorError as exc:
             code = exc.code
         except OSError:

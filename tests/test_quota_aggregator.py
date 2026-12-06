@@ -19,7 +19,7 @@ from corral.quota.collectors.claude_oauth_usage import ClaudeOAuthUsage
 from corral.quota.config import load_quota_config
 from corral.quota.push import push_observations
 from corral.quota.schema import UTC, QuotaError, iso
-from corral.quota.server import create_server
+from corral.quota.server import _Handler, create_server
 from corral.quota.store import QuotaStore
 from corral.quota.wire import MAX_BATCH, MAX_BODY, PREFIX
 
@@ -169,6 +169,21 @@ def test_request_sizes_types_and_batch_processing(request_quota, store):
         {"index": 5, "code": "invalid_observation"},
     ]})
     assert store.history("pool-a") == [reading(1), reading()]
+
+
+def test_observation_handler_validates_and_stores_reset_credits_without_transport(setup, store):
+    handler = SimpleNamespace(server=SimpleNamespace(
+        now=lambda: NOW, config=load_quota_config(setup.repo / "quota.yaml"), store=store,
+        auth=SimpleNamespace(check_aliases=lambda *_aliases: None),
+    ))
+    expiry = "2026-12-05T22:00:00Z"
+    row = reading(reset_credits={"available": 1, "expires_at": [expiry]})
+    bad = reading(1, reset_credits={"available": 1, "expires_at": [expiry], "id": "private"})
+    result = _Handler._observations(handler, [row, bad], frozenset({"pool-a"}))
+    assert result == {"accepted": 1, "duplicates": 0, "rejected": [
+        {"index": 1, "code": "invalid_observation"},
+    ]}
+    assert store.history("pool-a") == [row]
 
 
 def test_simultaneous_replays_append_once(request_quota, store):

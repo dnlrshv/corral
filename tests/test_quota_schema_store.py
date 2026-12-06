@@ -80,6 +80,29 @@ def test_normalizes_utc_and_checks_previous_timestamp():
         validate_observation(shifted, previous_observed_at=reading()["observed_at"])
 
 
+def test_reset_credits_are_optional_and_expiries_are_normalized():
+    assert "reset_credits" not in validate_observation(reading())
+    expiry = "2026-12-06T01:00:00+02:00"
+    credits = {"available": 2, "expires_at": ["2026-12-06T00:00:00Z", expiry]}
+    assert validate_observation(reading(reset_credits=credits))["reset_credits"] == {
+        "available": 2, "expires_at": ["2026-12-05T23:00:00Z", "2026-12-06T00:00:00Z"],
+    }
+    empty = {"available": 0, "expires_at": []}
+    assert validate_observation(reading(reset_credits=empty))["reset_credits"] == empty
+
+
+@pytest.mark.parametrize("credits", [
+    None, {}, {"available": True, "expires_at": []}, {"available": -1, "expires_at": []},
+    {"available": 0, "expires_at": ["2026-12-05T23:00:00Z"]},
+    {"available": 1, "expires_at": ["2026-12-05T23:00:00"]},
+    {"available": 17, "expires_at": ["2026-12-05T23:00:00Z"] * 17},
+    {"available": 1, "expires_at": [], "title": "not part of the wire format"},
+])
+def test_bad_reset_credits_are_rejected(credits):
+    with pytest.raises(QuotaError):
+        validate_observation(reading(reset_credits=credits))
+
+
 def test_json_rejects_size_duplicate_keys_and_nonfinite_values():
     for data in (b'{"a":1,"a":2}', b'NaN', b'Infinity', b'x' * 41):
         with pytest.raises(QuotaError):

@@ -32,12 +32,14 @@ class CollectorError(Exception):
 
 def observation(pool: Pool, at: datetime, *, confidence: str = "live",
                 diagnostic: Diagnostic | None = None, constraints: list[dict] | None = None,
-                balance: dict | None = None, collector: str | None = None) -> dict:
+                balance: dict | None = None, collector: str | None = None,
+                reset_credits: dict | None = None) -> dict:
     return validate_observation({
         "schema_version": SCHEMA_VERSION, "observed_at": iso(at),
         "collector": collector or pool.collector.name, "pool": pool.id, "kind": pool.kind,
         "confidence": confidence, "diagnostic": diagnostic.value if diagnostic else None,
         "constraints": constraints or [], "balance": balance,
+        **({"reset_credits": reset_credits} if reset_credits is not None else {}),
     })
 
 
@@ -99,7 +101,7 @@ class WindowProvider(Provider):
         return [matches[cid] for cid in pool.constraints if cid in matches]
 
     def readings(self, windows: list[Window], *, at: datetime | None = None, cached: bool = False,
-                 diagnostic: Diagnostic | None = None) -> list[dict]:
+                 diagnostic: Diagnostic | None = None, reset_credits: dict | None = None) -> list[dict]:
         results = []
         for pool in self.pools:
             observed_at = at or self.now
@@ -109,7 +111,7 @@ class WindowProvider(Provider):
                     raise CollectorError(Diagnostic.NO_QUOTA_DATA)
                 results.append(observation(
                     pool, observed_at, confidence="cached" if cached else "live",
-                    constraints=constraints, diagnostic=diagnostic,
+                    constraints=constraints, diagnostic=diagnostic, reset_credits=reset_credits,
                 ))
             except (QuotaError, CollectorError) as exc:
                 code = exc.code if isinstance(exc, CollectorError) else Diagnostic.PARSE_ERROR

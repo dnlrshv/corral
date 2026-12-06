@@ -38,6 +38,9 @@ pools:
     collector: {type: metered-balance, adapter: deepseek, auth_env: EXAMPLE_QUOTA_AUTH}
 engine:
   cached_after_minutes: 5
-  stale_after_minutes: 30       # Label becomes estimated; M1 does not extrapolate.
+  stale_after_minutes: 30       # Label becomes estimated; advice extrapolates from burn.
   stale_label_after_minutes: 120
   unknown_after_hours: 48
+  # Engine tunables (all optional; see docs/quota-advice.md): lambda, gamma_base, eta, ...
+role_preferences:
+  review: {pool-a: 1.0, pool-c: 0.5}   # 0 would make a pool ineligible for the role

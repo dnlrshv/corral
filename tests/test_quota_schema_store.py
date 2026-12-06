@@ -173,7 +173,8 @@ def config_data():
 
 def test_config_shared_constraint_and_future_blocks(tmp_path):
     data = config_data() | {
-        "role_preferences": [None], "engine": {"future_key": ["not validated"]}, "aggregator": False,
+        "role_preferences": {"review": {"pool-a": 0.5}}, "engine": {"future_key": ["not validated"]},
+        "aggregator": False,
     }
     path = tmp_path / "quota.yaml"
     path.write_text(json.dumps(data))
@@ -183,7 +184,11 @@ def test_config_shared_constraint_and_future_blocks(tmp_path):
     assert config.pools["pool-a"].constraints == config.pools["pool-b"].constraints
     assert config.constraints == {"acct-a:5h": 300}
     assert config.profile_pools == {"profile-a": "pool-a", "profile-b": "pool-b"}
-    assert config.role_preferences == [None]
+    assert config.role_preferences == {"review": {"pool-a": 0.5}}
+    for bad in ([None], {"review": {"missing": 1}}, {"review": {"pool-a": -1}}):
+        path.write_text(json.dumps(data | {"role_preferences": bad}))
+        with pytest.raises(QuotaError):
+            load_quota_config(path)
     assert config.engine == {"future_key": ["not validated"]}
     assert config.aggregator is False
 

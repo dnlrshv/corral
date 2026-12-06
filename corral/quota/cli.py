@@ -18,7 +18,7 @@ from corral.quota.aging import Aging
 from corral.quota.collectors import groups
 from corral.quota.collectors.base import observation
 from corral.quota.config import QuotaConfig, load_quota_config
-from corral.quota.schema import SCHEMA_VERSION, UTC, Diagnostic, QuotaError, iso
+from corral.quota.schema import SCHEMA_VERSION, UTC, Diagnostic, QuotaError, iso, timestamp
 from corral.quota.store import QuotaStore
 
 
@@ -58,7 +58,21 @@ def add_quota_parser(sub) -> None:
     snapshot = commands.add_parser("snapshot", help="Show the latest stored observation per pool")
     snapshot.add_argument("--json", action="store_true")
     check = commands.add_parser("check", help="Validate config and check local collector readiness")
-    for parser in (collect, record, refusal, snapshot, check):
+    advise = commands.add_parser("advise", help="Rank quota pools for the next piece of work")
+    advise.add_argument("--role", help="Task role, used for role_preferences")
+    scope = advise.add_mutually_exclusive_group()
+    scope.add_argument("--repo", help="owner/name, mapped to a context")
+    scope.add_argument("--context", help="Explicit context tag")
+    advise.add_argument("--pin", help="Pool to use regardless of the advice")
+    advise.add_argument("--format", choices=("text", "json"), default="text")
+    advise.add_argument("--no-record", action="store_true",
+                        help="Do not remember these targets for damping")
+    assign = commands.add_parser("assign", help="Record work routed to a pool")
+    assign.add_argument("pool")
+    assign.add_argument("--size", type=float, default=1.0, help="Estimated job size (default 1)")
+    assign.add_argument("--role")
+    assign.add_argument("--context")
+    for parser in (collect, record, refusal, snapshot, check, advise, assign):
         _options(parser, argparse.SUPPRESS)
         parser.set_defaults(handler=_run)
 
@@ -94,6 +108,13 @@ def _run(args: argparse.Namespace) -> int:
             return _collect(args, config, store)
         if command == "snapshot":
             _snapshot(config, store, now, as_json=args.json)
+            return 0
+        if command == "advise":
+            return _advise(args, config, store, now)
+        if command == "assign":
+            if args.pool not in config.pools:
+                raise QuotaError("pool is not configured")
+            store.append_assignment(args.pool, args.size, now, role=args.role, context=args.context)
             return 0
         pool = config.pools.get(args.pool)
         if pool is None or args.constraint not in pool.constraints:
@@ -138,10 +159,40 @@ def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -
     return 0 if ok else 1
 
 
+def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, now: datetime) -> int:
+    from corral.quota.advice import advise, render_text
+    from corral.quota.engine import EngineParams, Request, resolve_context
+
+    if args.pin and args.pin not in config.pools:
+        raise QuotaError("pinned pool is not configured")
+    context = resolve_context(config, Request(context=args.context, repo=args.repo))
+    scope = f"{args.role or '-'}|{context or '-'}"
+    params = EngineParams.from_engine(config.engine)
+    previous = None
+    last = None if args.pin else store.last_advice(scope)
+    age = (now - timestamp(last["as_of"])).total_seconds() if last else None
+    if age is not None and age <= params.damping_memory_minutes * 60:
+        previous = last["targets"]
+    # One damping step per tick: frequent callers (hooks) must not compound the move.
+    hold = age is not None and age < params.damping_tick_minutes * 60
+    result = advise(store, config, now, role=args.role, context=context, pin=args.pin,
+                    previous=previous, hold=hold)
+    if not hold and not args.pin and not args.no_record and result["targets"]:
+        store.save_advice(scope, now, result["targets"])
+    if args.format == "json":
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(render_text(result))
+    return 0
+
+
 def _snapshot(config: QuotaConfig, store: QuotaStore, now: datetime, *, as_json: bool) -> None:
+    from corral.quota.advice import derived
+
     aging = Aging.from_engine(config.engine)
-    pools = [aging.snapshot(row, now) for pool, row in store.latest_per_pool().items()
-             if pool in config.pools]
+    state = derived(store, config, now)
+    pools = [{**aging.snapshot(row, now), "derived": state.get(pool)}
+             for pool, row in store.latest_per_pool().items() if pool in config.pools]
     if as_json:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "as_of": iso(now), "pools": pools},
                          sort_keys=True))

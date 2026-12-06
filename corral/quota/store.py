@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timedelta
 
 from corral.execution.store import Store, canonical, digest
-from corral.quota.schema import QuotaError, iso, safe_alias, timestamp
+from corral.quota.schema import QuotaError, iso, number, safe_alias, timestamp
 from corral.quota.schema import validate_observation, validate_refusal
 
 OBSERVATION = "quota.observation.v1"
 REFUSAL = "quota.refusal.v1"
 POLL_STATE = "quota.poll-state.v1"
+ASSIGNMENT = "quota.assignment.v1"
+ADVICE = "quota.advice.v1"
+MAX_ASSIGNMENTS = 5000
 _POOL_RANGE = "kind=? AND key>? AND key<?"
 
 
@@ -76,6 +80,39 @@ class QuotaStore:
                 (OBSERVATION, OBSERVATION),
             ).fetchall()
         return {row["pool"]: row for (raw,) in rows if (row := json.loads(raw))}
+
+    def append_assignment(self, pool: str, size: float, at: datetime, *,
+                          role: str | None = None, context: str | None = None) -> None:
+        """Record routed work (estimated job size) for the controller's base shares."""
+        size = number(size)
+        if not 0 < size <= 1_000_000:
+            raise QuotaError("assignment size must be within (0, 1e6]")
+        row = {"pool": safe_alias(pool), "size": size, "at": iso(at),
+               "role": safe_alias(role) if role else None,
+               "context": safe_alias(context) if context else None}
+        self.store.put_once(ASSIGNMENT, iso(at) + "!" + uuid.uuid4().hex, row)
+
+    def assignments(self) -> list[dict]:
+        """The newest assignments, oldest first."""
+        with self.store.transaction() as db:
+            rows = db.execute(
+                "SELECT value FROM records WHERE kind=? ORDER BY key DESC LIMIT ?",
+                (ASSIGNMENT, MAX_ASSIGNMENTS),
+            ).fetchall()
+        return [json.loads(row[0]) for row in reversed(rows)]
+
+    def save_advice(self, scope: str, as_of: datetime, targets: dict[str, float]) -> None:
+        """Remember the last published targets per request scope, for damping."""
+        state = {"as_of": iso(as_of), "targets": {safe_alias(k): float(v) for k, v in targets.items()}}
+        with self.store.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)",
+                       (ADVICE, scope, canonical(state)))
+
+    def last_advice(self, scope: str) -> dict | None:
+        with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (ADVICE, scope)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def claim_poll(self, source: tuple, now: datetime, interval: timedelta) -> tuple[bool, dict | None]:
         """Reserve a poll interval across CLI processes, even if the request fails.

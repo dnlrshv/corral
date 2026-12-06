@@ -47,6 +47,9 @@ def test_record_refusal_and_snapshot_local_store(project, capsys):
     assert main(["quota", "refusal", "pool-a", "--constraint", "acct-a:weekly", "--until", RESET]) == 0
     assert main(["quota", "snapshot", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
+    derived = result["pools"][0].pop("derived")
+    assert derived["blocked_until"] == RESET  # the refusal is active
+    assert [item["id"] for item in derived["constraints"]] == ["acct-a:5h"]
     assert result == {
         "schema_version": 1, "as_of": "2026-12-05T21:00:00Z", "pools": [{
             "schema_version": 1, "observed_at": "2026-12-05T21:00:00Z", "collector": "manual",

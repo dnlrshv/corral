@@ -1,0 +1,471 @@
+"""Quota engine: numeric fixtures from docs/quota-routing.md section 11, plus burn estimation."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from corral.cli import main as corral_main
+from corral.quota.advice import advise, render_text
+from corral.quota.aging import Aging
+from corral.quota.config import load_quota_config
+from corral.quota.engine import (
+    EngineParams, Request, all_states, allocate, estimate_burn, routed_shares,
+    soft_clip,
+)
+from corral.quota.schema import iso
+
+NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+CLIP = 10.0
+
+
+def m_(value: float) -> float:
+    return soft_clip(value, CLIP)
+
+
+def write_config(tmp_path: Path, pools: dict, *, accounts: dict | None = None,
+                 extra: str = "") -> object:
+    lines = ["schema_version: 1", "default_context: personal", "accounts:"]
+    accounts = accounts or {pool["account"]: ["personal", "org"] for pool in pools.values()}
+    for account, homes in accounts.items():
+        lines.append(f"  {account}: {{home_contexts: [{', '.join(homes)}]}}")
+    lines.append("pools:")
+    for pid, pool in pools.items():
+        lines.append(f"  {pid}:")
+        lines.append(f"    account: {pool['account']}")
+        lines.append(f"    kind: {pool.get('kind', 'subscription')}")
+        lines.append(f"    constraints: [{', '.join(pool.get('constraints', []))}]")
+        if "prior_weight" in pool:
+            lines.append(f"    prior_weight: {pool['prior_weight']}")
+        lines.append("    collector: {type: manual}")
+    lines.append("constraints: {x:monthly: {window_minutes: 43200}}")
+    lines.append("engine: {blend_hours: 0.5}")
+    path = tmp_path / "quota.yaml"
+    path.write_text("\n".join(lines) + "\n" + extra)
+    return load_quota_config(path)
+
+
+def obs(pool: str, at: datetime, readings: list[tuple], *, confidence: str = "live",
+        exhausted: bool | None = None, diagnostic: str | None = None) -> dict:
+    constraints = []
+    for cid, pct, resets_at, window in readings:
+        item = {"id": cid, "pct_used": pct, "resets_at": iso(resets_at), "window_minutes": window}
+        if exhausted is not None:
+            item["provider_exhausted"] = exhausted
+        constraints.append(item)
+    return {"schema_version": 1, "observed_at": iso(at), "collector": "manual", "pool": pool,
+            "kind": "subscription", "confidence": confidence, "diagnostic": diagnostic,
+            "constraints": constraints, "balance": None}
+
+
+def linear(pool: str, cid: str, pct_now: float, burn: float, hours_to_reset: float,
+           window: int, *, samples: int = 4, step_h: float = 1.0) -> list[dict]:
+    """Samples ending at NOW with an exact burn (pct/h) in the current epoch."""
+    resets = NOW + timedelta(hours=hours_to_reset)
+    return [obs(pool, NOW - timedelta(hours=step_h * k),
+                [(cid, pct_now - burn * step_h * k, resets, window)])
+            for k in reversed(range(samples))]
+
+
+def states_for(config, histories, refusals=None, now=NOW):
+    params = EngineParams.from_engine(config.engine)
+    return all_states(config, histories, refusals or {}, now, params, Aging.from_engine(config.engine)), params
+
+
+def shares_from(**sizes: float) -> list[dict]:
+    return [{"pool": pool, "size": size, "at": iso(NOW - timedelta(minutes=1))}
+            for pool, size in sizes.items()]
+
+
+# ----------------------------------------------------------------- spec section 11
+
+
+def test_fixture_1_stale_instruction(tmp_path):
+    config = write_config(tmp_path, {
+        "codex": {"account": "a", "constraints": ["a:weekly"]},
+        "qwen": {"account": "b", "constraints": ["b:monthly"]},
+    }, extra="")
+    histories = {
+        "codex": linear("codex", "a:weekly", 5.0, 0.20, 144, 10080),
+        "qwen": linear("qwen", "b:monthly", 45.0, 0.15, 576, 43200),
+    }
+    states, params = states_for(config, histories)
+    assert states["codex"].m_long == pytest.approx(m_(95 / (0.2 * 144)), rel=1e-6)
+    assert states["qwen"].m_long == pytest.approx(m_(55 / (0.15 * 576)), rel=1e-6)
+    shares = routed_shares(shares_from(codex=3, qwen=7), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(role="review"), shares)
+    assert result.raw["codex"] == pytest.approx(0.667, abs=0.002)
+    assert result.raw["qwen"] == pytest.approx(0.333, abs=0.002)
+
+
+def test_fixture_2_under_used_soon_resetting_pool(tmp_path):
+    config = write_config(tmp_path, {
+        "gemini": {"account": "g", "constraints": ["g:weekly"]},
+        "codex": {"account": "c", "constraints": ["c:weekly"]},
+        "claude": {"account": "a", "constraints": ["a:weekly"]},
+    })
+    histories = {
+        "gemini": linear("gemini", "g:weekly", 50.0, 50 / 72 / 1.653, 72, 10080),
+        "codex": linear("codex", "c:weekly", 40.0, 0.5, 120, 10080),
+        "claude": linear("claude", "a:weekly", 20.0, 0.6, 168, 10080),
+    }
+    states, params = states_for(config, histories)
+    result = allocate(config, states, NOW, params, Request())
+    assert result.gamma_eff == 0  # one pool is over pace, so no reset bias
+    assert result.raw["gemini"] == pytest.approx(0.478, abs=0.003)
+    assert result.raw["codex"] == pytest.approx(0.291, abs=0.003)
+    assert result.raw["claude"] == pytest.approx(0.231, abs=0.003)
+
+
+def test_fixture_3_on_pace_split_is_a_fixed_point(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    histories = {  # R = b*T exactly: 50 left, 0.5/h, 100h
+        "a": linear("a", "a:weekly", 50.0, 0.5, 100, 10080),
+        "b": linear("b", "b:weekly", 50.0, 0.5, 100, 10080),
+    }
+    states, params = states_for(config, histories)
+    shares = routed_shares(shares_from(a=9, b=1), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(), shares)
+    assert result.raw == pytest.approx({"a": 0.9, "b": 0.1}, abs=1e-6)
+
+
+def test_fixture_4_unused_pool_is_not_starved(tmp_path):
+    config = write_config(tmp_path, {
+        "weekly": {"account": "w", "constraints": ["w:weekly"]},
+        "monthly": {"account": "m", "constraints": ["m:monthly"]},
+    })
+    histories = {
+        "weekly": linear("weekly", "w:weekly", 60.0, 0.4, 100, 10080),
+        "monthly": linear("monthly", "m:monthly", 10.0, 0.0, 400, 43200),
+    }
+    states, params = states_for(config, histories)
+    shares = routed_shares(shares_from(weekly=10), config.pools, params)
+    assert shares["monthly"] == 0
+    result = allocate(config, states, NOW, params, Request(), shares)
+    assert states["monthly"].m_long == pytest.approx(CLIP)
+    assert result.raw["monthly"] > 0.2
+
+
+def test_fixture_5_five_hour_ceiling(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:5h", "p:weekly"]}})
+    weekly_reset = NOW + timedelta(hours=100)
+    five_reset = NOW + timedelta(hours=1)
+    history = [  # weekly: 50 left at 0.25/h over 100h -> m = 2; 5h: 2 left at 4/h with 1h left
+        obs("p", NOW - timedelta(hours=k * 0.5), [
+            ("p:5h", 98.0 - 2.0 * k, five_reset, 300),
+            ("p:weekly", 50.0 - 0.125 * k, weekly_reset, 10080),
+        ]) for k in reversed(range(4))
+    ]
+    states, _ = states_for(config, {"p": history})
+    assert states["p"].a_5h == pytest.approx(0.5, abs=1e-6)
+    assert states["p"].m_long == pytest.approx(m_(2.0), rel=1e-6)
+    # After the 5h reset the factor returns to 1 and the weekly pace is unchanged.
+    later = NOW + timedelta(hours=1, minutes=5)
+    fresh = history + [obs("p", later, [
+        ("p:5h", 0.0, later + timedelta(hours=5), 300),
+        ("p:weekly", 50.0 + 0.25 * 65 / 60, weekly_reset, 10080),
+    ])]
+    states_after, _ = states_for(config, {"p": fresh}, now=later)
+    assert states_after["p"].a_5h == 1.0
+    assert states_after["p"].m_long == pytest.approx(states["p"].m_long, rel=0.02)
+
+
+def test_fixture_6_borrowing_takes_most_of_an_expiring_secondary(tmp_path):
+    config = write_config(tmp_path, {
+        "personal": {"account": "pers", "constraints": ["pers:weekly"]},
+        "org": {"account": "org", "constraints": ["org:weekly"]},
+    }, accounts={"pers": ["personal"], "org": ["org"]})
+    histories = {
+        "personal": linear("personal", "pers:weekly", 50.0, 0.5, 100, 10080),  # on pace
+        "org": linear("org", "org:weekly", 10.0, 0.5, 10, 10080),               # m = 18
+    }
+    states, params = states_for(config, histories)
+    shares = routed_shares(shares_from(personal=9, org=1), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(context="personal"), shares)
+    assert "org" in result.borrowing
+    expected = 0.9 * (m_(18) - 1 - 0.2)
+    assert result.raw["org"] == pytest.approx(expected / (expected + 0.9), abs=1e-3)
+    assert result.raw["org"] > 0.8
+    # The same account at home pace contributes nothing to borrowers.
+    histories["org"] = linear("org", "org:weekly", 10.0, 0.6, 144, 10080)  # m ~ 1.04
+    states, params = states_for(config, histories)
+    result = allocate(config, states, NOW, params, Request(context="personal"), shares)
+    assert result.raw.get("org", 0) == 0
+
+
+def test_fixture_7_metered_overflow_without_double_counting(tmp_path):
+    config = write_config(tmp_path, {
+        "sub": {"account": "s", "constraints": ["s:weekly"]},
+        "api": {"account": "m", "kind": "metered", "constraints": []},
+    })
+    on_pace = {"sub": linear("sub", "s:weekly", 50.0, 0.5, 100, 10080)}
+    states, params = states_for(config, on_pace)
+    shares = routed_shares(shares_from(sub=6, api=4), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(), shares)
+    assert result.raw == pytest.approx({"sub": 0.6, "api": 0.4}, abs=1e-6)
+    over = {"sub": linear("sub", "s:weekly", 50.0, 0.625, 100, 10080)}  # m = 0.8
+    states, params = states_for(config, over)
+    shares = routed_shares(shares_from(sub=10), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(), shares)
+    assert result.raw["api"] > 0 and sum(result.raw.values()) == pytest.approx(1)
+    under = {"sub": linear("sub", "s:weekly", 50.0, 0.25, 100, 10080)}  # m = 2
+    states, params = states_for(config, under)
+    result = allocate(config, states, NOW, params, Request(), shares)
+    assert result.raw["api"] == 0
+
+
+def test_fixture_8_refusal_blocks_and_stale_full_reading_does_not(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    histories = {
+        "a": linear("a", "a:weekly", 50.0, 0.5, 100, 10080),
+        "b": [obs("b", NOW - timedelta(hours=3), [("b:weekly", 100.0, NOW + timedelta(days=2), 10080)])],
+    }
+    refusals = {"a": [{"pool": "a", "constraint": "a:weekly", "observed_at": iso(NOW),
+                       "until": iso(NOW + timedelta(hours=5)), "schema_version": 1}]}
+    states, params = states_for(config, histories, refusals)
+    result = allocate(config, states, NOW, params, Request())
+    assert set(result.blocked) == {"a"}
+    assert result.targets == {"b": 1.0}  # stale 100% is not a refusal
+    expired = {"a": [{**refusals["a"][0], "until": iso(NOW - timedelta(minutes=1))}]}
+    states, params = states_for(config, histories, expired)
+    assert not allocate(config, states, NOW, params, Request()).blocked
+
+
+def test_provider_exhausted_live_blocks_until_reset(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]}})
+    reset = NOW + timedelta(days=1)
+    history = [obs("a", NOW - timedelta(minutes=2), [("a:weekly", 100.0, reset, 10080)], exhausted=True)]
+    states, _ = states_for(config, {"a": history})
+    assert states["a"].blocked_until == reset
+
+
+def test_fixture_10_pin_reports_opportunity_cost(tmp_path):
+    config = write_config(tmp_path, {
+        "sub": {"account": "s", "constraints": ["s:weekly"]},
+        "api": {"account": "m", "kind": "metered", "constraints": []},
+    })
+
+    class Fake:
+        def history(self, pool, limit=None):
+            return linear("sub", "s:weekly", 10.0, 0.1, 50, 10080) if pool == "sub" else []
+
+        def refusals(self, pool):
+            return []
+
+        def assignments(self):
+            return []
+
+    result = advise(Fake(), config, NOW, pin="api")
+    assert result["targets"] == {"api": 1.0}
+    assert "sub" in result["opportunity_cost"]
+
+
+def test_fixture_11_borrow_fallback_never_blocks(tmp_path):
+    config = write_config(tmp_path, {
+        "personal": {"account": "pers", "constraints": ["pers:weekly"]},
+        "org": {"account": "org", "constraints": ["org:weekly"]},
+    }, accounts={"pers": ["personal"], "org": ["org"]},
+        extra="role_preferences: {ui: {personal: 0}}\n")
+    histories = {
+        "personal": linear("personal", "pers:weekly", 50.0, 0.5, 100, 10080),
+        "org": linear("org", "org:weekly", 50.0, 0.5, 100, 10080),
+    }
+    states, params = states_for(config, histories)
+    result = allocate(config, states, NOW, params, Request(role="ui", context="personal"))
+    assert result.targets == {"org": 1.0}
+    assert any("borrowed_without_surplus" in w for w in result.warnings)
+
+
+# ----------------------------------------------------------------- bias, clip, damping
+
+
+@pytest.mark.parametrize("t_soon", [72.0, 12.0])
+def test_reset_bias_ramps_towards_gamma_max_near_reset(tmp_path, t_soon):
+    config = write_config(tmp_path, {
+        "soon": {"account": "s", "constraints": ["s:weekly"]},
+        "late": {"account": "l", "constraints": ["l:weekly"]},
+    })
+    ratio = 1 / 0.7  # both on pace to leave 30% of their remaining quota
+    histories = {
+        "soon": linear("soon", "s:weekly", 40.0, 60 / (t_soon * ratio), t_soon, 10080),
+        "late": linear("late", "l:weekly", 40.0, 60 / (168 * ratio), 168, 10080),
+    }
+    states, params = states_for(config, histories)
+    result = allocate(config, states, NOW, params, Request())
+    u = max(0.0, 1 - t_soon / (0.25 * 168))
+    gamma = 0.5 + 0.5 * u
+    assert result.gamma_eff == pytest.approx(gamma, rel=1e-6)
+    bias = (t_soon / 168) ** gamma
+    assert result.raw["soon"] == pytest.approx(1 / (1 + bias), abs=1e-3)
+
+
+def test_bias_fades_in_continuously(tmp_path):
+    config = write_config(tmp_path, {
+        "soon": {"account": "s", "constraints": ["s:weekly"]},
+        "late": {"account": "l", "constraints": ["l:weekly"]},
+    })
+    results = []
+    for m in (1.0, 1.01, 1.02):
+        histories = {
+            "soon": linear("soon", "s:weekly", 40.0, 60 / (10 * 1.5), 10, 10080),
+            "late": linear("late", "l:weekly", 40.0, 60 / (40 * m), 40, 10080),
+        }
+        states, params = states_for(config, histories)
+        results.append(allocate(config, states, NOW, params, Request()).raw["soon"])
+    assert abs(results[1] - results[0]) < 0.05 and abs(results[2] - results[1]) < 0.05
+
+
+def test_soft_clip_keeps_order_and_bounds():
+    assert m_(0.01) < m_(0.09) < m_(1.0) < m_(50) < CLIP
+    assert m_(1.0) == pytest.approx(1.0)
+    assert m_(0) == pytest.approx(0.1) and m_(math.inf) == CLIP
+
+
+def test_damping_moves_halfway(tmp_path):
+    from corral.quota.engine import damp
+
+    assert damp({"a": 1.0, "b": 0.0}, {"a": 0.5, "b": 0.5}, 0.5) == pytest.approx({"a": 0.75, "b": 0.25})
+    assert damp({"a": 1.0}, None, 0.5) == {"a": 1.0}
+
+
+# ----------------------------------------------------------------- burn estimation
+
+
+def test_burn_ignores_previous_epoch_and_uses_it_as_prior():
+    old_reset, new_reset = NOW - timedelta(hours=2), NOW + timedelta(hours=166)
+    history = [obs("p", NOW - timedelta(hours=10 - k), [("p:weekly", 80 + 2 * k, old_reset, 10080)])
+               for k in range(6)]
+    latest = obs("p", NOW, [("p:weekly", 3.0, new_reset, 10080)])
+    history.append(latest)
+    params = EngineParams(blend_hours=3)
+    burn = estimate_burn(history, "p:weekly", latest["constraints"][0], NOW, 10080, params)
+    assert burn.source == "prior" and burn.rate == pytest.approx(2.0)
+
+
+def test_burn_excludes_capped_plateau():
+    reset = NOW + timedelta(hours=50)
+    rows = [obs("p", NOW - timedelta(hours=4 - k), [("p:weekly", pct, reset, 10080)])
+            for k, pct in enumerate([90, 95, 100, 100, 100])]
+    burn = estimate_burn(rows, "p:weekly", rows[-1]["constraints"][0], NOW, 10080, EngineParams())
+    assert burn.rate == pytest.approx(5.0)
+
+
+def test_burn_window_average_when_no_history():
+    reset = NOW + timedelta(hours=68)  # 100h into a 168h week
+    row = obs("p", NOW, [("p:weekly", 50.0, reset, 10080)])
+    burn = estimate_burn([row], "p:weekly", row["constraints"][0], NOW, 10080, EngineParams())
+    assert burn.source == "window-average" and burn.rate == pytest.approx(0.5)
+
+
+def test_reading_past_its_reset_rolls_over(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:5h"]}})
+    reading = obs("p", NOW - timedelta(hours=2), [("p:5h", 95.0, NOW - timedelta(hours=1), 300)])
+    states, _ = states_for(config, {"p": [reading]})
+    constraint = states["p"].constraints[0]
+    assert constraint.rolled_over and constraint.pct_used == 0.0
+    assert constraint.resets_at == NOW + timedelta(hours=4)
+
+
+def test_stale_reading_is_extrapolated(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:weekly"]}})
+    history = linear("p", "p:weekly", 40.0, 1.0, 100, 10080)
+    later = NOW + timedelta(hours=1)
+    states, _ = states_for(config, {"p": history}, now=later)
+    assert states["p"].confidence == "estimated"
+    assert states["p"].constraints[0].pct_used == pytest.approx(41.0)
+
+
+def test_failed_collection_keeps_last_reading_with_warning(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:weekly"]}})
+    history = linear("p", "p:weekly", 40.0, 1.0, 100, 10080)
+    failed = obs("p", NOW + timedelta(minutes=1), [], confidence="unknown", diagnostic="timeout")
+    states, _ = states_for(config, {"p": history + [failed]}, now=NOW + timedelta(minutes=2))
+    assert states["p"].confidence == "live" and states["p"].binding is not None
+    assert any("timeout" in w for w in states["p"].warnings)
+
+
+def test_unknown_pool_stays_eligible(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    states, params = states_for(config, {"a": linear("a", "a:weekly", 50.0, 0.5, 100, 10080)})
+    assert states["b"].confidence == "unknown" and states["b"].m_long == 1.0
+    result = allocate(config, states, NOW, params, Request())
+    assert result.raw["b"] > 0
+
+
+def test_routed_shares_use_an_active_clock():
+    params = EngineParams(share_half_life_active_hours=24, share_idle_gap_hours=1)
+    rows = [{"pool": "a", "size": 1, "at": iso(NOW - timedelta(hours=21))},
+            {"pool": "b", "size": 1, "at": iso(NOW)}]
+    shares = routed_shares(rows, ["a", "b"], params)
+    # 21 idle hours count as 1 active hour: a decays by 0.5 ** (1/24) only.
+    assert shares["a"] == pytest.approx(0.5 ** (1 / 24) / (1 + 0.5 ** (1 / 24)))
+
+
+def test_role_preference_validation(tmp_path):
+    from corral.quota.schema import QuotaError
+
+    with pytest.raises(QuotaError):
+        write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]}},
+                     extra="role_preferences: {ui: {missing: 1}}\n")
+
+
+# ----------------------------------------------------------------- text and CLI
+
+
+def test_render_text_mentions_ranking_and_refresh(tmp_path):
+    config = write_config(tmp_path, {
+        "codex": {"account": "a", "constraints": ["a:weekly"]},
+        "qwen": {"account": "b", "constraints": ["b:monthly"]},
+    })
+    histories = {"codex": linear("codex", "a:weekly", 5.0, 0.2, 144, 10080),
+                 "qwen": linear("qwen", "b:monthly", 45.0, 0.15, 576, 43200)}
+
+    class Fake:
+        def history(self, pool, limit=None):
+            return histories[pool]
+
+        def refusals(self, pool):
+            return []
+
+        def assignments(self):
+            return []
+
+    text = render_text(advise(Fake(), config, NOW, role="review"))
+    assert text.splitlines()[1].startswith("1. codex:")
+    assert "on pace to leave" in text and "never reuse old advice" in text
+
+
+def test_cli_advise_assign_and_damping(tmp_path, capsys):
+    (tmp_path / "corral.yaml").write_text("quota_file: quota.yaml\n")
+    write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    base = ["quota", "--config", str(tmp_path / "corral.yaml"), "--state", str(tmp_path / "state")]
+    reset = (NOW + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert corral_main([*base, "record", "a", "a:weekly", "10", "--resets-at", reset]) == 0
+    assert corral_main([*base, "record", "b", "b:weekly", "90", "--resets-at", reset]) == 0
+    assert corral_main([*base, "assign", "a", "--size", "2"]) == 0
+    capsys.readouterr()
+    assert corral_main([*base, "advise", "--format", "json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["ranking"][0]["pool"] == "a"
+    assert corral_main([*base, "advise"]) == 0
+    assert "Quota advice" in capsys.readouterr().out
+    assert corral_main([*base, "snapshot", "--json"]) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert all("derived" in pool for pool in snapshot["pools"])
+    assert corral_main([*base, "advise", "--pin", "missing"]) == 1

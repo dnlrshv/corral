@@ -230,10 +230,33 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
         identity = collector.type, collector.options, collector.timeout
         if names.setdefault(collector.name, identity) != identity:
             raise QuotaError("collector name refers to different sources")
+    preferences = _preferences(data.get("role_preferences"), pools)
+    engine = data.get("engine")
+    if engine is not None and not isinstance(engine, dict):
+        raise QuotaError("engine must be a mapping")
     return QuotaConfig(
         accounts, pools, profile_pools, lengths, repositories, default_context,
-        data.get("engine"), data.get("role_preferences"), data.get("aggregator"),
+        engine, preferences, data.get("aggregator"),
     )
+
+
+def _preferences(value: Any, pools: dict) -> dict | None:
+    """role -> {pool: multiplier >= 0}. A multiplier of 0 makes the pool ineligible."""
+    if value is None:
+        return None
+    result = {}
+    for role, table in _mapping(value).items():
+        entries = {}
+        for pool, weight in _mapping(table).items():
+            pool = safe_alias(pool)
+            if pool not in pools:
+                raise QuotaError("role preference refers to an unknown pool")
+            weight = number(weight)
+            if weight < 0:
+                raise QuotaError("role preference must be non-negative")
+            entries[pool] = weight
+        result[safe_alias(role)] = entries
+    return result
 
 
 def load_quota_config(path: Path) -> QuotaConfig:

@@ -8,10 +8,11 @@ Every release section must include a `### Consumer action` subsection, even when
 ### Added
 
 - Opt-in quota collection with a validated snapshot format, local observation and refusal history, provider collectors, and the `corral quota` CLI. Snapshots report reading age and confidence without changing routing.
+- Quota engine and advice: `corral quota advise` ranks eligible pools by how far each is from using its quota exactly at reset (pace controller with reset-proximity bias, secondary-account borrowing and metered overflow), `corral quota assign` records routed work, snapshots include derived burn and pace fields, and `templates/quota-advice-hook.py` injects fresh advice into Claude Code sessions.
 
 ### Consumer action
 
-None. Quota collection is opt-in.
+None. Quota collection and advice are opt-in and do not change routing on their own.
 
 ## [0.2.1] - 2026-09-28
 

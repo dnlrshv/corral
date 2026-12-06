@@ -1,7 +1,8 @@
 # Quota-aware routing — design spec (draft 2)
 
 Status: design draft. [M1 quota collection and local snapshots](quota-collection.md) are
-implemented. The engine, advice, aggregator, and routing are still design only. Draft 2
+implemented, and so are the M2 engine and [advice](quota-advice.md). The aggregator and
+dispatcher routing are still design only. Draft 2
 replaces draft 1's greedy reset-order allocation with a damped pace controller, after two
 adversarial review rounds.
 
@@ -189,8 +190,9 @@ For each eligible pool `a`:
      reset. `W_min` is that constraint's window length and `f` defaults to 0.25: the last ~42 h
      of a weekly window, or the last ~7.5 days of a monthly one. So the drain-first bias tightens
      from `γ_base` = 0.5 to `γ_max` = 1 as a still-under-used pool nears its reset.
-   - Example: Gemini resets in 1 day and Claude in 7, both on pace to leave 30% unused. Far from
-     reset this gives about 73/27; in the last stretch, about 87/13.
+   - Example: Gemini and Claude are both on pace to leave 30% of their remaining quota. With
+     Gemini 3 days from its weekly reset and Claude 7 days, `γ_eff` = 0.5 and the split is about
+     60/40. When Gemini is 12 hours from reset, `γ_eff` ≈ 0.86 and the split is about 91/9.
    - Independently of the bias, an under-used pool's own pace ratio `m = R / (b·T)` already
      climbs as `T` shrinks.
 5. **Raw weight:** `w_a = s_a · m'_a · a_5h · bias_a · pref(role, a)`. Raw targets are

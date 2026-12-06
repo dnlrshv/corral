@@ -2,6 +2,7 @@ import json
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -333,7 +334,11 @@ def test_agent_without_a_host_defers_to_the_controller_default(setup, tmp_path):
         "execution_host": "fixture",
     }))
     config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps({"controller_config": str(controller_config)}))
+    config_path.write_text(json.dumps({
+        "controller_config": str(controller_config),
+        "development_mode": True,
+        "source": str(Path(__file__).resolve().parents[1]),
+    }))
 
     agent_inst = CorralAgent(config_path)
     # The client ships no host of its own; the controller's configured default applies.

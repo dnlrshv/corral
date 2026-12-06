@@ -164,7 +164,7 @@ def render_text(advice: dict) -> str:
         return value[11:16]
 
     scope = "/".join(part for part in (advice["role"], advice["context"]) if part) or "any work"
-    lines = [f"Quota advice ({clock(advice['as_of'])} UTC, valid until "
+    lines = [f"Quota advice ({advice['mode']} mode, {clock(advice['as_of'])} UTC, valid until "
              f"{clock(advice['expires_at'])} UTC) for {scope}:"]
     for index, row in enumerate(advice["ranking"], 1):
         share = row["share"]
@@ -179,7 +179,8 @@ def render_text(advice: dict) -> str:
     for warning in advice["warnings"]:
         lines.append(f"Note: {warning}.")
     if advice.get("alternatives"):
-        lines.append(f"Pinned pool is blocked; alternatives: {', '.join(advice['alternatives'])}.")
+        reason = "blocked" if advice["blocked"] else "ineligible"
+        lines.append(f"Pinned pool is {reason}; alternatives: {', '.join(advice['alternatives'])}.")
     if advice.get("opportunity_cost"):
         lines.append(f"Pinned: {advice['opportunity_cost']}.")
     lines.append("Refresh with `corral quota advise` after the valid-until time; never reuse old advice.")

@@ -545,9 +545,7 @@ class Allocation:
 
 def effective_mode(config: QuotaConfig, request: Request) -> str:
     """Pooled or separated (13.1); a repository exception beats the global mode."""
-    if request.repo and request.repo in config.mode_by_repository:
-        return config.mode_by_repository[request.repo]
-    return config.mode
+    return config.mode_by_repository.get((request.repo or "").casefold(), config.mode)
 
 
 def resolve_context(config: QuotaConfig, request: Request) -> str | None:
@@ -593,7 +591,9 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
     if request.pin:
         if request.pin not in config.pools:
             raise QuotaError("pinned pool is not configured")
-        eligible = [config.pools[request.pin]]
+        eligible = [p for p in pools if p.id == request.pin and p.repositories.permits(request.repo)]
+        if not eligible:
+            allocation.warnings.append("pinned pool is not eligible for this repository")
     allocation.eligible = [p.id for p in eligible]
     for pool in eligible:
         state = states[pool.id]
@@ -766,20 +766,39 @@ def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
             # Keep any active refusal even when the readings cannot be evaluated.
             states[pid] = _unknown(pool, "stored readings could not be evaluated", params,
                                    _safe_refusal_block(mine, now))
-        cooldown = _safe_refusal_block((cooldowns or {}).get(pid, []), now)
+    return with_cooldowns(states, histories, cooldowns or {}, now)
+
+
+def with_cooldowns(states: dict[str, PoolState], histories: dict[str, list[dict]],
+                   cooldowns: dict[str, list[dict]], now: datetime) -> dict[str, PoolState]:
+    result = states.copy()
+    for pid, local in cooldowns.items():
+        if not local:
+            continue
+        # A newer live reading supersedes the local guess. Cached/error rows
+        # and readings on other pools (even sharing a constraint) do not.
+        fresh = [_at(row) for row in histories.get(pid, [])
+                 if row.get("confidence") == "live" and _row_ok(row)
+                 and (row.get("balance") is not None or any(
+                     item.get("pct_used") is not None or item.get("provider_exhausted") is True
+                     for item in row.get("constraints") or () if isinstance(item, dict)))]
+        latest = max((moment for moment in fresh if moment <= now), default=None)
+        cooldown = _safe_refusal_block(local, now, since=latest)
         if cooldown is not None:
-            # A pool-local cooldown (13.3) blocks only this pool, never a shared constraint.
             state = states[pid]
             until = max(cooldown, state.blocked_until) if state.blocked_until else cooldown
-            states[pid] = replace(state, blocked_until=until,
+            result[pid] = replace(state, blocked_until=until,
                                   warnings=state.warnings + ("cooling down after a quota refusal",))
-    return states
+    return result
 
 
-def _safe_refusal_block(refusals: list[dict], now: datetime) -> datetime | None:
+def _safe_refusal_block(refusals: list[dict], now: datetime, *,
+                        since: datetime | None = None) -> datetime | None:
     active = []
     for refusal in refusals:
         try:
+            if since is not None and timestamp(refusal["observed_at"]) < since:
+                continue
             until = timestamp(refusal["until"])
         except (QuotaError, KeyError, TypeError):
             continue

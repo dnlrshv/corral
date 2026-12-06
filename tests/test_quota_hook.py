@@ -23,9 +23,11 @@ def fake_corral(tmp_path, bundle=BUNDLE, fail=False):
     return bin_dir, log
 
 
-def run(tmp_path, bin_dir, event):
+def run(tmp_path, bin_dir, event, extra=None):
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "XDG_STATE_HOME": str(tmp_path / "xdg")}
     env.pop("CORRAL_QUOTA_HOOK_ARGS", None)
+    if extra is not None:
+        env["CORRAL_QUOTA_HOOK_ARGS"] = extra
     return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(event), text=True,
                           capture_output=True, env=env, timeout=30)
 
@@ -51,6 +53,16 @@ def test_failure_is_silent(tmp_path):
     assert result.returncode == 0 and result.stdout == "" and result.stderr == ""
 
 
+def test_new_mode_is_printed_even_if_ranking_does_not_change(tmp_path):
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "s1"}
+    bin_dir, _ = fake_corral(tmp_path, {**BUNDLE, "advice": {**BUNDLE["advice"], "mode": "separated"}})
+    assert run(tmp_path, bin_dir, event).stdout
+    assert not run(tmp_path, bin_dir, event).stdout
+    fake_corral(tmp_path, {**BUNDLE, "advice": {**BUNDLE["advice"], "mode": "pooled"},
+                           "text": "Quota advice (pooled mode)"})
+    assert "pooled mode" in run(tmp_path, bin_dir, event).stdout
+
+
 def test_repo_comes_from_the_remote_path_only(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -61,6 +73,8 @@ def test_repo_comes_from_the_remote_path_only(tmp_path):
     run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "cwd": str(repo)})
     calls = log.read_text()
     assert "--repo owner-x/name-y" in calls and "secret-token" not in calls
+    run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "cwd": str(repo)}, extra="--context personal")
+    assert "--context personal --repo owner-x/name-y" in log.read_text()
 
 
 def test_local_path_origin_maps_to_repo(tmp_path):

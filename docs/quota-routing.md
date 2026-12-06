@@ -303,7 +303,7 @@ other hysteresis.
 | `corral quota record <pool> <constraint> <pct_used> --resets-at <t>` | Manual reading. |
 | `corral quota refusal <pool> --constraint <id> --until <t>` | Record a classified provider refusal. |
 | `corral quota snapshot [--json]` | Derived state. |
-| `corral quota advise [--role R] [--repo P \| --context C] [--format text\|json]` | Ranked advice. |
+| `corral quota advise [--role R] [--repo P] [--context C] [--format text\|json]` | Ranked advice. |
 | `corral quota serve` | Aggregator. |
 | `corral quota check` | Validate config and probe collectors (no model calls). |
 
@@ -565,7 +565,7 @@ pools:
   cannot pick up an interpreter or helper from the worktree. `env` may set `PATH` explicitly,
   and the same trust filter applies to it.
 - **Repository authorization.** `repositories: {allow: [...], deny: [...]}` (owner/name
-  patterns with `*`) restricts which repositories a pool may receive work for, for example
+  patterns with `*`, matched without regard to case) restricts which repositories a pool may receive work for, for example
   "never send `example-org/*` to a given pool". It applies in both modes, before ranking and to
   pins. Without it, a pool may take work for any repository in pooled mode, and for its home
   contexts (or by borrowing) in separated mode.
@@ -596,7 +596,7 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
 
 1. **Scope.** The repository is `--repo`, or else the current worktree's `origin` remote. If
    the current directory is not inside a git worktree whose identity can be established, `run`
-   refuses (exit `75`). The
+   refuses (exit `75`), even with an explicit `--repo` that cannot be verified against origin. The
    effective mode comes from that repository (13.1). `--context` sets the context but can never
    override a repository's mode exception. If `--repo` names a different repository from the
    current worktree, `run` refuses.
@@ -616,7 +616,8 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    be pushed to the aggregator. `--dry-run` computes the pick, writes nothing and launches
    nothing.
 4. **Worktree lock and launch.** A worker may edit files, so `run` takes an exclusive lock on
-   the current worktree (a lock file in its git directory) for the job's duration. Concurrent
+   the current worktree (a lock file in its git directory) before reserving and holds it for the
+   job's duration. Concurrent
    `run` calls in the same worktree wait, or fail with `--no-wait`. To run workers in parallel,
    give each its own worktree. `--shared-worktree` skips the lock for read-only tasks. The
    child runs in the worktree with stdout and stderr streamed through. `--timeout` kills the
@@ -636,12 +637,12 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
      only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
      engine treats it like a refusal for that pool alone; the next collection supplies the
      authoritative state. No constraint-level refusal is guessed.
-   - **Retry only on request:** a refusal, early or not, is never retried automatically,
+   - **Retry only on request:** an early refusal is never retried automatically,
      because a worker may already have changed files or called out before hitting its limit.
      `run` exits `77`, records the cooldown, and prints the next pick, so the orchestrator
      decides. With `--replay-safe` (the caller asserts the task can run twice), `run` retries
      once on the next pick, with the same `job_id` and a new attempt number. A pin is never
-     switched.
+     switched. A later stderr match is an ordinary child failure, with no cooldown or retry.
 
 ### 13.4 Orchestrator instructions
 
@@ -681,7 +682,8 @@ user and must not be group- or world-writable.
    separated results for that repository, also when `--context` is given.
 3. **`run` follows targets among runnable pools.**
    - With an unlaunchable pool, targets are computed over the launchable ones only.
-   - Ten sequential dry picks with targets 0.6 / 0.4 choose 6 / 4 (±1).
+   - Ten sequential picks with reservations and targets 0.6 / 0.4 choose 6 / 4 (±1).
+     Repeated dry picks against unchanged history do not move the shares.
    - Eight concurrent fake launches spread within ±1 of the targets.
 4. **Refusal handling.**
    - An early stderr match writes a pool-local cooldown and exits `77` with the next pick, with

@@ -59,6 +59,7 @@ DEFAULT_STRIP_ENV = (
 )
 _PROMPT = "{prompt}"
 _PROMPT_FILE = "{prompt_file}"
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
@@ -83,10 +84,11 @@ class RepositoryPolicy:
         from fnmatch import fnmatchcase
 
         if repo is None:
-            return not self.allow
-        if any(fnmatchcase(repo, pattern) for pattern in self.deny):
+            return not (self.allow or self.deny)
+        repo = repo.casefold()
+        if any(fnmatchcase(repo, pattern.casefold()) for pattern in self.deny):
             return False
-        return not self.allow or any(fnmatchcase(repo, pattern) for pattern in self.allow)
+        return not self.allow or any(fnmatchcase(repo, pattern.casefold()) for pattern in self.allow)
 
 
 @dataclass(frozen=True)
@@ -271,8 +273,8 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
         raise QuotaError("mode must be separated or pooled")
     mode_by_repository = {}
     for repo, value in _mapping(contexts.get("mode_by_repository", {})).items():
-        repo = safe_alias(repo)
-        if len(repo.split("/")) != 2 or value not in MODES:
+        repo = safe_alias(repo).casefold()
+        if not REPOSITORY.fullmatch(repo) or value not in MODES or repo in mode_by_repository:
             raise QuotaError("mode_by_repository needs owner/name keys and separated|pooled values")
         mode_by_repository[repo] = value
     repositories = {
@@ -362,6 +364,8 @@ def _launch(value: Any) -> LaunchConfig:
     if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
     argv = tuple(_text(item) for item in argv)
+    if argv[0] in (_PROMPT, _PROMPT_FILE):
+        raise QuotaError("a prompt placeholder cannot be the executable")
     prompt_in_argv = raw.get("prompt_in_argv", False)
     if type(prompt_in_argv) is not bool:
         raise QuotaError("prompt_in_argv must be true or false")
@@ -404,7 +408,7 @@ def _repository_policy(value: Any) -> RepositoryPolicy:
         if not isinstance(items, list) or len(items) > MAX_ITEMS:
             raise QuotaError("repository patterns must be a list")
         result = tuple(_text(item) for item in items)
-        if any(len(item.split("/")) != 2 for item in result):
+        if any(not REPOSITORY.fullmatch(item.replace("*", "x")) for item in result):
             raise QuotaError("repository patterns must look like owner/name")
         return result
 

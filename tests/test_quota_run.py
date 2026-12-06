@@ -5,9 +5,12 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,14 +27,29 @@ from test_quota_engine import NOW, linear, states_for, write_config  # noqa: E40
 
 FAKE = """#!{python}
 import json, os, sys, time
+from pathlib import Path
 log = os.environ["FAKE_LOG"]
+mode = os.environ.get("FAKE_{upper}", "ok")
+if mode == "stall":
+    time.sleep(60)
 data = sys.stdin.read() if not sys.stdin.isatty() else ""
+prompt_file = Path(sys.argv[1]) if mode == "file" else None
 with open(log, "a") as out:
     out.write(json.dumps({{"pool": "{pool}", "argv": sys.argv[1:], "stdin": data,
                           "cwd": os.getcwd(), "path": os.environ.get("PATH", ""),
                           "anthropic": os.environ.get("ANTHROPIC_API_KEY"),
+                          "extra": os.environ.get("EXTRA_LOGIN"),
+                          "prompt_file": ([prompt_file.read_bytes().decode(),
+                                           prompt_file.stat().st_mode & 0o777] if prompt_file else None),
                           "config_dir": os.environ.get("CLAUDE_CONFIG_DIR")}}) + "\\n")
-mode = os.environ.get("FAKE_{upper}", "ok")
+if mode == "hold":
+    gate = Path(os.environ["FAKE_GATE"])
+    while gate.exists():
+        time.sleep(0.02)
+if mode == "verbose-refuse":
+    print("usage limit reached", file=sys.stderr)
+    print("x" * 70_000, file=sys.stderr)
+    sys.exit(2)
 if mode == "refuse":
     print("Error: usage limit reached", file=sys.stderr); sys.exit(2)
 if mode == "late":
@@ -45,8 +63,20 @@ print("done")
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def trusted_tmp_path(tmp_path):
+    # CI's default pytest base is under world-writable /tmp. Use a private base
+    # without weakening the executable ancestry checks the integration tests exercise.
+    if any(path.stat().st_mode & 0o002 for path in tmp_path.parents):
+        with tempfile.TemporaryDirectory(prefix="corral-quota-test-", dir=Path.home()) as root:
+            yield Path(root).resolve()
+    else:
+        yield tmp_path
+
+
+@pytest.fixture
+def env(trusted_tmp_path, monkeypatch):
     """A git worktree, trusted fake CLIs, user config under XDG and a state dir."""
+    tmp_path = trusted_tmp_path
     bin_dir = tmp_path / "trusted-bin"
     bin_dir.mkdir(mode=0o755)
     for pool in ("alpha", "beta"):
@@ -64,6 +94,8 @@ def env(tmp_path, monkeypatch):
     log = tmp_path / "launch.log"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("FAKE_LOG", str(log))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-be-stripped")
     monkeypatch.chdir(repo)
@@ -237,7 +269,8 @@ def test_early_refusal_cools_down_without_retry_unless_replay_safe(env, monkeypa
     monkeypatch.setenv("FAKE_ALPHA", "refuse")
     assert run_cli(env, "--pin", "alpha", "--", "task") == 77
     assert store(env).cooldowns("alpha") and len(launches(env)) == 1
-    assert "not retried" in capsys.readouterr().err
+    assert "not retried (next pick: beta)" in capsys.readouterr().err
+    assert len(store(env).assignments()) == 1                 # the preview never reserves
     # The cooled-down pool is blocked, so an unpinned run goes to beta.
     assert run_cli(env, "--", "task") == 0
     assert launches(env)[-1]["pool"] == "beta"
@@ -248,10 +281,15 @@ def test_replay_safe_retries_once_on_the_next_pool(env, monkeypatch):
     monkeypatch.setenv("FAKE_BETA", "refuse")
     env["configure"](beta_launch="{argv: [fake-beta], refusal_patterns: ['nomatch'], early_exit_seconds: 1}")
     # Force the first pick to alpha by giving beta history; then alpha refuses -> retry on beta.
-    store(env).append_assignment("beta", 5, NOW - timedelta(minutes=1), context="personal")
+    store(env).reserve({"beta": 1}, job_id="previous", attempt=1, size=5, role=None,
+                       at=NOW - timedelta(minutes=1), context="personal", params=EngineParams())
     code = run_cli(env, "--replay-safe", "--", "task")
     calls = [call["pool"] for call in launches(env)]
     assert calls == ["alpha", "beta"] and code == 2           # beta's (unclassified) failure
+    rows = sorted((r for r in store(env).assignments() if r["job_id"] != "previous"),
+                  key=lambda r: r["attempt"])
+    assert [(r["attempt"], r["status"]) for r in rows] == [(1, "refused"), (2, "failed")]
+    assert rows[0]["job_id"] == rows[1]["job_id"]
 
 
 def test_late_or_stdout_refusals_are_plain_failures(env, monkeypatch):
@@ -264,11 +302,17 @@ def test_late_or_stdout_refusals_are_plain_failures(env, monkeypatch):
 
 def test_dry_run_launches_nothing(env, capsys):
     assert run_cli(env, "--dry-run", "--", "task") == 0
+    assert not env["state"].exists()
+    assert not (env["repo"] / ".git" / "corral-run.lock").exists()
     assert launches(env) == [] and store(env).assignments() == []
     assert "would run on" in capsys.readouterr().err
 
 
 def test_untrusted_configuration_is_refused(env, monkeypatch):
+    config = env["config"].with_name("corral.yaml")
+    config.chmod(0o664)
+    assert run_cli(env, "--", "task") == 75
+    config.chmod(0o600)
     env["config"].chmod(0o664)
     assert run_cli(env, "--", "task") == 75
     env["config"].chmod(0o600)
@@ -308,6 +352,7 @@ def test_worktree_lock_serialises_runs(env):
     with open(git_dir / "corral-run.lock", "a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         assert run_cli(env, "--no-wait", "--", "task") == 75
+    assert store(env).assignments() == []
     assert run_cli(env, "--no-wait", "--", "task") == 0
 
 
@@ -319,3 +364,193 @@ def test_advice_reports_launchable_without_commands(env, capsys):
     assert all(row["launchable"] is True for row in result["ranking"])
     assert "fake-alpha" not in json.dumps(result) and ".alt" not in json.dumps(result)
 
+
+
+@pytest.mark.parametrize("kind", ["absolute", "relative", "symlink"])
+def test_run_rejects_untrusted_executable_paths(env, kind):
+    shim = env["repo"] / "fake"
+    shim.write_text("#!/bin/sh\nexit 0\n")
+    shim.chmod(0o755)
+    (env["bin"] / "fake-linked").symlink_to(shim)
+    name = {"absolute": str(shim), "relative": "../work/fake", "symlink": "fake-linked"}[kind]
+    env["configure"](alpha_launch=f"{{argv: [{json.dumps(name)}]}}")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 75
+    assert not env["state"].exists()
+
+
+def test_explicit_child_path_and_environment_still_apply_trust_and_stripping(env, monkeypatch):
+    writable = env["tmp"] / "writable"
+    writable.mkdir(mode=0o777)
+    writable.chmod(0o777)
+    monkeypatch.setenv("EXTRA_LOGIN", "inherited")
+    path = os.pathsep.join(map(str, (env["repo"], writable, "")))
+    launch = {"argv": [str(env["bin"] / "fake-alpha")], "env": {
+        "PATH": path, "ANTHROPIC_API_KEY": "test-placeholder"},
+        "strip_env": ["EXTRA_LOGIN"], "pass_env": ["EXTRA_LOGIN"]}
+    env["configure"](alpha_launch=json.dumps(launch))
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 0
+    (call,) = launches(env)
+    assert call["path"] == os.devnull and call["anthropic"] is None
+    assert call["extra"] == "inherited"
+
+
+def test_run_does_not_use_caller_git_lookup_or_git_overrides(env, monkeypatch):
+    git = env["bin"] / "git"
+    git.write_text("#!/bin/sh\nexit 4\n")
+    git.chmod(0o755)
+    monkeypatch.setenv("GIT_DIR", str(env["tmp"] / "missing"))
+    assert run_cli(env, "--dry-run", "--", "task") == 0
+
+
+def test_unlaunchable_subscription_does_not_suppress_metered_overflow(env):
+    env["configure"](alpha_launch="{argv: [nonexistent-corral-fixture]}")
+    path = env["config"]
+    path.write_text(path.read_text().replace(
+        "    account: b\n    kind: subscription", "    account: b\n    kind: metered"))
+    assert run_cli(env, "--", "task") == 0
+    assert [call["pool"] for call in launches(env)] == ["beta"]
+
+
+def test_run_requires_origin_and_enforces_policy_for_pins(env):
+    path = env["config"]
+    path.write_text(path.read_text().replace(
+        "    account: a\n    kind:", "    account: a\n    repositories: {deny: ['OWNER-X/*']}\n    kind:"))
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 75
+    assert run_cli(env, "--", "task") == 0
+    assert [call["pool"] for call in launches(env)] == ["beta"]
+    from corral.quota.advice import advise
+    from corral.quota.config import load_quota_config
+
+    result = advise(store(env), load_quota_config(path), NOW, pin="alpha", repo="owner-x/app")
+    assert result["ranking"] == [] and result["alternatives"] == ["beta"]
+    subprocess.run(["git", "remote", "remove", "origin"], check=True)
+    assert run_cli(env, "--repo", "owner-x/app", "--", "task") == 75
+
+
+def test_prompt_file_is_private_verbatim_and_removed(env, monkeypatch):
+    prompt = env["tmp"] / "input.txt"
+    prompt.write_bytes(b"first\r\nsecond\r\n")
+    monkeypatch.setenv("FAKE_ALPHA", "file")
+    env["configure"](alpha_launch="{argv: [fake-alpha, '{prompt_file}']}")
+    assert run_cli(env, "--pin", "alpha", "--prompt-file", str(prompt)) == 0
+    (call,) = launches(env)
+    assert call["prompt_file"] == ["first\r\nsecond\r\n", 0o600] and call["stdin"] == ""
+    assert not Path(call["argv"][0]).exists()
+    assert run_cli(env, "--prompt-file", str(prompt), "--", "second source") == 75
+    monkeypatch.delenv("FAKE_ALPHA")
+    env["configure"](alpha_launch="{argv: [fake-alpha, '{prompt}'], prompt_in_argv: true}")
+    assert run_cli(env, "--pin", "alpha", "--", "exact prompt") == 0
+    assert launches(env)[-1]["argv"] == ["exact prompt"] and launches(env)[-1]["stdin"] == ""
+
+
+def test_timeout_includes_blocked_stdin_and_spawn_failure_cancels(env, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_ALPHA", "stall")
+    prompt = env["tmp"] / "big-prompt"
+    prompt.write_text("x" * 1_000_000)
+    # Invoke via subprocess so this regression fails quickly even if timeout regresses.
+    command = [sys.executable, "-m", "corral.cli", "quota", "--state", str(env["state"]), "run",
+               "--pin", "alpha", "--timeout", "0.15", "--prompt-file", str(prompt)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 78 and "attempt 1" in result.stderr and "exceeded" in result.stderr
+
+    shim = env["bin"] / "fake-alpha"
+    shim.write_text("#!/nonexistent/interpreter\n")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 76
+    assert "attempt 1, job" in capsys.readouterr().err
+    assert {r["status"] for r in store(env).assignments()} == {"failed", "cancelled"}
+
+
+@pytest.mark.parametrize("args", [("--size", "0"), ("--size", "nan"), ("--timeout", "inf")])
+def test_bad_sizes_and_timeouts_fail_without_reserving(env, args):
+    assert run_cli(env, *args, "--", "task") == 75
+    assert not env["state"].exists()
+
+
+def test_early_refusal_before_long_stderr_is_not_lost(env, monkeypatch):
+    monkeypatch.setenv("FAKE_ALPHA", "verbose-refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+
+
+def test_cooldown_is_local_and_new_live_reading_supersedes_it(env):
+    from corral.quota.advice import advise
+    from corral.quota.config import load_quota_config
+
+    path = env["config"]
+    path.write_text(path.read_text().replace("b:weekly", "a:weekly"))
+    config = load_quota_config(path)
+    quota_store = store(env)
+    quota_store.append_cooldown("alpha", NOW + timedelta(minutes=15), NOW)
+    now = NOW + timedelta(minutes=1)
+    before = advise(quota_store, config, now)
+    assert [row["pool"] for row in before["blocked"]] == ["alpha"]
+    assert [row["pool"] for row in before["ranking"]] == ["beta"]
+
+    for row in linear("alpha", "a:weekly", 50.0, 0.5, 100, 10080):
+        quota_store.append_observation(row)
+    assert [row["pool"] for row in advise(quota_store, config, now)["blocked"]] == ["alpha"]
+    fresh = linear("alpha", "a:weekly", 50.0, 0.5, 100, 10080)[-1]
+    fresh["observed_at"] = now.isoformat()
+    quota_store.append_observation(fresh)
+    assert advise(quota_store, config, now)["blocked"] == []
+
+
+def test_worktree_wait_does_not_reserve_until_lock_and_linked_worktree_can_run(env, monkeypatch):
+    repo = env["repo"]
+    linked = env["tmp"] / "linked"
+    subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                    "commit", "--allow-empty", "-qm", "fixture"], cwd=repo, check=True)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=repo, check=True)
+    gate = env["tmp"] / "gate"
+    gate.touch()
+    monkeypatch.setenv("FAKE_GATE", str(gate))
+    command = [sys.executable, "-m", "corral.cli", "quota", "--state", str(env["state"]), "run"]
+    first = subprocess.Popen([*command, "--pin", "alpha", "--", "hold"], cwd=repo,
+                             env={**os.environ, "FAKE_ALPHA": "hold"})
+    waiting = None
+    crashed = False
+    try:
+        deadline = time.monotonic() + 20
+        while not launches(env):
+            assert first.poll() is None and time.monotonic() < deadline
+            time.sleep(0.03)
+        waiting = subprocess.Popen([*command, "--pin", "beta", "--", "wait"], cwd=repo)
+        parallel = subprocess.run([*command, "--no-wait", "--pin", "beta", "--", "parallel"],
+                                  cwd=linked, timeout=20)
+        assert parallel.returncode == 0 and waiting.poll() is None
+        assert len(store(env).assignments()) == 2
+        assert [row["stdin"] for row in launches(env)] == ["hold", "parallel"]
+        first.kill()
+        crashed = True
+        assert first.wait(timeout=15) == -signal.SIGKILL
+        blocked = subprocess.run([*command, "--no-wait", "--", "locked"], cwd=repo, timeout=20)
+        assert blocked.returncode == 75 and waiting.poll() is None
+    finally:
+        gate.unlink(missing_ok=True)
+        for process in (first, waiting):
+            if process is not None:
+                try:
+                    assert process.wait(timeout=15) == (-signal.SIGKILL if process is first and crashed else 0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise
+    assert [row["stdin"] for row in launches(env)] == ["hold", "parallel", "wait"]
+
+
+def test_advice_holds_are_per_repo_and_mode_and_text_reports_mode(env, capsys):
+    path = env["config"]
+    path.write_text(path.read_text().replace(
+        "accounts:", "contexts:\n  mode_by_repository: {owner-x/separate: separated}\naccounts:"))
+    args = ["quota", "--state", str(env["state"]), "--config", str(path.with_name("corral.yaml")),
+            "advise", "--format", "bundle"]
+
+    def advice(repo):
+        assert corral_main([*args, "--repo", repo, "--context", "personal"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert not advice("owner-x/app")["advice"]["held"]
+    assert advice("owner-x/app")["advice"]["held"]
+    assert not advice("owner-x/other")["advice"]["held"]
+    result = advice("owner-x/separate")
+    assert not result["advice"]["held"] and result["advice"]["mode"] == "separated"
+    assert "separated mode" in result["text"]

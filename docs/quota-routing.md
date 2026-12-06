@@ -555,8 +555,11 @@ pools:
       refusal_patterns: ["hit your usage limit"]
 ```
 
-- `argv` is executed directly (no shell), with `argv[0]` resolved through `PATH` at load time
-  and recorded.
+- `argv` is executed directly (no shell). `argv[0]` must be an absolute path, or a bare name
+  resolved only through **trusted** `PATH` entries. A trusted entry is absolute, is not inside
+  the current worktree or any git working tree, and is owned by the user or root and not
+  group- or world-writable. The resolved file must meet the same ownership rule. `run` refuses
+  otherwise.
 - **Prompt delivery** defaults to stdin. `{prompt_file}` substitutes a private `0600`
   temporary file, removed afterwards; it must be a whole argument. A `{prompt}` argument is
   refused unless the pool sets `prompt_in_argv: true`, because arguments are visible in process
@@ -582,11 +585,15 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
                  (--prompt-file F | -- PROMPT...)
 ```
 
-1. **Scope.** The repository is `--repo`, or else the current worktree's `origin` remote. The
+1. **Scope.** The repository is `--repo`, or else the current worktree's `origin` remote. If
+   the current directory is not inside a git worktree whose identity can be established, `run`
+   refuses (exit `75`). The
    effective mode comes from that repository (13.1). `--context` sets the context but can never
    override a repository's mode exception. If `--repo` names a different repository from the
    current worktree, `run` refuses.
-2. **Eligibility first.** Only pools with a trusted `launch` command enter `allocate`, so
+2. **Eligibility first.** Only pools with a trusted `launch` command, and allowed for the role
+   (`role_preferences` above 0), enter `allocate`. A `--pin` must name a pool in that same
+   candidate set; otherwise `run` refuses (exit `75`) rather than bypassing a role exclusion. So
    targets are computed over runnable pools. An unlaunchable pool can neither take share nor
    suppress metered overflow. Dispatch uses raw targets; holding (7.3) affects only the display
    form of `advise`.
@@ -599,8 +606,12 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    Store. Cross-host coordination is out of scope for v1, but each host's reservations can later
    be pushed to the aggregator. `--dry-run` computes the pick, writes nothing and launches
    nothing.
-4. **Launch** in the current worktree, with stdout and stderr streamed through. `--timeout`
-   kills the process group (default: none).
+4. **Worktree lock and launch.** A worker may edit files, so `run` takes an exclusive lock on
+   the current worktree (a lock file in its git directory) for the job's duration. Concurrent
+   `run` calls in the same worktree wait, or fail with `--no-wait`. To run workers in parallel,
+   give each its own worktree. `--shared-worktree` skips the lock for read-only tasks. The
+   child runs in the worktree with stdout and stderr streamed through. `--timeout` kills the
+   process group (default: none).
 5. **Exit codes.**
    - Success, or the task's own failure: the child's exit status.
    - `run`'s own failures use reserved codes: `75` no launchable pool, `76` launch failed to
@@ -616,9 +627,11 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
      only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
      engine treats it like a refusal for that pool alone; the next collection supplies the
      authoritative state. No constraint-level refusal is guessed.
-   - **Retry:** after an early refusal, `run` retries once on the next pick, with the same
-     `job_id` and a new attempt number. Any later or unclassified failure is returned unchanged
-     with no retry, unless `--replay-safe` says the task can safely run again. A pin is never
+   - **Retry only on request:** a refusal, early or not, is never retried automatically,
+     because a worker may already have changed files or called out before hitting its limit.
+     `run` exits `77`, records the cooldown, and prints the next pick, so the orchestrator
+     decides. With `--replay-safe` (the caller asserts the task can run twice), `run` retries
+     once on the next pick, with the same `job_id` and a new attempt number. A pin is never
      switched.
 
 ### 13.4 Orchestrator instructions
@@ -644,7 +657,8 @@ This is the user's decision, and it is why pooled mode is opt-in, never inferred
 ### 13.6 Trusted configuration
 
 `run` reads launch definitions only from the user's configuration: the file given by `--config`,
-or `$XDG_CONFIG_HOME/corral/corral.yaml`. A `corral.yaml` or quota file found by walking up
+or `$XDG_CONFIG_HOME/corral/corral.yaml`. The ownership and writeability rule below applies both
+to that file and to the quota file it references (the one that supplies `launch`). A `corral.yaml` or quota file found by walking up
 from a repository (the default for other commands) never supplies `launch` blocks, so a cloned
 repository cannot make `run` execute its commands. That configuration file must be owned by the
 user and must not be group- or world-writable.
@@ -661,8 +675,8 @@ user and must not be group- or world-writable.
    - Ten sequential dry picks with targets 0.6 / 0.4 choose 6 / 4 (±1).
    - Eight concurrent fake launches spread within ±1 of the targets.
 4. **Refusal handling.**
-   - An early stderr match writes a pool-local cooldown and retries once with the same
-     `job_id`.
+   - An early stderr match writes a pool-local cooldown and exits `77` with the next pick, with
+     no retry. With `--replay-safe` it retries once with the same `job_id`.
    - A match after `early_exit_seconds`, or one only in stdout, is returned unchanged with no
      cooldown and no retry.
    - A shared constraint's other pools stay unblocked.
@@ -670,6 +684,10 @@ user and must not be group- or world-writable.
    - Launch blocks from a repository-discovered config are ignored.
    - A group-writable user config is refused.
    - `{prompt}` without `prompt_in_argv` is refused.
+   - An executable found only through a repository-relative or writable `PATH` entry is refused.
+   - A pin to a pool excluded for the role is refused.
+   - Two `run` calls in one worktree serialise; with separate worktrees they run in parallel.
+   - Outside a git worktree, `run` refuses.
    - Stripped credential variables are absent in the child.
    - Advice output contains no argv or environment values.
 6. **Exit codes** `75`–`78` for `run`'s own failures; otherwise the child's status passes

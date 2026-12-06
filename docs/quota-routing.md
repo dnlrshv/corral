@@ -2,7 +2,7 @@
 
 Status: design draft. [M1 quota collection and local snapshots](quota-collection.md) are
 implemented, and so are the M2 engine and [advice](quota-advice.md). The aggregator and
-dispatcher routing are still design only. Draft 2
+dispatcher routing are still design only. Section 13 (pooled mode and delegation) is a draft. Draft 2
 replaces draft 1's greedy reset-order allocation with a damped pace controller, after two
 adversarial review rounds.
 
@@ -505,3 +505,128 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
    collector host scoped to its pools and a separate read token. This lives in the personal
    overlay.
 5. **Secondary accounts** take a large share when much of them is about to expire unused (6.4).
+
+## 13. Pooled mode and delegation (draft, owner request 2026-12-06)
+
+The design so far keeps accounts separate per context: an account is borrowed only for
+capacity its home work will not use (6.4). Some users want the opposite: one orchestrating
+agent, any repository, with every subscription treated as one pool of capacity. Pooled mode is
+an **alternative** to that behaviour, chosen in configuration. The separated behaviour stays
+the default, and nothing in sections 1–12 changes for users who do not opt in.
+
+### 13.1 Mode
+
+```yaml
+mode: pooled                 # separated (default) | pooled
+contexts:
+  repositories: {example-org/app: ctx-2}
+  mode_by_repository:        # optional exceptions to the global mode
+    example-org/app: separated
+```
+
+- In `pooled` mode every account is home for every request. There is no borrowing, and 6.4
+  does not apply. The secondary-account surplus rule is skipped, and every pool is weighted as
+  in 6.3.
+- Everything else is unchanged:
+  - pace ratios, 5-hour availability, the reset bias and damping;
+  - refusals and provider-confirmed exhaustion;
+  - metered overflow, pins, and role preferences and eligibility.
+
+  Pooled mode removes the account boundary, not the quality boundary.
+- `mode_by_repository` overrides the global mode per repository. The request's repository is
+  resolved as in 6.5.
+- Advice output reports the effective `mode`.
+
+### 13.2 Launch commands
+
+Each pool may declare how to delegate one task to it. This is user configuration in the
+personal overlay, never in corral defaults.
+
+```yaml
+pools:
+  pool-a2:
+    launch:
+      argv: [claude, -p, "{prompt}"]
+      env: {CLAUDE_CONFIG_DIR: "~/.vendor-a-2"}     # the second account's login
+      refusal_patterns: ["usage limit", "rate limit reached"]
+  pool-b:
+    launch:
+      argv: [codex, exec, "{prompt}"]
+      refusal_patterns: ["usage limit", "hit your usage limit"]
+```
+
+- `argv` is executed directly, never through a shell. The placeholders are `{prompt}` (one
+  argument) and `{prompt_file}` (a private temporary file, removed afterwards). Without either,
+  the prompt goes to stdin.
+- The child inherits the caller's environment, because delegation acts *as the user*, unlike
+  collectors. `env` adds or overrides variables, and `~` expands. Credentials are never stored
+  in the config: a login is selected by config directory or by an environment variable the user
+  already has.
+- `refusal_patterns` are case-insensitive regular expressions matched against the child's
+  stderr and the last 64 KiB of its stdout. They are matched only when the exit status is
+  non-zero, and they classify a quota refusal (6.6).
+- Advice JSON includes each ranked pool's `launch` argv template, with placeholders
+  unexpanded and `env` names only (never values), so an orchestrator that does not use
+  `corral quota run` can still act on the advice.
+
+### 13.3 `corral quota run`
+
+```
+corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
+                 [--no-retry] [--dry-run] (-- PROMPT... | --prompt-file F)
+```
+
+1. Compute advice for the request, recording targets as `advise` does (7.1), so damping and
+   hold behave the same.
+2. **Pick a pool** by the deficit rule of 6.8 among ranked pools that have a `launch` command:
+   the largest `target_share − recent assigned share`, where assigned share comes from
+   `corral quota assign` records in the same context (a 24-active-hour memory). Repeated calls
+   therefore spread work by the targets instead of always taking the top pool.
+3. Record the assignment (`--size`, default 1) *before* launching, so concurrent runs see it.
+4. Run the launch command in the current directory. Its stdout and stderr stream through, and
+   its exit status becomes `run`'s exit status. `--dry-run` prints the chosen pool and the
+   argv (prompt elided) and launches nothing.
+5. **On a classified quota refusal**:
+   - record a refusal for the pool's tightest short constraint, or for its binding constraint
+     when no short one is reported;
+   - `until` is that constraint's `resets_at`, or one hour when unknown;
+   - then retry once on the next pool by the same rule, unless `--no-retry` or `--pin` is set.
+
+   A retry happens only for a classified refusal. Any other failure is returned unchanged,
+   because the child may already have changed files.
+6. `run` never chooses a pool without a `launch` command. If none of the ranked pools has one,
+   it exits non-zero and prints the advice.
+
+### 13.4 Orchestrator instructions
+
+The orchestrator's own account is whatever the session started on; its usage shows up in that
+pool's readings and the controller adjusts the other shares around it. The recommended setup is
+instructions, not tooling:
+
+> You orchestrate. Delegate substantial work with `corral quota run --role <role> -- "<task>"`
+> (or `--prompt-file`), and keep your own work to planning, review and integration. Re-check
+> `corral quota advise` when the advice expires. It already moves work towards pools that would
+> otherwise go unused and away from pools running out early. Use subagents only for small
+> lookups. They draw on your own account.
+
+The hook (7.4) prints the effective mode and the advice as before.
+
+### 13.5 Data boundary
+
+In pooled mode an organization account may process personal repositories, and the reverse.
+This is the user's decision, and it is why pooled mode is opt-in, never inferred.
+
+### 13.6 Acceptance
+
+1. **Pooled vs separated.** The same readings as fixture 6. In pooled mode, the org pool's
+   share for a personal request equals its 6.3 weight (no surplus rule), and no pool is marked
+   borrowing. In separated mode the result is unchanged from fixture 6.
+2. **Per-repository exception.** Global pooled with `example-org/app: separated` gives
+   separated results for that repository only.
+3. **`run` spreads work.** Ten `run --dry-run` calls with targets 0.6 / 0.4 choose the pools
+   6 / 4 (±1).
+4. **Refusal retry.** A launch exits non-zero with stderr matching a refusal pattern. A refusal
+   is recorded and the next pool runs once. A non-matching failure is returned unchanged with
+   no retry.
+5. **No launch command.** `run` exits non-zero and never runs anything. Advice JSON shows
+   launch templates without environment values.

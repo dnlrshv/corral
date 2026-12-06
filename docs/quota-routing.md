@@ -630,10 +630,11 @@ instructions, not tooling:
 > You orchestrate. Delegate substantial work with `corral quota run --role <role> -- "<task>"`
 > (or `--prompt-file`), and keep your own work to planning, review and integration. Re-check
 > `corral quota advise` when the advice expires. It already moves work towards pools that would
-> otherwise go unused and away from pools running out early. Use subagents only for small
-> lookups. They draw on your own account.
+> otherwise go unused and away from pools running out early. Use subagents whenever they help;
+> they draw on your own account, which the advice already accounts for.
 
-The hook (7.4) prints the effective mode and the advice as before.
+The hook (7.4) shows the advice as before, including the effective mode. Pooled mode does not
+depend on it.
 
 ### 13.5 Data boundary
 

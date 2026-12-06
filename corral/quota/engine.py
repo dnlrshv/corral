@@ -127,14 +127,16 @@ def _runs(history: list[dict], constraint_id: str, plateau: float) -> list[tuple
     depends on was exhausted, so the interval says nothing about demand), and, when the
     provider gives no reset time, at a drop in usage (an unannounced reset).
     """
-    rows = []
+    by_time = {}
     for observation in history:
         for item in observation["constraints"]:
             if item["id"] == constraint_id:
-                rows.append((timestamp(observation["observed_at"]), float(item["pct_used"]),
-                             _epoch_key(item.get("resets_at")), _capped(observation, plateau)))
+                at = timestamp(observation["observed_at"])
+                # Pools sharing a constraint report the same reading: one sample per instant.
+                by_time[at] = (at, float(item["pct_used"]), _epoch_key(item.get("resets_at")),
+                               _capped(observation, plateau))
                 break
-    rows.sort(key=lambda row: row[0])
+    rows = sorted(by_time.values(), key=lambda row: row[0])
     runs: list[tuple[str | None, Run]] = []
     current: Run = []
     epoch: str | None = None
@@ -334,7 +336,8 @@ def _exhaustion_block(rows: list[dict], constraint_id: str, now: datetime) -> da
         flag = item.get("provider_exhausted")
         resets = timestamp(item["resets_at"]) if item.get("resets_at") else None
         if flag is True and resets is not None:
-            blocked = resets
+            # A lagging report of an earlier window cannot shorten an active block.
+            blocked = resets if blocked is None else max(blocked, resets)
         elif flag is False:
             blocked = None
     return blocked if blocked is not None and blocked > now else None
@@ -456,14 +459,16 @@ def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: 
                      tuple(warnings))
 
 
-def _row_ok(row: dict) -> bool:
-    """A stored row whose timestamps can still be evaluated (bounded since M2)."""
+def _row_ok(row: dict, constraint_id: str | None = None) -> bool:
+    """A stored row whose timestamps can still be evaluated (bounded since M2): its
+    ``observed_at`` and, when given, that one constraint's reset time."""
     try:
         _at(row)
-        for item in row["constraints"]:
+        if constraint_id is not None:
+            item = _item(row, constraint_id)
             if item.get("resets_at") is not None:
                 timestamp(item["resets_at"])
-    except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+    except (QuotaError, ValueError, OverflowError, KeyError, TypeError, StopIteration):
         return False
     return True
 
@@ -710,7 +715,7 @@ def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
     ordered: dict[str, list[dict]] = {}
     for cid, rows in by_constraint.items():
         # Skip rows that can no longer be evaluated (e.g. stored before timestamps were bounded).
-        valid = [(_at(row), row) for row in rows.values() if _row_ok(row)]
+        valid = [(_at(row), row) for row in rows.values() if _row_ok(row, cid)]
 
         def tie(pair: tuple) -> tuple:
             # Equal times: an active exhaustion sorts last (the conservative reading wins),

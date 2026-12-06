@@ -986,3 +986,42 @@ def test_cli_no_record_never_persists(tmp_path, capsys, monkeypatch):
     assert corral_main([*base, "advise", "--format", "json", "--no-record"]) == 0
     assert json.loads(capsys.readouterr().out)["expires_at"].startswith(soon[:16])
     assert store.last_advice("-|personal") == saved
+
+
+# ----------------------------------------------------------------- review round 5
+
+
+def test_bad_sibling_reset_does_not_drop_a_valid_block(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "acct", "constraints": ["acct:weekly", "acct:5h"]},
+                                     "b": {"account": "acct", "constraints": ["acct:weekly"]}})
+    reset = NOW + timedelta(hours=5)
+    row = obs("a", NOW - timedelta(minutes=5), [("acct:weekly", 100.0, reset, 10080),
+                                                ("acct:5h", 10.0, reset, 300)], exhausted=True)
+    row["constraints"][1]["resets_at"] = "9999-12-31T23:59:50Z"
+    row["constraints"][1].pop("provider_exhausted")
+    states, _ = states_for(config, {"a": [row]})
+    assert states["b"].blocked_until == reset
+
+
+def test_lagging_expired_report_cannot_clear_an_active_block(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "acct", "constraints": ["acct:weekly"]},
+                                     "b": {"account": "acct", "constraints": ["acct:weekly"]}})
+    reset = NOW + timedelta(hours=5)
+    histories = {
+        "a": [obs("a", NOW - timedelta(minutes=10), [("acct:weekly", 100.0, reset, 10080)], exhausted=True)],
+        "b": [obs("b", NOW - timedelta(minutes=5),
+                  [("acct:weekly", 100.0, NOW - timedelta(minutes=8), 10080)], exhausted=True)],
+    }
+    states, _ = states_for(config, histories)
+    assert states["a"].blocked_until == reset and states["b"].blocked_until == reset
+
+
+def test_alias_copies_do_not_crowd_out_distinct_samples():
+    reset = NOW + timedelta(days=3)
+    rows = [obs("a", NOW - timedelta(minutes=5 * (63 - i)), [("p:weekly", 20.0 + min(i, 35), reset, 10080)])
+            for i in range(64)]
+    params = EngineParams(blend_hours=0.1)
+    single = estimate_burn(rows, "p:weekly", rows[-1]["constraints"][0], NOW, 10080, params)
+    doubled = rows + [{**row, "pool": "b"} for row in rows]
+    both = estimate_burn(doubled, "p:weekly", rows[-1]["constraints"][0], NOW, 10080, params)
+    assert both.rate == pytest.approx(single.rate) and single.rate > 0

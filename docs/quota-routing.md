@@ -1,8 +1,8 @@
 # Quota-aware routing — design spec (draft 2)
 
 Status: design draft. [M1 quota collection and local snapshots](quota-collection.md) are
-implemented, and so are the M2 engine and [advice](quota-advice.md). The aggregator and
-dispatcher routing are still design only. Section 13 (pooled mode and delegation) is a draft. Draft 2
+implemented, and so are the M2 engine, [advice](quota-advice.md) and the M3 aggregator.
+Dispatcher routing is still design only. Section 13 (pooled mode and delegation) is a draft. Draft 2
 replaces draft 1's greedy reset-order allocation with a damped pace controller, after two
 adversarial review rounds.
 

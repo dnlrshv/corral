@@ -1025,3 +1025,22 @@ def test_alias_copies_do_not_crowd_out_distinct_samples():
     doubled = rows + [{**row, "pool": "b"} for row in rows]
     both = estimate_burn(doubled, "p:weekly", rows[-1]["constraints"][0], NOW, 10080, params)
     assert both.rate == pytest.approx(single.rate) and single.rate > 0
+
+
+def test_clearance_of_an_earlier_window_does_not_lift_the_block(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "acct", "constraints": ["acct:5h"]},
+                                     "b": {"account": "acct", "constraints": ["acct:5h"]},
+                                     "c": {"account": "other", "constraints": ["other:weekly"]}})
+    reset = NOW + timedelta(hours=3)
+    histories = {
+        "a": [obs("a", NOW - timedelta(minutes=10), [("acct:5h", 100.0, reset, 300)], exhausted=True)],
+        "b": [obs("b", NOW - timedelta(minutes=5),            # lagging report of the previous window
+                  [("acct:5h", 40.0, reset - timedelta(hours=5), 300)], exhausted=False)],
+        "c": linear("c", "other:weekly", 50.0, 0.5, 100, 10080),
+    }
+    states, params = states_for(config, histories)
+    assert states["a"].blocked_until == reset and states["b"].blocked_until == reset
+    assert allocate(config, states, NOW, params, Request()).targets == {"c": 1.0}
+    histories["b"] = [obs("b", NOW - timedelta(minutes=5), [("acct:5h", 99.0, reset, 300)], exhausted=False)]
+    states, _ = states_for(config, histories)
+    assert states["a"].blocked_until is None                  # same-window clearance still works

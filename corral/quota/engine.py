@@ -327,8 +327,8 @@ def _item(observation: dict, constraint_id: str) -> dict:
 def _exhaustion_block(rows: list[dict], constraint_id: str, now: datetime) -> datetime | None:
     """A provider-confirmed exhaustion holds until that window's reset.
 
-    Only a newer explicit ``provider_exhausted: false`` for the same constraint clears it
-    earlier. Readings without the flag (from any pool sharing the constraint) do not.
+    Only a newer explicit ``provider_exhausted: false`` for that same window (or a later one)
+    clears it earlier. Readings without the flag, or clearances of an earlier window, do not.
     """
     blocked = None
     for observation in rows:
@@ -338,7 +338,10 @@ def _exhaustion_block(rows: list[dict], constraint_id: str, now: datetime) -> da
         if flag is True and resets is not None:
             # A lagging report of an earlier window cannot shorten an active block.
             blocked = resets if blocked is None else max(blocked, resets)
-        elif flag is False:
+        elif flag is False and blocked is not None and resets is not None \
+                and resets >= blocked - timedelta(minutes=1):
+            # Only a clearance for the same (or a later) window lifts the block; a lagging
+            # report about an earlier window says nothing about the current one.
             blocked = None
     return blocked if blocked is not None and blocked > now else None
 

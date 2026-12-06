@@ -104,8 +104,14 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     shares = routed_shares(assignments, config.pools, params, resolve_context(config, request))
     allocation = allocate(config, states, now, params, request, shares, previous)
     expires = _expires(config, states, allocation, now, aging)
+    def positive(targets: dict) -> set:
+        return {pid for pid, value in targets.items() if value > 0}
+
+    # Hold only while nothing material changed: same eligible, blocked and positive pools
+    # (a pool whose fresh target fell to zero, or rose from it, invalidates the hold).
     held = bool(hold) and now < timestamp(hold["expires_at"]) \
         and set(hold["targets"]) == set(allocation.targets) \
+        and positive(hold["targets"]) == positive(allocation.targets) \
         and sorted(hold.get("blocked", [])) == sorted(allocation.blocked)
     if held:
         allocation.targets = dict(hold["targets"])

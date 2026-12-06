@@ -1065,3 +1065,31 @@ def test_damping_never_revives_a_zero_weight_pool(tmp_path):
     shares = routed_shares(rows, config.pools, params)
     result = allocate(config, states, NOW, params, Request(context="personal"), shares)
     assert result.raw.get("org", 0) == 0 and result.targets.get("org", 0) == 0
+
+
+def test_hold_is_dropped_when_a_pool_target_falls_to_zero(tmp_path):
+    config = write_config(tmp_path, {
+        "home": {"account": "h", "constraints": ["h:weekly"]},
+        "donor": {"account": "d", "constraints": ["d:weekly"]},
+    }, accounts={"h": ["personal"], "d": ["org"]})
+
+    class Fake:
+        def __init__(self, donor_burn):
+            self.donor_burn = donor_burn
+
+        def history(self, pool, limit=None):
+            if pool == "home":
+                return linear("home", "h:weekly", 50.0, 0.5, 100, 10080)
+            return linear("donor", "d:weekly", 50.0, self.donor_burn, 100, 10080)
+
+        def refusals(self, pool):
+            return []
+
+        def assignments(self):
+            return []
+
+    first = advise(Fake(0.05), config, NOW, context="personal")       # donor has a big surplus
+    assert first["targets"]["donor"] > 0.5
+    hold = {"targets": first["targets"], "blocked": [], "expires_at": first["expires_at"]}
+    later = advise(Fake(0.5), config, NOW + timedelta(minutes=5), context="personal", hold=hold)
+    assert later["held"] is False and later["targets"].get("donor", 0) == 0

@@ -204,10 +204,16 @@ def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, no
     within_tick = age is not None and age < params.damping_tick_minutes * 60 and "expires_at" in last
     result = advise(store, config, now, role=args.role, context=context, pin=args.pin,
                     previous=previous, hold=last if within_tick else None)
-    held = within_tick and result["targets"] == last["targets"]
-    if not held and not args.pin and not args.no_record and result["targets"]:
+    blocked = [row["pool"] for row in result["blocked"]]
+    if result["held"]:
+        # Same targets within the tick: keep their as_of, but remember a shortened deadline
+        # so they cannot be re-issued past it.
+        if timestamp(result["expires_at"]) < timestamp(last["expires_at"]):
+            store.save_advice(scope, timestamp(last["as_of"]), last["targets"],
+                              expires_at=result["expires_at"], blocked=blocked)
+    elif not args.pin and not args.no_record and result["targets"]:
         store.save_advice(scope, now, result["targets"], expires_at=result["expires_at"],
-                          blocked=[row["pool"] for row in result["blocked"]])
+                          blocked=blocked)
     if args.format == "json":
         print(json.dumps(result, sort_keys=True))
     elif args.format == "bundle":

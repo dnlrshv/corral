@@ -690,3 +690,121 @@ def test_cli_hold_keeps_its_deadline_and_expires(tmp_path, capsys, monkeypatch):
     second = json.loads(capsys.readouterr().out)
     assert second["targets"] != first["targets"]                # recomputed, not re-issued
     assert second["expires_at"] > first["expires_at"]
+
+
+# ----------------------------------------------------------------- review round 2
+
+
+def test_unflagged_reading_from_a_sharing_pool_does_not_clear_exhaustion(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "acct", "constraints": ["acct:weekly"]},
+        "b": {"account": "acct", "constraints": ["acct:weekly"]},
+    })
+    reset = NOW + timedelta(days=3)
+    histories = {
+        "a": [obs("a", NOW - timedelta(minutes=2), [("acct:weekly", 100.0, reset, 10080)], exhausted=True)],
+        "b": [obs("b", NOW - timedelta(minutes=1),
+                  [("acct:weekly", 99.0, reset + timedelta(minutes=2), 10080)])],
+    }
+    states, _ = states_for(config, histories)
+    assert states["a"].blocked_until == reset and states["b"].blocked_until == reset
+
+
+def test_an_alias_of_the_same_donor_adds_no_borrowing_capacity(tmp_path):
+    def borrowed(pools):
+        config = write_config(tmp_path, pools, accounts={"h": ["personal"], "d": ["org"]})
+        histories = {"home": linear("home", "h:weekly", 50.0, 0.5, 100, 10080)}
+        for pid in pools:
+            if pid != "home":
+                histories[pid] = linear(pid, "d:weekly", 10.0, 0.5, 10, 10080)
+        states, params = states_for(config, histories)
+        result = allocate(config, states, NOW, params, Request(context="personal"))
+        return sum(v for pid, v in result.raw.items() if pid != "home")
+
+    one = borrowed({"home": {"account": "h", "constraints": ["h:weekly"]},
+                    "donor": {"account": "d", "constraints": ["d:weekly"]}})
+    two = borrowed({"home": {"account": "h", "constraints": ["h:weekly"]},
+                    "donor": {"account": "d", "constraints": ["d:weekly"]},
+                    "donor2": {"account": "d", "constraints": ["d:weekly"]}})
+    assert two == pytest.approx(one, abs=1e-9)
+
+
+def test_small_drop_without_reset_time_splits_the_fit():
+    rows = [obs("p", NOW - timedelta(hours=3 - k), [("p:weekly", pct, NOW, 10080)])
+            for k, pct in enumerate([40.0, 42.0, 0.5, 2.5])]
+    for row in rows:
+        row["constraints"][0]["resets_at"] = None
+    burn = estimate_burn(rows, "p:weekly", rows[-1]["constraints"][0], NOW, 10080,
+                         EngineParams(min_fit_minutes=30, blend_hours=0.1))
+    assert burn.rate == pytest.approx(2.0)
+
+
+def test_full_usage_without_reset_time_is_not_neutral(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:weekly"]}})
+    row = obs("p", NOW, [("p:weekly", 100.0, NOW + timedelta(days=1), 10080)])
+    row["constraints"][0]["resets_at"] = None
+    states, _ = states_for(config, {"p": [row]})
+    assert states["p"].m_long == pytest.approx(0.1)
+
+
+def test_paid_overflow_uses_one_aggregate_share(tmp_path):
+    config = write_config(tmp_path, {
+        "sub": {"account": "s", "constraints": ["s:weekly"]},
+        "api1": {"account": "m1", "kind": "metered", "constraints": []},
+        "api2": {"account": "m2", "kind": "metered", "constraints": []},
+    })
+    states, params = states_for(config, {"sub": linear("sub", "s:weekly", 50.0, 0.625, 100, 10080)})
+    shares = routed_shares(shares_from(sub=8, api1=2), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(), shares)
+    m = m_(0.8)
+    paid = max(0.2, (1 - m) * 0.8) / m
+    assert result.raw["api2"] == 0                     # today's paid split is kept
+    assert result.raw["api1"] == pytest.approx(paid / (paid + 0.8 * m), abs=1e-6)
+
+
+def test_snapshot_skips_a_legacy_out_of_range_row(tmp_path):
+    from corral.execution.store import Store
+    from corral.quota.aging import snapshot
+    from corral.quota.store import OBSERVATION, QuotaStore
+
+    config = write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]},
+                                     "b": {"account": "b", "constraints": ["b:weekly"]}})
+    store = QuotaStore(Store(tmp_path / "s.sqlite"))
+    store.append_observation(obs("b", NOW, [("b:weekly", 10.0, NOW + timedelta(days=1), 10080)]))
+    legacy = obs("a", NOW, [("a:weekly", 10.0, NOW + timedelta(days=1), 10080)])
+    legacy["observed_at"] = "9999-12-31T23:59:50Z"
+    store.store.put_once(OBSERVATION, "a!9999-12-31T23:59:50.000000+00:00", legacy)
+    result = snapshot(config, store, NOW)
+    assert [row["pool"] for row in result["pools"]] == ["b"] and result["invalid_pools"] == ["a"]
+    assert advise(store, config, NOW)["ranking"]           # advice still works
+
+
+def test_cli_hold_remembers_a_shortened_deadline(tmp_path, capsys, monkeypatch):
+    from corral.quota import cli as quota_cli
+
+    (tmp_path / "corral.yaml").write_text("quota_file: quota.yaml\n")
+    write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:5h"]},
+    })
+    base = ["quota", "--config", str(tmp_path / "corral.yaml"), "--state", str(tmp_path / "s")]
+    clock = {"now": NOW}
+    monkeypatch.setattr(quota_cli, "utc_now", lambda: clock["now"])
+    week = (NOW + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert corral_main([*base, "record", "a", "a:weekly", "50", "--resets-at", week]) == 0
+    capsys.readouterr()
+    assert corral_main([*base, "advise", "--format", "json"]) == 0          # 12:00, valid to 12:30
+    first = json.loads(capsys.readouterr().out)
+    clock["now"] = NOW + timedelta(minutes=1)                               # a 5h reset at 12:02 appears
+    soon = (NOW + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert corral_main([*base, "record", "b", "b:5h", "100", "--resets-at", soon]) == 0
+    capsys.readouterr()
+    assert corral_main([*base, "advise", "--format", "json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    clock["now"] = NOW + timedelta(minutes=3)
+    assert corral_main([*base, "advise", "--format", "json"]) == 0
+    third = json.loads(capsys.readouterr().out)
+    assert first["held"] is False and first["expires_at"].startswith("2026-12-06T12:30")
+    assert second["held"] is True and second["targets"] == first["targets"]
+    assert second["expires_at"].startswith(soon[:16])        # deadline shortened to 12:02
+    assert third["held"] is False                            # recomputed after 12:02, not re-issued

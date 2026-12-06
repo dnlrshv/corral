@@ -52,10 +52,10 @@ def _repo(cwd: str | None) -> str | None:
         return None
     if "://" in url:
         path = urlsplit(url).path
-    elif ":" in url:                      # scp-like: [user@]host:owner/name.git
+    elif ":" in url and not url.startswith(("/", ".")):   # scp-like: [user@]host:owner/name.git
         path = url.split(":", 1)[1]
-    else:
-        return None
+    else:                                                  # a local path: /srv/git/owner/name.git
+        path = url
     parts = path.strip("/").removesuffix(".git").split("/")
     repo = "/".join(parts[-2:]) if len(parts) >= 2 else ""
     return repo if _REPO.fullmatch(repo) else None
@@ -71,7 +71,7 @@ def _bundle(extra: list[str], repo: str | None) -> dict:
 
 def _signature(advice: dict) -> list:
     return [[(row["pool"], round(row["share"], 2)) for row in advice["ranking"]],
-            sorted(row["pool"] for row in advice["blocked"]), advice["warnings"]]
+            sorted((row["pool"], row["until"]) for row in advice["blocked"]), advice["warnings"]]
 
 
 def main() -> int:

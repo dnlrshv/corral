@@ -13,8 +13,8 @@ from corral.quota.engine import (
 )
 from corral.quota.schema import SCHEMA_VERSION, iso, timestamp
 
-# Enough 15-minute readings for several weekly epochs (priors) at ~1-2 ms per thousand rows.
-HISTORY_LIMIT = 10_000
+# Readings per pool: ~104 days at a 5-minute cadence, enough for three monthly epochs.
+HISTORY_LIMIT = 30_000
 ADVICE_SCHEMA = 1
 
 
@@ -103,9 +103,10 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     shares = routed_shares(assignments, config.pools, params)
     allocation = allocate(config, states, now, params, request, shares, previous)
     expires = _expires(config, states, allocation, now, aging)
-    if hold and now < timestamp(hold["expires_at"]) \
-            and set(hold["targets"]) == set(allocation.targets) \
-            and sorted(hold.get("blocked", [])) == sorted(allocation.blocked):
+    held = bool(hold) and now < timestamp(hold["expires_at"]) \
+        and set(hold["targets"]) == set(allocation.targets) \
+        and sorted(hold.get("blocked", [])) == sorted(allocation.blocked)
+    if held:
         allocation.targets = dict(hold["targets"])
         expires = min(expires, timestamp(hold["expires_at"]))
     ranking = []
@@ -126,6 +127,7 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
         "ranking": ranking, "blocked": blocked,
         "warnings": sorted(set(allocation.warnings)),
         "targets": {pid: round(v, 6) for pid, v in allocation.targets.items()},
+        "held": held,
     }
     if pin and ranking:
         result["opportunity_cost"] = _pin_cost(config, states, now, params, request, shares)

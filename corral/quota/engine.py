@@ -139,7 +139,7 @@ def _runs(history: list[dict], constraint_id: str, plateau: float) -> list[tuple
     current: Run = []
     epoch: str | None = None
     for at, pct, key, capped in rows:
-        reset_drop = key is None and current and pct < current[-1][1] - 1.0
+        reset_drop = key is None and current and pct < current[-1][1] - 0.05
         if capped or key != epoch or reset_drop:
             if current:
                 runs.append((epoch, current))
@@ -304,10 +304,10 @@ def _window(config: QuotaConfig, item: dict) -> int | None:
 
 
 def _ratio(remaining: float, burn: float | None, hours: float | None, queued: float) -> float | None:
+    if remaining <= _EPS:
+        return 0.0                      # known zero headroom, even without a burn or reset time
     if hours is None:
         return None
-    if remaining <= _EPS:
-        return 0.0                      # known zero headroom, even before a burn is known
     if burn is None:
         return None
     use = burn * hours + queued
@@ -325,8 +325,8 @@ def _item(observation: dict, constraint_id: str) -> dict:
 def _exhaustion_block(rows: list[dict], constraint_id: str, now: datetime) -> datetime | None:
     """A provider-confirmed exhaustion holds until that window's reset.
 
-    Only a newer explicit ``provider_exhausted: false`` for the same constraint, or a
-    reading from a later window, clears it. Readings without the flag do not.
+    Only a newer explicit ``provider_exhausted: false`` for the same constraint clears it
+    earlier. Readings without the flag (from any pool sharing the constraint) do not.
     """
     blocked = None
     for observation in rows:
@@ -336,8 +336,6 @@ def _exhaustion_block(rows: list[dict], constraint_id: str, now: datetime) -> da
         if flag is True and resets is not None:
             blocked = resets
         elif flag is False:
-            blocked = None
-        elif blocked is not None and resets is not None and resets > blocked + timedelta(minutes=1):
             blocked = None
     return blocked if blocked is not None and blocked > now else None
 
@@ -602,9 +600,16 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
                          * preference(config, request.role, p.id))
     if not fallback_borrow and borrow_subs:
         s_ref = sum(base[p.id] for p in home_subs) / len(home_subs)
+        # Pools that share a donor's binding constraint share one surplus, not one each.
+        sharing: dict[str, int] = {}
+        for p in borrow_subs:
+            if states[p.id].binding is not None:
+                sharing[states[p.id].binding.id] = sharing.get(states[p.id].binding.id, 0) + 1
         for p in borrow_subs:
             state = states[p.id]
             surplus = max(0.0, state.m_long - 1.0 - state.delta) if state.known else 0.0
+            if state.binding is not None:
+                surplus /= sharing[state.binding.id]
             # No reset bias here: the surplus already reflects how soon the donor resets.
             weights[p.id] = s_ref * surplus * state.a_5h * preference(config, request.role, p.id)
             allocation.borrowing.add(p.id)
@@ -616,15 +621,20 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
         else:
             m_bar = 0.0
         price = _priors(metered)
-        for p in metered:
-            seed = actual.get(p.id, 0.0)
-            if not sub_ids:
-                weights[p.id] = max(seed, priors[p.id]) * price[p.id]
-                continue
-            # New overflow is split by price rank once; an existing paid share is kept as is.
-            overflow = max(0.0, 1.0 - m_bar) * s_sub * price[p.id]
+        paid_now = sum(actual.get(p.id, 0.0) for p in metered)
+        if not sub_ids:
+            for p in metered:
+                weights[p.id] = max(actual.get(p.id, 0.0), priors[p.id]) * price[p.id]
+        else:
+            # One aggregate paid share: the larger of today's paid split and the unsustained
+            # overflow, scaled by how far subscriptions are from pace, then split by today's
+            # paid split (or by price rank when nothing is paid yet).
+            overflow = max(0.0, 1.0 - m_bar) * s_sub
             factor = params.m_soft_clip if m_bar <= _EPS else min(params.m_soft_clip, 1.0 / m_bar)
-            weights[p.id] = max(seed, overflow) * factor * preference(config, request.role, p.id)
+            paid = max(paid_now, overflow) * factor
+            for p in metered:
+                split = actual.get(p.id, 0.0) / paid_now if paid_now > _EPS else price[p.id]
+                weights[p.id] = paid * split * preference(config, request.role, p.id)
 
     total = sum(weights.values())
     if total <= _EPS:

@@ -38,6 +38,13 @@ class Aging:
             raise QuotaError("quota aging thresholds must be non-negative and ordered")
         return aging
 
+    def safe_snapshot(self, observation: dict, now: datetime) -> dict | None:
+        """``snapshot`` that returns None for a stored row that can no longer be evaluated."""
+        try:
+            return self.snapshot(observation, now)
+        except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+            return None
+
     def snapshot(self, observation: dict, now: datetime) -> dict:
         age = max(0.0, (now - timestamp(observation["observed_at"])).total_seconds())
         confidence = max(
@@ -55,8 +62,16 @@ def snapshot(config: QuotaConfig, store: QuotaStore, now: datetime) -> dict:
 
     aging = Aging.from_engine(config.engine)
     state = derived(store, config, now)
-    return {
-        "schema_version": SCHEMA_VERSION, "as_of": iso(now),
-        "pools": [{**aging.snapshot(row, now), "derived": state.get(pool)}
-                  for pool, row in store.latest_per_pool().items() if pool in config.pools],
-    }
+    pools, invalid = [], []
+    for pool, row in store.latest_per_pool().items():
+        if pool not in config.pools:
+            continue
+        labelled = aging.safe_snapshot(row, now)
+        if labelled is None:
+            invalid.append(pool)  # e.g. a stored row from before timestamps were bounded
+        else:
+            pools.append({**labelled, "derived": state.get(pool)})
+    result = {"schema_version": SCHEMA_VERSION, "as_of": iso(now), "pools": pools}
+    if invalid:
+        result["invalid_pools"] = sorted(invalid)
+    return result

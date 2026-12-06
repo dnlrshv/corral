@@ -61,3 +61,13 @@ def test_repo_comes_from_the_remote_path_only(tmp_path):
     run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "cwd": str(repo)})
     calls = log.read_text()
     assert "--repo owner-x/name-y" in calls and "secret-token" not in calls
+
+
+def test_local_path_origin_maps_to_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "/srv/git/acme/app.git"], check=True)
+    bin_dir, log = fake_corral(tmp_path)
+    run(tmp_path, bin_dir, {"hook_event_name": "SessionStart", "cwd": str(repo)})
+    assert "--repo acme/app" in log.read_text()

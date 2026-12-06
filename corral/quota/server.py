@@ -258,8 +258,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _health(self, reader: bool) -> dict:
         now = self.server.now()
-        rows = [self.server.aging.snapshot(row, now) for row in self.server.store.latest_per_collector_pool()
-                if row["pool"] in self.server.config.pools]
+        labelled = (self.server.aging.safe_snapshot(row, now)
+                    for row in self.server.store.latest_per_collector_pool()
+                    if row["pool"] in self.server.config.pools)
+        rows = [row for row in labelled if row is not None]
         ages = [row["age_seconds"] for row in rows]
         result = {"collector_count": len({row["collector"] for row in rows}),
                   "pool_count": len({row["pool"] for row in rows}), "pair_count": len(rows),

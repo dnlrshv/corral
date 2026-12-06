@@ -81,3 +81,22 @@ instruction line such as:
 
 > Before delegating to another agent or model, run `corral quota advise --role <role>` and
 > follow it. Do not rely on remembered quota conclusions.
+
+## Pooled mode and `corral quota run`
+
+Set `mode: pooled` to treat every account as home for every repository (no borrowing). Add
+`contexts.mode_by_repository` for exceptions. Give pools a `launch` command (in your own
+`~/.config/corral` configuration only) and delegate with:
+
+```sh
+corral quota run --role implementation -- "Fix the failing test in tests/test_x.py"
+corral quota run --prompt-file task.md
+corral quota run --dry-run -- "..."            # show the pick, launch nothing
+```
+
+`run` picks the pool with the largest gap between its target and recent routed work, reserves
+it atomically, runs the launch command in the current worktree (holding a worktree lock) and
+returns the task's exit status. A quick non-zero exit whose stderr matches the pool's
+`refusal_patterns` puts that pool on a short cooldown and exits `77`. It retries on the next
+pool only with `--replay-safe`. Exit codes: `75` no launchable pool, `76` launch failed, `77`
+refused, `78` timeout. See [quota-routing.md](quota-routing.md) section 13.

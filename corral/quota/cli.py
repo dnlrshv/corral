@@ -77,7 +77,10 @@ def add_quota_parser(sub) -> None:
     serve = commands.add_parser("serve", help="Serve the private quota HTTP API")
     serve.add_argument("--bind", help="Listen on this host (default: 127.0.0.1)")
     serve.add_argument("--port", type=int, help="Listen on this port (default: 8787)")
-    for parser in (collect, record, refusal, snapshot, check, advise, assign, serve):
+    from corral.quota.run import add_run_parser
+
+    run_parser = add_run_parser(commands, lambda parser: None)
+    for parser in (collect, record, refusal, snapshot, check, advise, assign, serve, run_parser):
         _options(parser, argparse.SUPPRESS)
         parser.set_defaults(handler=_run)
 
@@ -94,6 +97,16 @@ def _registry(path: Path | None) -> QuotaConfig:
 
 def _run(args: argparse.Namespace) -> int:
     command = args.quota_command
+    if command == "run":
+        # run reads launch commands only from the user's own configuration (spec 13.6).
+        from corral.quota.run import run as run_command
+
+        try:
+            store = QuotaStore(Store((args.state or _local_state()).expanduser() / "controller.sqlite"))
+        except (sqlite3.Error, StoreSchemaError, OSError):
+            print("quota: could not access the local Store", file=sys.stderr)
+            return 1
+        return run_command(args, store, utc_now)
     try:
         config = _registry(args.config)
         if command == "collect" and args.push and config.aggregator.url is None:
@@ -188,12 +201,14 @@ def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -
 
 def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, now: datetime) -> int:
     from corral.quota.advice import advise, render_text
-    from corral.quota.engine import EngineParams, Request, resolve_context
+    from corral.quota.engine import EngineParams, Request, effective_mode, resolve_context
 
     if args.pin and args.pin not in config.pools:
         raise QuotaError("pinned pool is not configured")
-    context = resolve_context(config, Request(context=args.context, repo=args.repo))
-    scope = f"{args.role or '-'}|{context or '-'}"
+    request = Request(context=args.context, repo=args.repo)
+    context = resolve_context(config, request)
+    # Holds are keyed by mode too, so a repository exception never reuses pooled targets.
+    scope = f"{args.role or '-'}|{context or '-'}|{effective_mode(config, request)}"
     params = EngineParams.from_engine(config.engine)
     previous = None
     last = None if args.pin else store.last_advice(scope)
@@ -202,8 +217,8 @@ def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, no
         previous = last["targets"]
     # One damping step per tick: frequent callers (hooks) must not compound the move.
     within_tick = age is not None and age < params.damping_tick_minutes * 60 and "expires_at" in last
-    result = advise(store, config, now, role=args.role, context=context, pin=args.pin,
-                    previous=previous, hold=last if within_tick else None)
+    result = advise(store, config, now, role=args.role, context=context, repo=args.repo,
+                    pin=args.pin, previous=previous, hold=last if within_tick else None)
     blocked = [row["pool"] for row in result["blocked"]]
     if args.pin or args.no_record or not result["targets"]:
         pass

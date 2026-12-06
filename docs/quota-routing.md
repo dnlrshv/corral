@@ -556,10 +556,11 @@ pools:
 ```
 
 - `argv` is executed directly (no shell). `argv[0]` must be an absolute path, or a bare name
-  resolved only through **trusted** `PATH` entries. A trusted entry is absolute, is not inside
-  the current worktree or any git working tree, and is owned by the user or root and not
-  group- or world-writable. The resolved file is checked after resolving symlinks. It, and
-  every directory above it, must meet the same ownership rule. `run` refuses otherwise.
+  resolved only through **trusted** `PATH` entries. A trusted entry is absolute and not inside
+  the current worktree. It is owned by the user or root and never world-writable; it may be
+  group-writable only when the user owns it, as with a Homebrew prefix. The resolved file is
+  checked after resolving symlinks, and it and every directory above it must meet the same
+  rule. `run` refuses otherwise.
 - The child's `PATH` is the caller's `PATH` filtered to trusted entries, so a trusted launcher
   cannot pick up an interpreter or helper from the worktree. `env` may set `PATH` explicitly,
   and the same trust filter applies to it.

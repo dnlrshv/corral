@@ -11,9 +11,11 @@ Every release section must include a `### Consumer action` subsection, even when
 - Quota engine and advice: `corral quota advise` ranks eligible pools by how far each is from using its quota exactly at reset (pace controller with reset-proximity bias, secondary-account borrowing and metered overflow), `corral quota assign` records routed work, snapshots include derived burn and pace fields, and `templates/quota-advice-hook.py` injects fresh advice into Claude Code sessions.
 - Optional `corral quota serve` and `collect --push` for sharing quota observations and refusals across hosts, with pool-scoped writer tokens, authenticated reads, and a collector freshness endpoint.
 
+- Opt-in pooled mode (`mode: pooled`, per-repository exceptions) and `corral quota run`, which delegates one task to the pool the engine picks: launch commands from trusted user configuration only, atomic per-host reservations, a per-worktree lock, pool-local cooldowns after early quota refusals, and retries only with `--replay-safe`.
+
 ### Consumer action
 
-None. Quota collection, advice and aggregation are opt-in and do not change routing on their own.
+None. Quota collection, advice, aggregation, pooled mode and `run` are opt-in and do not change routing on their own.
 
 ## [0.2.1] - 2026-09-28
 

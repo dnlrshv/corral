@@ -8,7 +8,7 @@ Percentages are on the 0-100 scale; burn rates are percentage points per hour.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from statistics import median
 from typing import Any, Iterable
@@ -500,7 +500,7 @@ def routed_shares(assignments: list[dict], pools: Iterable[str], params: EngineP
     """
     wanted = set(pools)
     rows = sorted((timestamp(a["at"]), a["pool"], float(a["size"])) for a in assignments
-                  if a["pool"] in wanted
+                  if a["pool"] in wanted and a.get("status") != "cancelled"
                   and (context is None or a.get("context") in (None, context)))
     if not rows:
         return {pool: 0.0 for pool in wanted}
@@ -540,6 +540,14 @@ class Allocation:
     warnings: list[str] = field(default_factory=list)
     reasons: dict[str, str] = field(default_factory=dict)
     gamma_eff: float = 0.0
+    mode: str = "separated"
+
+
+def effective_mode(config: QuotaConfig, request: Request) -> str:
+    """Pooled or separated (13.1); a repository exception beats the global mode."""
+    if request.repo and request.repo in config.mode_by_repository:
+        return config.mode_by_repository[request.repo]
+    return config.mode
 
 
 def resolve_context(config: QuotaConfig, request: Request) -> str | None:
@@ -569,12 +577,19 @@ def _priors(pools: list[Pool]) -> dict[str, float]:
 
 def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
              params: EngineParams, request: Request, shares: dict[str, float] | None = None,
-             previous: dict[str, float] | None = None) -> Allocation:
-    """Target shares for one request (spec 6.3-6.5). Shares always sum to 1."""
+             previous: dict[str, float] | None = None,
+             candidates: set[str] | None = None) -> Allocation:
+    """Target shares for one request (spec 6.3-6.5, 13). Shares always sum to 1.
+
+    ``candidates`` restricts the pools before allocation (``corral quota run`` passes the
+    launchable, authorized ones), so targets are computed over runnable pools only."""
     context = resolve_context(config, request)
-    allocation = Allocation(context, {}, {})
-    pools = [config.pools[pid] for pid in config.pools if pid in states]
-    eligible = [p for p in pools if preference(config, request.role, p.id) > 0]
+    mode = effective_mode(config, request)
+    allocation = Allocation(context, {}, {}, mode=mode)
+    pools = [config.pools[pid] for pid in config.pools if pid in states
+             and (candidates is None or pid in candidates)]
+    eligible = [p for p in pools if preference(config, request.role, p.id) > 0
+                and p.repositories.permits(request.repo)]
     if request.pin:
         if request.pin not in config.pools:
             raise QuotaError("pinned pool is not configured")
@@ -600,6 +615,8 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
     base = {p.id: max(actual.get(p.id, 0.0), params.lambda_ * priors[p.id]) for p in available}
 
     def home(pool: Pool) -> bool:
+        if mode == "pooled":
+            return True                      # pooled: every account is home (13.1)
         homes = config.accounts.get(pool.account, ())
         return context is None or not homes or context in homes
 
@@ -714,7 +731,7 @@ def damp(raw: dict[str, float], baseline: dict[str, float] | None, eta: float) -
 
 def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
                refusals: dict[str, list[dict]], now: datetime, params: EngineParams,
-               aging: Aging) -> dict[str, PoolState]:
+               aging: Aging, cooldowns: dict[str, list[dict]] | None = None) -> dict[str, PoolState]:
     """Every pool's state. Readings and refusals of a constraint shared by several pools
     apply to all of them; one pool's invalid stored data never breaks another pool."""
     by_constraint: dict[str, dict[tuple, dict]] = {}
@@ -749,6 +766,13 @@ def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
             # Keep any active refusal even when the readings cannot be evaluated.
             states[pid] = _unknown(pool, "stored readings could not be evaluated", params,
                                    _safe_refusal_block(mine, now))
+        cooldown = _safe_refusal_block((cooldowns or {}).get(pid, []), now)
+        if cooldown is not None:
+            # A pool-local cooldown (13.3) blocks only this pool, never a shared constraint.
+            state = states[pid]
+            until = max(cooldown, state.blocked_until) if state.blocked_until else cooldown
+            states[pid] = replace(state, blocked_until=until,
+                                  warnings=state.warnings + ("cooling down after a quota refusal",))
     return states
 
 

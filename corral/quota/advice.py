@@ -99,7 +99,9 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     obs, refusals, assignments = histories(store, config)
-    states = all_states(config, obs, refusals, now, params, aging)
+    cooldowns = ({pid: store.cooldowns(pid) for pid in config.pools}
+                 if hasattr(store, "cooldowns") else {})
+    states = all_states(config, obs, refusals, now, params, aging, cooldowns)
     request = Request(role=role, context=context, repo=repo, pin=pin)
     shares = routed_shares(assignments, config.pools, params, resolve_context(config, request))
     allocation = allocate(config, states, now, params, request, shares, previous)
@@ -124,13 +126,14 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
             "borrowing": pid in allocation.borrowing,
             "pace_ratio": round(state.m_long, 3), "a_5h": round(state.a_5h, 3),
             "confidence": state.confidence, "why": why(state, pid in allocation.borrowing, now),
+            "launchable": state.pool.launch is not None,
         })
     blocked = [{"pool": pid, "until": iso(until), "why": why(states[pid], False, now)}
                for pid, until in sorted(allocation.blocked.items())]
     result = {
         "schema_version": ADVICE_SCHEMA, "as_of": iso(now),
         "expires_at": iso(expires),
-        "role": role, "context": allocation.context, "pin": pin,
+        "role": role, "context": allocation.context, "pin": pin, "mode": allocation.mode,
         "ranking": ranking, "blocked": blocked,
         "warnings": sorted(set(allocation.warnings)),
         "targets": {pid: round(v, 6) for pid, v in allocation.targets.items()},

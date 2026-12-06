@@ -14,6 +14,7 @@ OBSERVATION = "quota.observation.v1"
 REFUSAL = "quota.refusal.v1"
 POLL_STATE = "quota.poll-state.v1"
 ASSIGNMENT = "quota.assignment.v1"
+COOLDOWN = "quota.cooldown.v1"
 ADVICE = "quota.advice.v1"
 MAX_ASSIGNMENTS = 5000
 _POOL_RANGE = "kind=? AND key>? AND key<?"
@@ -102,6 +103,50 @@ class QuotaStore:
                "role": safe_alias(role) if role else None,
                "context": safe_alias(context) if context else None}
         self.store.put_once(ASSIGNMENT, iso(at) + "!" + uuid.uuid4().hex, row)
+
+    def append_cooldown(self, pool: str, until: datetime, at: datetime) -> None:
+        """A pool-local block after a classified refusal (13.3); never a shared constraint."""
+        row = {"pool": safe_alias(pool), "observed_at": iso(at), "until": iso(until)}
+        self.store.put_once(COOLDOWN, safe_alias(pool) + "!" + iso(at) + "!" + uuid.uuid4().hex, row)
+
+    def cooldowns(self, pool: str) -> list[dict]:
+        return self._history(COOLDOWN, pool, None)
+
+    def reserve(self, targets: dict[str, float], *, job_id: str, attempt: int, size: float,
+                role: str | None, context: str | None, at: datetime, params,
+                exclude: frozenset[str] = frozenset(), write: bool = True) -> str | None:
+        """Atomically pick the pool with the largest target deficit and reserve it (13.3).
+
+        Runs in one IMMEDIATE transaction, so concurrent callers on this host see each other's
+        reservations. With ``write=False`` it only computes the pick (``--dry-run``)."""
+        from corral.quota.engine import routed_shares
+
+        with self.store.transaction() as db:
+            rows = [json.loads(raw) for (raw,) in db.execute(
+                "SELECT value FROM records WHERE kind=? ORDER BY key DESC LIMIT ?",
+                (ASSIGNMENT, MAX_ASSIGNMENTS)).fetchall()]
+            scoped = [row for row in rows if row.get("role") == role and row.get("context") == context]
+            shares = routed_shares(scoped, targets, params)
+            choices = [(targets[pid] - shares.get(pid, 0.0), targets[pid], pid)
+                       for pid in targets if pid not in exclude and targets[pid] > 0]
+            if not choices:
+                return None
+            pool = max(choices, key=lambda item: (item[0], item[1], [-ord(c) for c in item[2]]))[2]
+            if write:
+                row = {"pool": pool, "size": float(size), "at": iso(at), "role": role,
+                       "context": context, "job_id": job_id, "attempt": attempt, "status": "running"}
+                db.execute("INSERT INTO records VALUES(?,?,?)",
+                           (ASSIGNMENT, f"{iso(at)}!{job_id}!{attempt}", canonical(row)))
+        return pool
+
+    def set_reservation_status(self, job_id: str, attempt: int, status: str) -> None:
+        with self.store.transaction() as db:
+            for key, raw in db.execute("SELECT key, value FROM records WHERE kind=? AND key LIKE ?",
+                                       (ASSIGNMENT, f"%!{job_id}!{attempt}")).fetchall():
+                row = json.loads(raw)
+                row["status"] = status
+                db.execute("UPDATE records SET value=? WHERE kind=? AND key=?",
+                           (canonical(row), ASSIGNMENT, key))
 
     def assignments(self) -> list[dict]:
         """The newest assignments, oldest first."""

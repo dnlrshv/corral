@@ -539,63 +539,87 @@ contexts:
 
 ### 13.2 Launch commands
 
-Each pool may declare how to delegate one task to it. This is user configuration in the
-personal overlay, never in corral defaults.
+Each pool may declare how to delegate one task to it. Launch definitions are executable
+configuration, so they are trusted only from the user's own configuration (13.6):
 
 ```yaml
 pools:
   pool-a2:
     launch:
-      argv: [claude, -p, "{prompt}"]
-      env: {CLAUDE_CONFIG_DIR: "~/.vendor-a-2"}     # the second account's login
-      refusal_patterns: ["usage limit", "rate limit reached"]
+      argv: [claude, -p]                          # the prompt goes to stdin by default
+      env: {CLAUDE_CONFIG_DIR: "~/.vendor-a-2"}   # select the second account's login
+      refusal_patterns: ["usage limit reached"]
   pool-b:
     launch:
-      argv: [codex, exec, "{prompt}"]
-      refusal_patterns: ["usage limit", "hit your usage limit"]
+      argv: [codex, exec, "-"]
+      refusal_patterns: ["hit your usage limit"]
 ```
 
-- `argv` is executed directly, never through a shell. The placeholders are `{prompt}` (one
-  argument) and `{prompt_file}` (a private temporary file, removed afterwards). Without either,
-  the prompt goes to stdin.
-- The child inherits the caller's environment, because delegation acts *as the user*, unlike
-  collectors. `env` adds or overrides variables, and `~` expands. Credentials are never stored
-  in the config: a login is selected by config directory or by an environment variable the user
-  already has.
-- `refusal_patterns` are case-insensitive regular expressions matched against the child's
-  stderr and the last 64 KiB of its stdout. They are matched only when the exit status is
-  non-zero, and they classify a quota refusal (6.6).
-- Advice JSON includes each ranked pool's `launch` argv template, with placeholders
-  unexpanded and `env` names only (never values), so an orchestrator that does not use
-  `corral quota run` can still act on the advice.
+- `argv` is executed directly (no shell), with `argv[0]` resolved through `PATH` at load time
+  and recorded.
+- **Prompt delivery** defaults to stdin. `{prompt_file}` substitutes a private `0600`
+  temporary file, removed afterwards; it must be a whole argument. A `{prompt}` argument is
+  refused unless the pool sets `prompt_in_argv: true`, because arguments are visible in process
+  lists.
+- **Environment.** The child inherits the caller's environment, since delegation acts as the
+  user. `env` sets variables, with `~` expanded. Credential variables that would override the
+  selected login are removed unless listed in `pass_env`:
+  - `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`;
+  - `OPENAI_API_KEY`, `CODEX_API_KEY`;
+  - `GEMINI_API_KEY`, `GOOGLE_API_KEY`;
+  - `DASHSCOPE_API_KEY`;
+  - any extra names in `strip_env`.
+
+  No credential value is ever written to configuration, the Store or output.
+- **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
+  templates or environment.
 
 ### 13.3 `corral quota run`
 
 ```
 corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
-                 [--no-retry] [--dry-run] (-- PROMPT... | --prompt-file F)
+                 [--timeout DURATION] [--replay-safe] [--dry-run]
+                 (--prompt-file F | -- PROMPT...)
 ```
 
-1. Compute advice for the request, recording targets as `advise` does (7.1), so damping and
-   hold behave the same.
-2. **Pick a pool** by the deficit rule of 6.8 among ranked pools that have a `launch` command:
-   the largest `target_share − recent assigned share`, where assigned share comes from
-   `corral quota assign` records in the same context (a 24-active-hour memory). Repeated calls
-   therefore spread work by the targets instead of always taking the top pool.
-3. Record the assignment (`--size`, default 1) *before* launching, so concurrent runs see it.
-4. Run the launch command in the current directory. Its stdout and stderr stream through, and
-   its exit status becomes `run`'s exit status. `--dry-run` prints the chosen pool and the
-   argv (prompt elided) and launches nothing.
-5. **On a classified quota refusal**:
-   - record a refusal for the pool's tightest short constraint, or for its binding constraint
-     when no short one is reported;
-   - `until` is that constraint's `resets_at`, or one hour when unknown;
-   - then retry once on the next pool by the same rule, unless `--no-retry` or `--pin` is set.
+1. **Scope.** The repository is `--repo`, or else the current worktree's `origin` remote. The
+   effective mode comes from that repository (13.1). `--context` sets the context but can never
+   override a repository's mode exception. If `--repo` names a different repository from the
+   current worktree, `run` refuses.
+2. **Eligibility first.** Only pools with a trusted `launch` command enter `allocate`, so
+   targets are computed over runnable pools. An unlaunchable pool can neither take share nor
+   suppress metered overflow. Dispatch uses raw targets; holding (7.3) affects only the display
+   form of `advise`.
+3. **Atomic pick and reserve.** In one Store transaction, `run`:
+   - reads recent reservations for the same role and context (24-active-hour memory, 6.3);
+   - picks the pool with the largest `target − reserved share`;
+   - writes a reservation `{job_id, pool, size, role, context, at}`.
 
-   A retry happens only for a classified refusal. Any other failure is returned unchanged,
-   because the child may already have changed files.
-6. `run` never chooses a pool without a `launch` command. If none of the ranked pools has one,
-   it exits non-zero and prints the advice.
+   Concurrent `run` calls on one host therefore spread work, because they share the local
+   Store. Cross-host coordination is out of scope for v1, but each host's reservations can later
+   be pushed to the aggregator. `--dry-run` computes the pick, writes nothing and launches
+   nothing.
+4. **Launch** in the current worktree, with stdout and stderr streamed through. `--timeout`
+   kills the process group (default: none).
+5. **Exit codes.**
+   - Success, or the task's own failure: the child's exit status.
+   - `run`'s own failures use reserved codes: `75` no launchable pool, `76` launch failed to
+     spawn, `77` every attempted pool refused, `78` timeout.
+   - On exit, `run` prints one status line to stderr: pool, attempt, `job_id`, outcome.
+   - A reservation is marked `completed`, `failed`, `cancelled` (spawn failure, which does not
+     count towards shares) or `refused`.
+6. **Refusal and retry.**
+   - **Early refusal:** a non-zero exit within `early_exit_seconds` (default 30) whose stderr
+     matches one of the pool's `refusal_patterns`. Only that counts as a refusal before work
+     began. stdout is never matched, because model output can contain any text.
+   - On an early refusal, `run` writes a **pool-local cooldown**, a new record kind that blocks
+     only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
+     engine treats it like a refusal for that pool alone; the next collection supplies the
+     authoritative state. No constraint-level refusal is guessed.
+   - **Retry:** after an early refusal, `run` retries once on the next pick, with the same
+     `job_id` and a new attempt number. Any later or unclassified failure is returned unchanged
+     with no retry, unless `--replay-safe` says the task can safely run again. A pin is never
+     switched.
 
 ### 13.4 Orchestrator instructions
 
@@ -616,17 +640,36 @@ The hook (7.4) prints the effective mode and the advice as before.
 In pooled mode an organization account may process personal repositories, and the reverse.
 This is the user's decision, and it is why pooled mode is opt-in, never inferred.
 
-### 13.6 Acceptance
+### 13.6 Trusted configuration
+
+`run` reads launch definitions only from the user's configuration: the file given by `--config`,
+or `$XDG_CONFIG_HOME/corral/corral.yaml`. A `corral.yaml` or quota file found by walking up
+from a repository (the default for other commands) never supplies `launch` blocks, so a cloned
+repository cannot make `run` execute its commands. That configuration file must be owned by the
+user and must not be group- or world-writable.
+
+### 13.7 Acceptance
 
 1. **Pooled vs separated.** The same readings as fixture 6. In pooled mode, the org pool's
-   share for a personal request equals its 6.3 weight (no surplus rule), and no pool is marked
-   borrowing. In separated mode the result is unchanged from fixture 6.
+   share for a personal request equals its 6.3 weight and no pool is borrowing. In separated
+   mode the result is unchanged.
 2. **Per-repository exception.** Global pooled with `example-org/app: separated` gives
-   separated results for that repository only.
-3. **`run` spreads work.** Ten `run --dry-run` calls with targets 0.6 / 0.4 choose the pools
-   6 / 4 (±1).
-4. **Refusal retry.** A launch exits non-zero with stderr matching a refusal pattern. A refusal
-   is recorded and the next pool runs once. A non-matching failure is returned unchanged with
-   no retry.
-5. **No launch command.** `run` exits non-zero and never runs anything. Advice JSON shows
-   launch templates without environment values.
+   separated results for that repository, also when `--context` is given.
+3. **`run` follows targets among runnable pools.**
+   - With an unlaunchable pool, targets are computed over the launchable ones only.
+   - Ten sequential dry picks with targets 0.6 / 0.4 choose 6 / 4 (±1).
+   - Eight concurrent fake launches spread within ±1 of the targets.
+4. **Refusal handling.**
+   - An early stderr match writes a pool-local cooldown and retries once with the same
+     `job_id`.
+   - A match after `early_exit_seconds`, or one only in stdout, is returned unchanged with no
+     cooldown and no retry.
+   - A shared constraint's other pools stay unblocked.
+5. **Trust and exposure.**
+   - Launch blocks from a repository-discovered config are ignored.
+   - A group-writable user config is refused.
+   - `{prompt}` without `prompt_in_argv` is refused.
+   - Stripped credential variables are absent in the child.
+   - Advice output contains no argv or environment values.
+6. **Exit codes** `75`–`78` for `run`'s own failures; otherwise the child's status passes
+   through.

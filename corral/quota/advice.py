@@ -125,6 +125,10 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     }
     if pin and ranking:
         result["opportunity_cost"] = _pin_cost(config, states, now, params, request, shares)
+    elif pin:
+        free = allocate(config, states, now, params, Request(role, context, repo), shares)
+        result["alternatives"] = [pid for pid, _ in sorted(free.targets.items(),
+                                                           key=lambda kv: (-kv[1], kv[0]))]
     return result
 
 
@@ -158,6 +162,8 @@ def render_text(advice: dict) -> str:
         lines.append("Nothing blocked.")
     for warning in advice["warnings"]:
         lines.append(f"Note: {warning}.")
+    if advice.get("alternatives"):
+        lines.append(f"Pinned pool is blocked; alternatives: {', '.join(advice['alternatives'])}.")
     if advice.get("opportunity_cost"):
         lines.append(f"Pinned: {advice['opportunity_cost']}.")
     lines.append("Refresh with `corral quota advise` after the valid-until time; never reuse old advice.")

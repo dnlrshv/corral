@@ -469,3 +469,35 @@ def test_cli_advise_assign_and_damping(tmp_path, capsys):
     snapshot = json.loads(capsys.readouterr().out)
     assert all("derived" in pool for pool in snapshot["pools"])
     assert corral_main([*base, "advise", "--pin", "missing"]) == 1
+
+
+def test_window_average_uses_the_reading_time(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:weekly"]}})
+    reading_at = NOW - timedelta(hours=3)
+    # 50% used, 100h into the week at reading time -> 0.5 %/h, regardless of how old it is.
+    row = obs("p", reading_at, [("p:weekly", 50.0, reading_at + timedelta(hours=68), 10080)])
+    states, _ = states_for(config, {"p": [row]})
+    assert states["p"].constraints[0].burn.rate == pytest.approx(0.5)
+
+
+def test_blocked_pin_lists_alternatives(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+
+    class Fake:
+        def history(self, pool, limit=None):
+            return linear(pool, f"{pool}:weekly", 50.0, 0.5, 100, 10080)
+
+        def refusals(self, pool):
+            return [{"pool": "a", "constraint": "a:weekly", "observed_at": iso(NOW),
+                     "until": iso(NOW + timedelta(hours=2)), "schema_version": 1}] if pool == "a" else []
+
+        def assignments(self):
+            return []
+
+    result = advise(Fake(), config, NOW, pin="a")
+    assert result["ranking"] == [] and result["blocked"][0]["pool"] == "a"
+    assert result["alternatives"] == ["b"]
+    assert "alternatives: b" in render_text(result)

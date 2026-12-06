@@ -149,9 +149,11 @@ def _theil_sen(points: list[tuple[datetime, float]]) -> tuple[float, float]:
     return max(slope, 0.0), spread
 
 
-def estimate_burn(history: list[dict], constraint_id: str, latest: dict, now: datetime,
+def estimate_burn(history: list[dict], constraint_id: str, latest: dict, at: datetime,
                   window_minutes: int | None, params: EngineParams) -> Burn:
-    """Burn of one constraint: current-epoch fit, blended with a prior (spec 6.2)."""
+    """Burn of one constraint: current-epoch fit, blended with a prior (spec 6.2).
+
+    ``latest`` is the constraint reading taken at ``at`` (its observation time)."""
     series = _series(history, constraint_id)
     current = _epoch_key(latest.get("resets_at"))
     usable = [(t, pct) for t, pct, epoch, obs in series
@@ -181,7 +183,7 @@ def estimate_burn(history: list[dict], constraint_id: str, latest: dict, now: da
         prior = median(rates)
     elif latest.get("resets_at") and window_minutes:
         start = timestamp(latest["resets_at"]) - timedelta(minutes=window_minutes)
-        elapsed = _hours(now - start)
+        elapsed = _hours(at - start)
         if elapsed * 60 >= params.min_fit_minutes and latest["pct_used"] < params.plateau_pct:
             prior = max(0.0, latest["pct_used"] / elapsed)
 
@@ -286,7 +288,8 @@ def constraint_state(config: QuotaConfig, history: list[dict], latest_obs: dict,
                      refusals: Iterable[dict], queued: float = 0.0) -> ConstraintState:
     window = _window(config, item)
     short = window is not None and window <= SHORT_WINDOW_MAX_MINUTES
-    burn = estimate_burn(history, item["id"], item, now, window, params)
+    burn = estimate_burn(history, item["id"], item, timestamp(latest_obs["observed_at"]),
+                         window, params)
     pct = float(item["pct_used"])
     resets_at = timestamp(item["resets_at"]) if item.get("resets_at") else None
     rolled = False

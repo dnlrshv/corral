@@ -202,10 +202,26 @@ def test_expect_reset_replaces_lists_and_clears(project, monkeypatch, capsys):
     assert main(["quota", "expect-reset", "--list"]) == 0
     assert capsys.readouterr().out == ""
 
-    assert main(["quota", "record", "pool-a", "acct-a:5h", "41", "--resets-at", RESET]) == 0
-    assert main(["quota", "expect-reset", "pool-a", "--at", "+90m"]) == 0
+    weekly = iso(NOW + timedelta(days=3))
+    assert main(["quota", "record", "pool-a", "acct-a:weekly", "41", "--resets-at", weekly]) == 0
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(seconds=1))
+    short_reset = iso(NOW + timedelta(minutes=10))
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "41", "--resets-at", short_reset]) == 0
+    assert main(["quota", "expect-reset", "pool-a", "--at", RESET]) == 0
     monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=10))
-    assert main(["quota", "record", "pool-a", "acct-a:5h", "1", "--resets-at", RESET]) == 0
+    next_short = iso(NOW + timedelta(hours=5, minutes=10))
+    assert main(["quota", "record", "pool-a", "acct-a:5h", "1", "--resets-at", next_short]) == 0
+    assert main(["quota", "expect-reset", "--list"]) == 0
+    assert capsys.readouterr().out == f"pool-a {RESET}\n"
+
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=11))
+    next_weekly = iso(NOW + timedelta(days=7))
+    assert main(["quota", "record", "pool-a", "acct-a:weekly", "1", "--resets-at", next_weekly]) == 0
+    assert main(["quota", "expect-reset", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+
+    assert main(["quota", "expect-reset", "pool-a", "--at", RESET]) == 0
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(hours=2, minutes=10))
     assert main(["quota", "expect-reset", "--list"]) == 0
     assert capsys.readouterr().out == ""
 

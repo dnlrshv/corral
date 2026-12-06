@@ -411,9 +411,9 @@ def constraint_state(config: QuotaConfig, rows: list[dict], constraint_id: str, 
     return state.plan_until(resets_at, "scheduled", now, queued)
 
 
-def active_expectation(expectation: dict | None, constraint_ids: Iterable[str],
+def active_expectation(config: QuotaConfig, expectation: dict | None, constraint_ids: Iterable[str],
                        by_constraint: dict[str, list[dict]], now: datetime) -> datetime | None:
-    """Ignore an expectation after its time or actual newer evidence of a reset."""
+    """Ignore an expectation after its time or newer evidence of a long-window reset."""
     if not expectation or (at := timestamp(expectation["at"])) <= now:
         return None
     recorded = timestamp(expectation["recorded_at"])
@@ -426,17 +426,18 @@ def active_expectation(expectation: dict | None, constraint_ids: Iterable[str],
             item = _item(row, cid)
             epoch = _epoch_key(item.get("resets_at"))
             if newer is not None and observed < newer[0]:
-                _, new_epoch, new_pct = newer
+                _, new_epoch, new_pct, window = newer
                 # A later epoch is evidence even if the pool has already burned through
                 # more quota. A usage drop also works for providers without reset stamps.
-                if epoch and new_epoch and new_epoch > epoch:
-                    return None
-                if new_pct < item["pct_used"] - 0.05:
-                    return None
+                if window is not None and window > SHORT_WINDOW_MAX_MINUTES:
+                    if epoch and new_epoch and new_epoch > epoch:
+                        return None
+                    if new_pct < item["pct_used"] - 0.05:
+                        return None
             if observed <= recorded:
                 break
             if newer is None or observed < newer[0]:
-                newer = (observed, epoch, item["pct_used"])
+                newer = (observed, epoch, item["pct_used"], _window(config, item))
     return at
 
 
@@ -469,7 +470,7 @@ def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: 
     reported = own[-1].get("reset_credits", {}).get("expires_at", []) if own else []
     active = (timestamp(at) for at in (*reported, *(banked or {})))
     expiry = min((at for at in active if at > now), default=None)
-    expected = active_expectation(expectation, pool.constraints, by_constraint, now)
+    expected = active_expectation(config, expectation, pool.constraints, by_constraint, now)
     # In a tie prefer the scheduled date, then a certain expectation over manual redemption.
     overrides = [(at, source) for at, source in ((expected, "expected"), (expiry, "banked"))
                  if at is not None]

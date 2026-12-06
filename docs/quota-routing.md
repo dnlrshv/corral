@@ -727,10 +727,11 @@ but a planning input applies only to its own pool.
   Absent means unknown. The engine uses the latest observation only, ignores elapsed
   expiries at read time, and adds any manual credits. No provider credit IDs or text are stored.
 - **Expected.** A user-supplied date is treated as certain while active. Ignore it at or after
-  that date, or when a reading observed after recording shows an advanced reset epoch or
-  a usage drop versus its preceding reading. Any of the pool's constraints can supply that
-  evidence, including shared constraints. The CLI accepts timezone-qualified ISO 8601 or
-  `+12h`, `+2d`, `+90m`-style relative times.
+  that date, or when a later reading shows an advanced reset epoch or a usage drop for one of
+  the pool's long windows, including shared constraints. Long windows are those above the
+  engine's short-window threshold (360 minutes), such as weekly and monthly limits. A 5-hour
+  rollover or a reading with unknown window length does not fulfill the expectation.
+  The CLI accepts timezone-qualified ISO 8601 or `+12h`, `+2d`, `+90m`-style relative times.
 - **Store.** Manual bank entries and expectations are separate latest-state records keyed by
   pool. Bank adds counts by expiry timestamp, expect replaces the previous date, and clear
   deletes the corresponding manual record. List and planning filter expired or fulfilled
@@ -745,4 +746,5 @@ but a planning input applies only to its own pool.
 **Acceptance.** An earlier expiry or expected date increases a pool's pace ratio at unchanged
 burn. A credit that expires after the scheduled reset does not shorten it. The earliest active
 credit wins, and a confirmed block still holds through its original deadline. An expectation
-that passes or is fulfilled by a later reading must no longer affect the ranking.
+that expires or is fulfilled by an observed long-window reset no longer affects the ranking.
+A routine 5-hour rollover leaves the expectation active.

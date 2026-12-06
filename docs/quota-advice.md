@@ -80,8 +80,10 @@ corral quota expect-reset pool-a --clear
 ```
 
 Expectations accept timezone-qualified ISO timestamps and relative minutes, hours, or days.
-An expectation stops applying when its time arrives or a later reading shows the window
-reset. Neither input lifts a provider block. Check `derived.constraints[].horizon_at` and
+An expectation stops applying when its time arrives or a later reading shows that one of
+the pool's long windows reset. A long window exceeds 360 minutes, as weekly and monthly
+limits do. A routine 5-hour reset leaves the expectation in place. Neither planning input
+lifts a provider block. Check `derived.constraints[].horizon_at` and
 `horizon_source` in the JSON snapshot to see what governed each constraint.
 
 ## Engine settings

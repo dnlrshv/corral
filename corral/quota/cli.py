@@ -218,7 +218,7 @@ def _reset_plan(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore
                 ordered = constraint_histories(
                     {pid: store.history(pid, limit=HISTORY_LIMIT) for pid in config.pools}, now)
                 for pool, row in expected.items():
-                    at = active_expectation(row, config.pools[pool].constraints, ordered, now)
+                    at = active_expectation(config, row, config.pools[pool].constraints, ordered, now)
                     if at:
                         print(pool, iso(at))
         return

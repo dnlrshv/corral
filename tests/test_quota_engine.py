@@ -197,6 +197,38 @@ def test_expected_reset_is_ignored_after_time_or_observed_reset(tmp_path, eviden
     assert (item["horizon_at"], item["horizon_source"]) == (iso(reset), "scheduled")
 
 
+@pytest.mark.parametrize(("window", "config_window", "source"), [
+    (300, None, "expected"),
+    (360, None, "expected"),
+    (361, None, "scheduled"),
+    (None, None, "expected"),
+    (None, 10080, "scheduled"),
+])
+def test_only_a_known_long_window_can_fulfill_an_expectation(tmp_path, window, config_window, source):
+    cid = "x:monthly" if config_window else "a:other"
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": ["a:weekly", cid]}})
+    if config_window:
+        path = tmp_path / "quota.yaml"
+        path.write_text(path.read_text().replace("43200", str(config_window)))
+        config = load_quota_config(path)
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    weekly_reset = NOW + timedelta(days=3)
+    rollover = NOW + timedelta(minutes=1)
+    expected = NOW + timedelta(hours=2)
+    store.append_observation(obs("p", NOW, [
+        ("a:weekly", 40, weekly_reset, 10080), (cid, 90, rollover, window),
+    ]))
+    store.expect_reset("p", expected, NOW)
+    store.append_observation(obs("p", rollover, [
+        ("a:weekly", 41, weekly_reset, 10080),
+        (cid, 1, rollover + timedelta(minutes=window or config_window or 300), window),
+    ]))
+    constraints = snapshot(config, store, rollover)["pools"][0]["derived"]["constraints"]
+    weekly = next(item for item in constraints if item["id"] == "a:weekly")
+    assert weekly["horizon_source"] == source
+    assert weekly["horizon_at"] == iso(expected if source == "expected" else weekly_reset)
+
+
 @pytest.mark.parametrize(("hours", "used", "expiring", "redeem"), [
     (24, 89, True, False), (24.1, 90, False, True), (8, 90, True, True),
     (0, 95, False, False),

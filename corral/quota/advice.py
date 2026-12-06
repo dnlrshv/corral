@@ -11,9 +11,10 @@ from corral.quota.config import QuotaConfig
 from corral.quota.engine import (
     Allocation, EngineParams, PoolState, Request, all_states, allocate, routed_shares,
 )
-from corral.quota.schema import SCHEMA_VERSION, iso
+from corral.quota.schema import SCHEMA_VERSION, iso, timestamp
 
-HISTORY_LIMIT = 500
+# Enough 15-minute readings for several weekly epochs (priors) at ~1-2 ms per thousand rows.
+HISTORY_LIMIT = 10_000
 ADVICE_SCHEMA = 1
 
 
@@ -87,11 +88,13 @@ def histories(store: Any, config: QuotaConfig) -> tuple[dict, dict, list]:
 
 def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None = None,
            context: str | None = None, repo: str | None = None, pin: str | None = None,
-           previous: dict[str, float] | None = None, hold: bool = False) -> dict:
+           previous: dict[str, float] | None = None, hold: dict | None = None) -> dict:
     """Ranked advice for one request. ``store`` is a QuotaStore or latest observations.
 
-    ``previous`` is the last published target, for damping. ``hold`` republishes it
-    unchanged when the eligible set is the same (a second call within one damping tick)."""
+    ``previous`` is the last published target, for damping. ``hold`` is the last published
+    advice record (``targets``, ``blocked``, ``expires_at``): within one damping tick it is
+    republished unchanged, with its original deadline, unless it expired or the eligible or
+    blocked pools changed."""
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     obs, refusals, assignments = histories(store, config)
@@ -99,11 +102,12 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     request = Request(role=role, context=context, repo=repo, pin=pin)
     shares = routed_shares(assignments, config.pools, params)
     allocation = allocate(config, states, now, params, request, shares, previous)
-    if hold and previous:
-        held = {pid: previous[pid] for pid in allocation.targets if pid in previous}
-        total = sum(held.values())
-        if total > 0 and set(held) == set(allocation.targets):
-            allocation.targets = {pid: value / total for pid, value in held.items()}
+    expires = _expires(config, states, allocation, now, aging)
+    if hold and now < timestamp(hold["expires_at"]) \
+            and set(hold["targets"]) == set(allocation.targets) \
+            and sorted(hold.get("blocked", [])) == sorted(allocation.blocked):
+        allocation.targets = dict(hold["targets"])
+        expires = min(expires, timestamp(hold["expires_at"]))
     ranking = []
     for pid, share in sorted(allocation.targets.items(), key=lambda kv: (-kv[1], kv[0])):
         state = states[pid]
@@ -117,7 +121,7 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
                for pid, until in sorted(allocation.blocked.items())]
     result = {
         "schema_version": ADVICE_SCHEMA, "as_of": iso(now),
-        "expires_at": iso(_expires(config, states, allocation, now, aging)),
+        "expires_at": iso(expires),
         "role": role, "context": allocation.context, "pin": pin,
         "ranking": ranking, "blocked": blocked,
         "warnings": sorted(set(allocation.warnings)),

@@ -501,3 +501,192 @@ def test_blocked_pin_lists_alternatives(tmp_path):
     assert result["ranking"] == [] and result["blocked"][0]["pool"] == "a"
     assert result["alternatives"] == ["b"]
     assert "alternatives: b" in render_text(result)
+
+
+# ----------------------------------------------------------------- review regressions
+
+
+def test_provider_exhaustion_holds_until_reset_and_only_explicit_clear_lifts_it(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]}})
+    reset = NOW + timedelta(hours=24)
+    exhausted = obs("a", NOW - timedelta(hours=3), [("a:weekly", 100.0, reset, 10080)], exhausted=True)
+    states, _ = states_for(config, {"a": [exhausted]})
+    assert states["a"].blocked_until == reset            # 3h old evidence still blocks
+    later = obs("a", NOW - timedelta(hours=1), [("a:weekly", 99.0, reset, 10080)])
+    states, _ = states_for(config, {"a": [exhausted, later]})
+    assert states["a"].blocked_until == reset            # a reading without the flag does not clear
+    cleared = obs("a", NOW - timedelta(minutes=5), [("a:weekly", 99.0, reset, 10080)], exhausted=False)
+    states, _ = states_for(config, {"a": [exhausted, later, cleared]})
+    assert states["a"].blocked_until is None
+
+
+def test_shared_constraint_state_applies_to_every_pool(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "acct", "constraints": ["acct:weekly"]},
+        "b": {"account": "acct", "constraints": ["acct:weekly"]},
+        "c": {"account": "other", "constraints": ["other:weekly"]},
+    })
+    reset = NOW + timedelta(hours=30)
+    histories = {
+        "a": [obs("a", NOW - timedelta(minutes=2), [("acct:weekly", 100.0, reset, 10080)], exhausted=True)],
+        "b": [obs("b", NOW - timedelta(hours=2), [("acct:weekly", 40.0, reset, 10080)])],
+        "c": linear("c", "other:weekly", 50.0, 0.5, 100, 10080),
+    }
+    states, params = states_for(config, histories)
+    assert states["b"].blocked_until == reset
+    result = allocate(config, states, NOW, params, Request())
+    assert set(result.blocked) == {"a", "b"} and result.targets == {"c": 1.0}
+
+
+def test_history_is_ordered_by_instant_not_string(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]}})
+    reset = NOW + timedelta(days=3)
+    older = obs("a", NOW, [("a:weekly", 10.0, reset, 10080)])
+    newer = obs("a", NOW + timedelta(milliseconds=500), [("a:weekly", 90.0, reset, 10080)])
+    states, _ = states_for(config, {"a": [newer, older]}, now=NOW + timedelta(seconds=1))
+    assert states["a"].constraints[0].pct_used == pytest.approx(90.0)
+
+
+def test_capped_hours_are_excluded_from_the_fit():
+    reset = NOW + timedelta(days=3)
+    rows = []
+    for hour in range(11):  # 10% -> 20% over 10h, but hours 1-8 were capped by the 5h window
+        weekly = 10 + 5 * min(hour, 1) + (5 if hour >= 10 else 0) if hour not in (9,) else 15.0
+        five = 100.0 if 1 <= hour <= 8 else 50.0
+        rows.append(obs("p", NOW - timedelta(hours=10 - hour), [
+            ("p:weekly", weekly, reset, 10080), ("p:5h", five, NOW + timedelta(hours=3), 300)]))
+    burn = estimate_burn(rows, "p:weekly", rows[-1]["constraints"][0], NOW, 10080,
+                         EngineParams(blend_hours=0.1))
+    assert burn.rate == pytest.approx(5.0)
+
+
+def test_unknown_window_reset_waits_for_a_fresh_reading(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:custom"]}})
+    reading = {**obs("p", NOW - timedelta(hours=2), [("p:custom", 30.0, NOW - timedelta(hours=1), 60)])}
+    reading["constraints"][0]["window_minutes"] = None
+    states, _ = states_for(config, {"p": [reading]})
+    assert states["p"].constraints[0].confidence == "unknown"
+    assert states["p"].m_long == 1.0
+
+
+def test_zero_headroom_without_burn_is_not_neutral(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:weekly"]}})
+    row = obs("p", NOW, [("p:weekly", 100.0, NOW + timedelta(hours=10), 10080)])
+    states, _ = states_for(config, {"p": [row]})
+    assert states["p"].m_long == pytest.approx(0.1)
+    assert states["p"].blocked_until is None              # low weight, not a block
+
+
+def test_a_min_only_for_zero_headroom(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "p", "constraints": ["p:5h", "p:weekly"]}})
+    five_reset, week_reset = NOW + timedelta(hours=3), NOW + timedelta(days=3)
+    rows = [obs("p", NOW - timedelta(minutes=30 * k), [
+        ("p:5h", 99.4 - 5 * k, five_reset, 300), ("p:weekly", 50.0 - 0.1 * k, week_reset, 10080)])
+        for k in reversed(range(4))]
+    states, _ = states_for(config, {"p": rows})
+    # 0.6 left at 10 %/h with 3h to go -> 0.02, below a_min but still positive headroom.
+    assert states["p"].a_5h == pytest.approx(0.6 / (10 * 3), rel=1e-3)
+
+
+def test_unknown_pool_keeps_the_abundance_bias_off(tmp_path):
+    config = write_config(tmp_path, {
+        "soon": {"account": "s", "constraints": ["s:weekly"]},
+        "late": {"account": "l", "constraints": ["l:weekly"]},
+        "dark": {"account": "d", "constraints": ["d:weekly"]},
+    })
+    histories = {
+        "soon": linear("soon", "s:weekly", 40.0, 60 / (10 * 2), 10, 10080),
+        "late": linear("late", "l:weekly", 40.0, 60 / (100 * 2), 100, 10080),
+    }
+    states, params = states_for(config, histories)
+    assert allocate(config, states, NOW, params, Request()).gamma_eff == 0
+
+
+def test_borrowing_surplus_is_not_reduced_by_reset_bias(tmp_path):
+    config = write_config(tmp_path, {
+        "home": {"account": "h", "constraints": ["h:weekly"]},
+        "donor": {"account": "d", "constraints": ["d:weekly"]},
+    }, accounts={"h": ["personal"], "d": ["org"]})
+    histories = {  # home m = 1.3 resetting in 1h; donor m = 18 resetting in 10h
+        "home": linear("home", "h:weekly", 87.0, 13 / 1.3, 1, 10080, step_h=0.25),
+        "donor": linear("donor", "d:weekly", 10.0, 0.5, 10, 10080),
+    }
+    states, params = states_for(config, histories)
+    result = allocate(config, states, NOW, params, Request(context="personal"))
+    assert "donor" in result.borrowing
+    assert result.raw["donor"] > 0.75                  # was ~0.32 when bias also hit the donor
+
+
+def test_sustainable_paid_split_is_preserved(tmp_path):
+    config = write_config(tmp_path, {
+        "sub": {"account": "s", "constraints": ["s:weekly"]},
+        "api1": {"account": "m1", "kind": "metered", "constraints": []},
+        "api2": {"account": "m2", "kind": "metered", "constraints": []},
+    })
+    states, params = states_for(config, {"sub": linear("sub", "s:weekly", 50.0, 0.5, 100, 10080)})
+    shares = routed_shares(shares_from(sub=6, api1=2, api2=2), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(), shares)
+    assert result.raw == pytest.approx({"sub": 0.6, "api1": 0.2, "api2": 0.2}, abs=1e-6)
+
+
+def test_damping_starts_from_actual_routed_shares(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    # raw target 60/40 against an actual 90/10 split
+    m_a = 0.6 / 0.9 / (0.4 / 0.1)
+    histories = {
+        "a": linear("a", "a:weekly", 50.0, 0.5 / m_a, 100, 10080),
+        "b": linear("b", "b:weekly", 50.0, 0.5, 100, 10080),
+    }
+    states, params = states_for(config, histories)
+    shares = routed_shares(shares_from(a=9, b=1), config.pools, params)
+    result = allocate(config, states, NOW, params, Request(), shares, previous={"a": 0.6, "b": 0.4})
+    assert result.raw["a"] < 0.75                      # raw moves well away from 90/10
+    # Half way from the actual 90/10 split, not from the previous 60/40 recommendation.
+    assert result.targets["a"] == pytest.approx(0.9 + 0.5 * (result.raw["a"] - 0.9), abs=1e-9)
+
+
+def test_invalid_stored_data_only_affects_its_pool(tmp_path):
+    config = write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:weekly"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    broken = obs("a", NOW, [("a:weekly", 50.0, NOW + timedelta(days=1), 10080)])
+    del broken["constraints"][0]["pct_used"]
+    states, params = states_for(config, {"a": [broken], "b": linear("b", "b:weekly", 50.0, 0.5, 100, 10080)})
+    assert states["a"].confidence == "unknown" and states["b"].confidence == "live"
+
+
+def test_far_future_timestamps_are_rejected():
+    from corral.quota.schema import QuotaError, timestamp
+
+    with pytest.raises(QuotaError):
+        timestamp("9999-12-31T23:59:50Z")
+
+
+def test_cli_hold_keeps_its_deadline_and_expires(tmp_path, capsys, monkeypatch):
+    from corral.quota import cli as quota_cli
+
+    (tmp_path / "corral.yaml").write_text("quota_file: quota.yaml\n")
+    write_config(tmp_path, {
+        "a": {"account": "a", "constraints": ["a:5h"]},
+        "b": {"account": "b", "constraints": ["b:weekly"]},
+    })
+    base = ["quota", "--config", str(tmp_path / "corral.yaml"), "--state", str(tmp_path / "s")]
+    clock = {"now": NOW}
+    monkeypatch.setattr(quota_cli, "utc_now", lambda: clock["now"])
+    five_reset = (NOW + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    week_reset = (NOW + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert corral_main([*base, "record", "a", "a:5h", "100", "--resets-at", five_reset]) == 0
+    assert corral_main([*base, "record", "b", "b:weekly", "50", "--resets-at", week_reset]) == 0
+    capsys.readouterr()
+    assert corral_main([*base, "advise", "--format", "json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["expires_at"].startswith(five_reset[:16])       # ends at the 5h reset
+    clock["now"] = NOW + timedelta(minutes=2)                   # within the tick, past the deadline
+    assert corral_main([*base, "advise", "--format", "json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["targets"] != first["targets"]                # recomputed, not re-issued
+    assert second["expires_at"] > first["expires_at"]

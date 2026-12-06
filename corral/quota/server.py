@@ -8,7 +8,7 @@ import json
 import os
 import socket
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -16,10 +16,15 @@ from corral.quota.aging import Aging, snapshot
 from corral.quota.collectors.transport import usable_bearer
 from corral.quota.config import AggregatorConfig, QuotaConfig
 from corral.quota.endpoint import bind_host, bind_port, loopback
-from corral.quota.schema import SCHEMA_VERSION, UTC, QuotaError, fields, iso, load_json, safe_alias
+from corral.quota.schema import (
+    SCHEMA_VERSION, UTC, QuotaError, fields, iso, load_json, safe_alias, timestamp,
+)
 from corral.quota.schema import validate_observation, validate_refusal
 from corral.quota.store import NonMonotonicObservation, QuotaStore
 from corral.quota.wire import MAX_BATCH, MAX_BODY, PREFIX
+
+
+MAX_CLOCK_SKEW = timedelta(minutes=10)
 
 
 def _digest(token: str) -> bytes:
@@ -219,6 +224,8 @@ class _Handler(BaseHTTPRequestHandler):
                 continue
             try:
                 row = validate_observation(value)
+                if timestamp(row["observed_at"]) > self.server.now() + MAX_CLOCK_SKEW:
+                    raise QuotaError("observation is from the future")
                 pool = self.server.config.pools[row["pool"]]
                 ids = {constraint["id"] for constraint in row["constraints"]}
                 self.server.auth.check_aliases(row["pool"], row["collector"], *ids)

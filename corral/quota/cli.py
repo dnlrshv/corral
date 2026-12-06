@@ -65,7 +65,8 @@ def add_quota_parser(sub) -> None:
     scope.add_argument("--repo", help="owner/name, mapped to a context")
     scope.add_argument("--context", help="Explicit context tag")
     advise.add_argument("--pin", help="Pool to use regardless of the advice")
-    advise.add_argument("--format", choices=("text", "json"), default="text")
+    advise.add_argument("--format", choices=("text", "json", "bundle"), default="text",
+                        help="bundle: JSON with both the advice and its text (for hooks)")
     advise.add_argument("--no-record", action="store_true",
                         help="Do not remember these targets for damping")
     assign = commands.add_parser("assign", help="Record work routed to a pool")
@@ -200,13 +201,17 @@ def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, no
     if age is not None and age <= params.damping_memory_minutes * 60:
         previous = last["targets"]
     # One damping step per tick: frequent callers (hooks) must not compound the move.
-    hold = age is not None and age < params.damping_tick_minutes * 60
+    within_tick = age is not None and age < params.damping_tick_minutes * 60 and "expires_at" in last
     result = advise(store, config, now, role=args.role, context=context, pin=args.pin,
-                    previous=previous, hold=hold)
-    if not hold and not args.pin and not args.no_record and result["targets"]:
-        store.save_advice(scope, now, result["targets"])
+                    previous=previous, hold=last if within_tick else None)
+    held = within_tick and result["targets"] == last["targets"]
+    if not held and not args.pin and not args.no_record and result["targets"]:
+        store.save_advice(scope, now, result["targets"], expires_at=result["expires_at"],
+                          blocked=[row["pool"] for row in result["blocked"]])
     if args.format == "json":
         print(json.dumps(result, sort_keys=True))
+    elif args.format == "bundle":
+        print(json.dumps({"advice": result, "text": render_text(result)}, sort_keys=True))
     else:
         print(render_text(result))
     return 0

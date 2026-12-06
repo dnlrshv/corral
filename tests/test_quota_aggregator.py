@@ -220,18 +220,36 @@ def test_advice_requires_read_token_and_valid_query(request_quota):
     assert request_quota("/advice?unknown=1", token=READ_ENV) == (400, {"error": "invalid_query"})
 
 
-def test_advice_uses_the_engine_with_full_history(request_quota, store):
-    refusal = {"schema_version": 1, "observed_at": iso(NOW), "pool": "pool-a",
-               "constraint": "acct-a:5h", "until": UNTIL}
-    store.append_observation(reading(-1))
-    store.append_refusal(refusal)
-    status, result = request_quota("/advice?role=review&context=ctx-a", token=READ_ENV)
+def test_advice_and_snapshot_use_full_history(request_quota, store):
+    # Four readings 20 minutes apart rising 2 points each: a 6 %/h slope needs the history.
+    for step in range(4):
+        store.append_observation(reading(-60 + 20 * step, constraints=[{
+            "id": "acct-a:5h", "pct_used": 30 + 2 * step, "resets_at": UNTIL, "window_minutes": 300,
+        }]))
+    status, snapshot = request_quota("/snapshot", token=READ_ENV)
     assert status == 200
-    assert result["role"] == "review" and result["context"] == "ctx-a"
-    assert [row["pool"] for row in result["blocked"]] == ["pool-a"]  # refusal reached the engine
-    assert [row["pool"] for row in result["ranking"]] == ["pool-b"]
+    derived = {row["pool"]: row["derived"] for row in snapshot["pools"]}["pool-a"]
+    # One hour of samples is blended (1/3) with the window-average prior: 36% over 170 minutes.
+    blended = 6.0 / 3 + (2 / 3) * 36 / (170 / 60)
+    assert derived["constraints"][0]["burn_pct_per_h"] == pytest.approx(blended, abs=1e-3)
+    assert derived["constraints"][0]["burn_source"] == "blend"
+    status, result = request_quota("/advice?role=review&context=ctx-a", token=READ_ENV)
+    assert status == 200 and result["role"] == "review" and result["context"] == "ctx-a"
+    assert {row["pool"] for row in result["ranking"]} == {"pool-a", "pool-b"}
+    # A refusal on the shared constraint blocks every pool that debits it.
+    store.append_refusal({"schema_version": 1, "observed_at": iso(NOW), "pool": "pool-a",
+                          "constraint": "acct-a:5h", "until": UNTIL})
+    status, result = request_quota("/advice", token=READ_ENV)
+    assert [row["pool"] for row in result["blocked"]] == ["pool-a", "pool-b"]
+    assert result["ranking"] == []
     status, text = request_quota("/advice?format=text", token=READ_ENV)
-    assert status == 200 and text.startswith("Quota advice") and "pool-a" in text
+    assert status == 200 and text.startswith("Quota advice") and "blocked until" in text
+
+
+def test_future_observation_is_rejected(request_quota):
+    future = reading(60 * 24)
+    status, body = request_quota("/observations", json_body=future, token=WRITER_ENV)
+    assert status == 200 and body["rejected"] == [{"index": 0, "code": "invalid_observation"}]
 
 
 @pytest.mark.parametrize("settings", [{}, {"read_token_env": READ_ENV}, {

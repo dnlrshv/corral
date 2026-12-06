@@ -8,6 +8,7 @@ automatic dispatch (M4) will use the same engine.
 ```sh
 corral quota advise                              # text, for an agent's context
 corral quota advise --role review --format json  # JSON, for programs
+corral quota advise --format bundle              # JSON with the advice and its text (hooks)
 corral quota advise --repo example-org/app       # context from contexts.repositories
 corral quota advise --context ctx-2              # explicit context
 corral quota advise --pin pool-d                 # honour a pin; reports the opportunity cost
@@ -30,14 +31,21 @@ then computes the pace ratio `m = remaining / (burn × hours to reset)`.
   the share its home work is not on pace to use. If no home pool is available it is used anyway,
   with a `borrowed_without_surplus` note.
 - Metered pools receive only the share that subscriptions cannot sustain.
-- Only a provider-confirmed refusal (`corral quota refusal`, or a live `provider_exhausted`
-  reading) blocks a pool. A stale 100% reading never does.
+- Only a provider-confirmed refusal blocks a pool: `corral quota refusal`, or a
+  `provider_exhausted: true` reading, which holds until that window resets or a newer reading
+  explicitly reports `false`. A 100% reading without that flag lowers the weight but never blocks.
+- A constraint shared by several pools (for example an account-wide weekly limit) is evaluated
+  once from every pool's readings, and its refusals and exhaustion apply to all of them.
+- A reading whose window has since reset counts as a fresh window (estimated) when the window
+  length is known, and as unknown otherwise. One pool's unreadable stored data marks only that
+  pool unknown.
 
 Base shares come from `corral quota assign` records, decayed with a 24-active-hour half-life
 (idle gaps count as at most one hour). Without assignments every pool starts from its prior
-(`prior_weight`, default equal). Successive calls move at most half way per 15-minute tick
-towards the new target, so the advice does not flap; calls within one tick return the same
-targets.
+(`prior_weight`, default equal). Each 15-minute tick moves at most half way towards the new
+target, starting from the actual routed split (or, with no routing records, from the last
+published advice), so the advice does not flap. Calls within one tick return the same targets
+with the same deadline, unless that deadline passed or the eligible or blocked pools changed.
 
 `role_preferences` multiply a pool's weight for one role; `0` makes a pool ineligible for that role.
 
@@ -61,9 +69,11 @@ All optional, under `engine:` in `quota.yaml`:
 ## Claude Code hook
 
 [`templates/quota-advice-hook.py`](../templates/quota-advice-hook.py) prints the advice at
-session start and again on a prompt only when the ranking changed or the advice expired. It
-maps the session's git remote to `--repo`, takes extra arguments from `CORRAL_QUOTA_HOOK_ARGS`
-(for example `--config /path/corral.yaml`), and prints nothing on any error. Pair it with an
+session start and again on a prompt only when the ranking, blocked pools or warnings changed or
+the advice expired, tracked per session. It makes one `advise --format bundle` call with a
+10-second limit, maps the path of the session's git remote to `--repo` (never its host or
+credentials), takes extra arguments from `CORRAL_QUOTA_HOOK_ARGS` (for example
+`--config /path/corral.yaml`), and prints nothing on any error. Pair it with an
 instruction line such as:
 
 > Before delegating to another agent or model, run `corral quota advise --role <role>` and

@@ -24,13 +24,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
-TIMEOUT_S = 20
+DEADLINE_S = 10
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
 def _state_dir() -> Path:
@@ -39,23 +42,36 @@ def _state_dir() -> Path:
 
 
 def _repo(cwd: str | None) -> str | None:
+    """owner/name from the origin URL's path only (never its host or credentials)."""
     if not cwd:
         return None
     try:
         url = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"],
-                             capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+                             capture_output=True, text=True, timeout=3, check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    tail = url.rstrip("/").removesuffix(".git").replace(":", "/").split("/")
-    return "/".join(tail[-2:]) if len(tail) >= 2 else None
+    if "://" in url:
+        path = urlsplit(url).path
+    elif ":" in url:                      # scp-like: [user@]host:owner/name.git
+        path = url.split(":", 1)[1]
+    else:
+        return None
+    parts = path.strip("/").removesuffix(".git").split("/")
+    repo = "/".join(parts[-2:]) if len(parts) >= 2 else ""
+    return repo if _REPO.fullmatch(repo) else None
 
 
-def _advise(extra: list[str], repo: str | None, fmt: str) -> str:
-    argv = ["corral", "quota", "advise", "--format", fmt, *extra]
+def _bundle(extra: list[str], repo: str | None) -> dict:
+    argv = ["corral", "quota", "advise", "--format", "bundle", *extra]
     if repo and "--repo" not in argv and "--context" not in argv:
         argv += ["--repo", repo]
-    return subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S,
-                          check=True).stdout
+    out = subprocess.run(argv, capture_output=True, text=True, timeout=DEADLINE_S, check=True).stdout
+    return json.loads(out)
+
+
+def _signature(advice: dict) -> list:
+    return [[(row["pool"], round(row["share"], 2)) for row in advice["ranking"]],
+            sorted(row["pool"] for row in advice["blocked"]), advice["warnings"]]
 
 
 def main() -> int:
@@ -67,20 +83,24 @@ def main() -> int:
     try:
         extra = shlex.split(os.environ.get("CORRAL_QUOTA_HOOK_ARGS", ""))
         repo = _repo(event.get("cwd"))
-        advice = json.loads(_advise(extra, repo, "json"))
-        ranking = [(row["pool"], round(row["share"], 2)) for row in advice["ranking"]]
-        key = hashlib.sha256(f"{repo}|{extra}".encode()).hexdigest()[:16]
+        bundle = _bundle(extra, repo)
+        advice, text = bundle["advice"], bundle["text"]
+        session = str(event.get("session_id") or os.getppid())
+        key = hashlib.sha256(f"{session}|{repo}|{extra}".encode()).hexdigest()[:16]
         cache = _state_dir() / f"quota-hook-{key}.json"
+        signature = json.loads(json.dumps(_signature(advice)))
         if name == "UserPromptSubmit" and cache.is_file():
             old = json.loads(cache.read_text())
             expires = datetime.fromisoformat(old["expires_at"].replace("Z", "+00:00"))
-            expired = datetime.now(timezone.utc) >= expires
-            if old.get("ranking") == [list(item) for item in ranking] and not expired:
+            if old.get("signature") == signature and datetime.now(timezone.utc) < expires:
                 return 0
+        print(text.rstrip())
+        sys.stdout.flush()
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"ranking": ranking, "expires_at": advice["expires_at"]}))
-        print(_advise(extra, repo, "text").rstrip())
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        temporary = cache.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps({"signature": signature, "expires_at": advice["expires_at"]}))
+        os.replace(temporary, cache)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return 0
     return 0
 

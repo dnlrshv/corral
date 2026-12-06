@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 from corral.quota.aging import Aging
 from corral.quota.config import Pool, QuotaConfig
-from corral.quota.schema import QuotaError, iso, number, timestamp
+from corral.quota.schema import CONFIDENCES, QuotaError, iso, number, timestamp
 
 SHORT_WINDOW_MAX_MINUTES = 360
 MONTH_MINUTES = 30 * 1440
@@ -117,28 +117,52 @@ def _capped(observation: dict, plateau: float) -> bool:
     return any(item["pct_used"] >= plateau for item in observation["constraints"])
 
 
-def _series(history: list[dict], constraint_id: str) -> list[tuple[datetime, float, str | None, bool]]:
-    """(time, pct, epoch, pool_capped) oldest first for one constraint."""
+Run = list[tuple[datetime, float]]
+
+
+def _runs(history: list[dict], constraint_id: str, plateau: float) -> list[tuple[str | None, Run]]:
+    """Contiguous uncapped sample runs for one constraint, oldest first.
+
+    A run breaks at an epoch change, at a capped observation (the constraint or one it
+    depends on was exhausted, so the interval says nothing about demand), and, when the
+    provider gives no reset time, at a drop in usage (an unannounced reset).
+    """
     rows = []
     for observation in history:
         for item in observation["constraints"]:
             if item["id"] == constraint_id:
                 rows.append((timestamp(observation["observed_at"]), float(item["pct_used"]),
-                             _epoch_key(item.get("resets_at")), observation))
+                             _epoch_key(item.get("resets_at")), _capped(observation, plateau)))
                 break
     rows.sort(key=lambda row: row[0])
-    return rows
+    runs: list[tuple[str | None, Run]] = []
+    current: Run = []
+    epoch: str | None = None
+    for at, pct, key, capped in rows:
+        reset_drop = key is None and current and pct < current[-1][1] - 1.0
+        if capped or key != epoch or reset_drop:
+            if current:
+                runs.append((epoch, current))
+            current = []
+            epoch = key
+            if capped:
+                continue
+        current.append((at, pct))
+    if current:
+        runs.append((epoch, current))
+    return runs
 
 
-def _theil_sen(points: list[tuple[datetime, float]]) -> tuple[float, float]:
-    """Median pairwise slope (pct/h) and a relative spread from the slope MAD."""
-    points = points[-64:]
+def _theil_sen(runs: list[Run]) -> tuple[float, float]:
+    """Median pairwise slope (pct/h) within runs, and a relative spread from the slope MAD."""
     slopes = []
-    for i in range(len(points)):
-        for j in range(i + 1, len(points)):
-            dt = _hours(points[j][0] - points[i][0])
-            if dt > _EPS:
-                slopes.append((points[j][1] - points[i][1]) / dt)
+    for run in runs:
+        points = run[-64:]
+        for i in range(len(points)):
+            for j in range(i + 1, len(points)):
+                dt = _hours(points[j][0] - points[i][0])
+                if dt > _EPS:
+                    slopes.append((points[j][1] - points[i][1]) / dt)
     if not slopes:
         return 0.0, 1.0
     slope = median(slopes)
@@ -149,34 +173,37 @@ def _theil_sen(points: list[tuple[datetime, float]]) -> tuple[float, float]:
     return max(slope, 0.0), spread
 
 
+def _span(runs: list[Run]) -> float:
+    return sum(_hours(run[-1][0] - run[0][0]) for run in runs if len(run) >= 2)
+
+
 def estimate_burn(history: list[dict], constraint_id: str, latest: dict, at: datetime,
                   window_minutes: int | None, params: EngineParams) -> Burn:
     """Burn of one constraint: current-epoch fit, blended with a prior (spec 6.2).
 
     ``latest`` is the constraint reading taken at ``at`` (its observation time)."""
-    series = _series(history, constraint_id)
+    runs = _runs(history, constraint_id, params.plateau_pct)
     current = _epoch_key(latest.get("resets_at"))
-    usable = [(t, pct) for t, pct, epoch, obs in series
-              if epoch == current and not _capped(obs, params.plateau_pct)]
-    fit = None
-    span = 0.0
-    if len(usable) >= 2:
-        span = _hours(usable[-1][0] - usable[0][0])
-        if span * 60 >= params.min_fit_minutes:
-            fit = _theil_sen(usable)
+    if current is None:
+        live = [run for key, run in runs[-1:] if key is None]
+    else:
+        live = [run for key, run in runs if key == current]
+    samples = sum(len(run) for run in live)
+    span = _span(live)
+    fit = _theil_sen(live) if span * 60 >= params.min_fit_minutes else None
 
     prior = None
-    epochs: dict[str, list[tuple[datetime, float]]] = {}
-    for t, pct, epoch, obs in series:
-        if epoch is not None and epoch != current and not _capped(obs, params.plateau_pct):
-            epochs.setdefault(epoch, []).append((t, pct))
+    completed: dict[str, list[Run]] = {}
+    for key, run in runs:
+        if key is not None and key != current:
+            completed.setdefault(key, []).append(run)
     rates = []
-    for epoch in sorted(epochs, reverse=True):
-        points = epochs[epoch]
-        if len(points) >= 2:
-            duration = _hours(points[-1][0] - points[0][0])
-            if duration * 60 >= params.min_fit_minutes:
-                rates.append(max(0.0, (points[-1][1] - points[0][1]) / duration))
+    for key in sorted(completed, reverse=True):
+        epoch_runs = [run for run in completed[key] if len(run) >= 2]
+        duration = _span(epoch_runs)
+        if duration * 60 >= params.min_fit_minutes:
+            rise = sum(run[-1][1] - run[0][1] for run in epoch_runs)
+            rates.append(max(0.0, rise / duration))
         if len(rates) >= params.prior_epochs:
             break
     if rates:
@@ -190,14 +217,14 @@ def estimate_burn(history: list[dict], constraint_id: str, latest: dict, at: dat
     if fit is not None:
         rate, spread = fit
         if prior is None:
-            return Burn(rate, "epoch", spread, len(usable))
+            return Burn(rate, "epoch", spread, samples)
         weight = min(1.0, span / params.blend_hours)
         source = "epoch" if weight >= 1 else "blend"
         return Burn(weight * rate + (1 - weight) * prior, source,
-                    weight * spread + (1 - weight) * 0.5, len(usable))
+                    weight * spread + (1 - weight) * 0.5, samples)
     if prior is not None:
-        return Burn(prior, "prior" if rates else "window-average", 0.5, len(usable))
-    return Burn(None, "none", 1.0, len(usable))
+        return Burn(prior, "prior" if rates else "window-average", 0.5, samples)
+    return Burn(None, "none", 1.0, samples)
 
 
 # --------------------------------------------------------------------------- state
@@ -217,6 +244,7 @@ class ConstraintState:
     exhausts_at: datetime | None
     blocked_until: datetime | None
     rolled_over: bool = False
+    confidence: str = "live"
 
     @property
     def remaining(self) -> float:
@@ -240,6 +268,7 @@ class ConstraintState:
                                             else round(self.projected_left_pct, 2)),
             "exhausts_at": iso(self.exhausts_at) if self.exhausts_at else None,
             "blocked_until": iso(self.blocked_until) if self.blocked_until else None,
+            "confidence": self.confidence, "rolled_over": self.rolled_over,
         }
 
 
@@ -275,32 +304,78 @@ def _window(config: QuotaConfig, item: dict) -> int | None:
 
 
 def _ratio(remaining: float, burn: float | None, hours: float | None, queued: float) -> float | None:
-    if burn is None or hours is None:
+    if hours is None:
+        return None
+    if remaining <= _EPS:
+        return 0.0                      # known zero headroom, even before a burn is known
+    if burn is None:
         return None
     use = burn * hours + queued
-    if use <= _EPS:
-        return math.inf if remaining > 0 else 1.0
-    return remaining / use
+    return math.inf if use <= _EPS else remaining / use
 
 
-def constraint_state(config: QuotaConfig, history: list[dict], latest_obs: dict, item: dict,
-                     now: datetime, params: EngineParams, *, age_hours: float, extrapolate: bool,
-                     refusals: Iterable[dict], queued: float = 0.0) -> ConstraintState:
+def _at(observation: dict) -> datetime:
+    return timestamp(observation["observed_at"])
+
+
+def _item(observation: dict, constraint_id: str) -> dict:
+    return next(item for item in observation["constraints"] if item["id"] == constraint_id)
+
+
+def _exhaustion_block(rows: list[dict], constraint_id: str, now: datetime) -> datetime | None:
+    """A provider-confirmed exhaustion holds until that window's reset.
+
+    Only a newer explicit ``provider_exhausted: false`` for the same constraint, or a
+    reading from a later window, clears it. Readings without the flag do not.
+    """
+    blocked = None
+    for observation in rows:
+        item = _item(observation, constraint_id)
+        flag = item.get("provider_exhausted")
+        resets = timestamp(item["resets_at"]) if item.get("resets_at") else None
+        if flag is True and resets is not None:
+            blocked = resets
+        elif flag is False:
+            blocked = None
+        elif blocked is not None and resets is not None and resets > blocked + timedelta(minutes=1):
+            blocked = None
+    return blocked if blocked is not None and blocked > now else None
+
+
+def _refusal_block(refusals: Iterable[dict], now: datetime) -> datetime | None:
+    active = [timestamp(r["until"]) for r in refusals if timestamp(r["until"]) > now]
+    return max(active) if active else None
+
+
+def constraint_state(config: QuotaConfig, rows: list[dict], constraint_id: str, now: datetime,
+                     params: EngineParams, aging: Aging, refusals: Iterable[dict],
+                     queued: float = 0.0) -> ConstraintState:
+    """State of one constraint from every observation that reports it (oldest first)."""
+    latest_obs = rows[-1]
+    item = _item(latest_obs, constraint_id)
+    labelled = aging.snapshot(latest_obs, now)
+    confidence = labelled["effective_confidence"]
+    age_hours = labelled["age_seconds"] / 3600
     window = _window(config, item)
     short = window is not None and window <= SHORT_WINDOW_MAX_MINUTES
-    burn = estimate_burn(history, item["id"], item, timestamp(latest_obs["observed_at"]),
-                         window, params)
+    burn = estimate_burn(rows, constraint_id, item, _at(latest_obs), window, params)
     pct = float(item["pct_used"])
     resets_at = timestamp(item["resets_at"]) if item.get("resets_at") else None
     rolled = False
     if resets_at is not None and resets_at <= now:
-        # The window reset after the reading: start a fresh epoch, never extrapolate through.
-        length = timedelta(minutes=window or MONTH_MINUTES)
-        while resets_at <= now:
-            resets_at += length
-        pct, rolled = 0.0, True
-        burn = Burn(burn.rate, "prior" if burn.rate is not None else "none", max(burn.spread, 0.5))
-    elif extrapolate and burn.rate is not None:
+        if window is None:
+            # The window ended and its length is unknown: wait for a fresh reading.
+            resets_at, confidence = None, "unknown"
+        else:
+            # Start a fresh epoch from the prior; never extrapolate through a reset.
+            length = timedelta(minutes=window)
+            while resets_at <= now:
+                resets_at += length
+            pct, rolled = 0.0, True
+            confidence = max(confidence, "estimated", key=CONFIDENCES.index)
+            burn = Burn(burn.rate, "prior" if burn.rate is not None else "none",
+                        max(burn.spread, 0.5), burn.samples)
+    elif confidence in ("estimated", "stale") and burn.rate is not None:
         pct = min(100.0, pct + burn.rate * age_hours)
 
     hours = _hours(resets_at - now) if resets_at is not None else None
@@ -310,73 +385,63 @@ def constraint_state(config: QuotaConfig, history: list[dict], latest_obs: dict,
     exhausts = None
     if projected is not None and projected < 0 and burn.rate and burn.rate > _EPS:
         exhausts = now + timedelta(hours=max(0.0, remaining - queued) / burn.rate)
-
-    blocked = None
-    for refusal in refusals:
-        until = timestamp(refusal["until"])
-        if refusal["constraint"] == item["id"] and until > now and (blocked is None or until > blocked):
-            blocked = until
-    if (item.get("provider_exhausted") is True and not rolled and resets_at is not None
-            and latest_obs["confidence"] in ("live", "cached") and age_hours * 60 < 30):
-        blocked = max(blocked, resets_at) if blocked else resets_at
-    return ConstraintState(item["id"], short, pct, resets_at, window, hours, burn, m, projected,
-                           exhausts, blocked, rolled)
+    blocks = [moment for moment in (
+        _refusal_block((r for r in refusals if r["constraint"] == constraint_id), now),
+        _exhaustion_block(rows, constraint_id, now),
+    ) if moment is not None]
+    return ConstraintState(constraint_id, short, pct, resets_at, window, hours, burn, m, projected,
+                           exhausts, max(blocks) if blocks else None, rolled, confidence)
 
 
-def pool_state(config: QuotaConfig, pool: Pool, history: list[dict], refusals: list[dict],
-               now: datetime, params: EngineParams, aging: Aging,
+def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: dict[str, list[dict]],
+               refusals: list[dict], now: datetime, params: EngineParams, aging: Aging,
                queued: dict[str, float] | None = None) -> PoolState:
-    """State of one pool from its newest-first or oldest-first observation history."""
-    if not history:
-        return PoolState(pool, "unknown", (), 1.0, 1.0, None, _refusal_block(refusals, now),
-                         params.borrow_delta_floor, ("no observation",))
-    ordered = sorted(history, key=lambda row: row["observed_at"])
-    latest = ordered[-1]
+    """State of one pool. Shared constraints use every pool's readings of that constraint."""
+    own = sorted(own, key=_at)
     warnings = []
-    if latest["diagnostic"] is not None:
-        warnings.append(f"last collection reported {latest['diagnostic']}")
-    # A failed collection carries no constraints: use the newest observation that has some,
-    # aged by its own timestamp so an old reading degrades normally.
-    with_data = [row for row in ordered if row["constraints"]]
-    states: list[ConstraintState] = []
-    confidence = "unknown"
-    if with_data:
-        source = with_data[-1]
-        labelled = aging.snapshot(source, now)
-        confidence = labelled["effective_confidence"]
-        age_hours = labelled["age_seconds"] / 3600
-        if confidence in ("estimated", "stale"):
-            warnings.append(f"reading is {age_hours:.1f}h old ({confidence})")
-        for item in source["constraints"]:
-            states.append(constraint_state(
-                config, with_data, source, item, now, params, age_hours=age_hours,
-                extrapolate=confidence in ("estimated", "stale"),
-                refusals=refusals, queued=(queued or {}).get(item["id"], 0.0),
-            ))
+    if own and own[-1]["diagnostic"] is not None:
+        warnings.append(f"last collection reported {own[-1]['diagnostic']}")
+    states = [constraint_state(config, by_constraint[cid], cid, now, params, aging, refusals,
+                               (queued or {}).get(cid, 0.0))
+              for cid in pool.constraints if by_constraint.get(cid)]
+    if states:
+        confidence = min((s.confidence for s in states), key=CONFIDENCES.index)
+    elif own:
+        confidence = aging.snapshot(own[-1], now)["effective_confidence"]
+    else:
+        confidence = "unknown"
+    for item in states:
+        if item.confidence in ("estimated", "stale"):
+            warnings.append(f"{item.label} reading is {item.confidence}"
+                            + (" (window reset since)" if item.rolled_over else ""))
+        elif item.confidence == "unknown":
+            warnings.append(f"{item.label}: no recent reading")
     if confidence == "unknown":
         warnings.append("no recent reading")
-    blocked = _refusal_block(refusals, now)
+    blocked = _refusal_block(refusals, now)  # a refusal blocks even before any reading
     for item in states:
         if item.blocked_until and (blocked is None or item.blocked_until > blocked):
             blocked = item.blocked_until
 
-    longs = [s for s in states if not s.short and s.pace_ratio is not None]
-    shorts = [s for s in states if s.short]
-    if confidence == "unknown" or not states:
+    known = [s for s in states if s.confidence != "unknown"]
+    longs = [s for s in known if not s.short and s.pace_ratio is not None]
+    if not known:
         m_long, a_5h, binding = 1.0, 1.0, None
     else:
         binding = min(longs, key=lambda s: s.pace_ratio) if longs else None
         m_long = soft_clip(binding.pace_ratio, params.m_soft_clip) if binding else 1.0
         a_5h = 1.0
-        for item in shorts:
+        for item in known:
+            if not item.short:
+                continue
             if item.remaining <= _EPS:
                 factor = params.a_min
             elif item.pace_ratio is None:
                 factor = 1.0
             else:
-                factor = max(params.a_min, min(1.0, item.pace_ratio))
+                factor = max(_EPS, min(1.0, item.pace_ratio))
             a_5h = min(a_5h, factor)
-        if not longs and any(s.pace_ratio is None for s in states if not s.short):
+        if binding is None and any(not s.short for s in known):
             warnings.append("burn rate not yet known")
     delta = params.borrow_delta_floor
     if binding is not None:
@@ -385,9 +450,9 @@ def pool_state(config: QuotaConfig, pool: Pool, history: list[dict], refusals: l
                      tuple(warnings))
 
 
-def _refusal_block(refusals: list[dict], now: datetime) -> datetime | None:
-    active = [timestamp(r["until"]) for r in refusals if timestamp(r["until"]) > now]
-    return max(active) if active else None
+def _unknown(pool: Pool, warning: str, params: EngineParams) -> PoolState:
+    return PoolState(pool, "unknown", (), 1.0, 1.0, None, None, params.borrow_delta_floor,
+                     (warning,))
 
 
 # --------------------------------------------------------------------------- shares
@@ -515,7 +580,8 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
     known = [p for p in subscriptions if states[p.id].known and states[p.id].binding is not None]
     bias = {p.id: 1.0 for p in available}
     if known:
-        min_m = min(states[p.id].m_long for p in known)
+        # Unknown pools count as on pace (m' = 1), which keeps the abundance bias off.
+        min_m = min(states[p.id].m_long for p in subscriptions)
         fade = min(1.0, max(0.0, (min_m - 1.0) / params.gamma_fade))
         soonest = min(known, key=lambda p: states[p.id].binding.hours_to_reset)
         binding = states[soonest.id].binding
@@ -539,8 +605,8 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
         for p in borrow_subs:
             state = states[p.id]
             surplus = max(0.0, state.m_long - 1.0 - state.delta) if state.known else 0.0
-            weights[p.id] = (s_ref * surplus * state.a_5h * bias[p.id]
-                             * preference(config, request.role, p.id))
+            # No reset bias here: the surplus already reflects how soon the donor resets.
+            weights[p.id] = s_ref * surplus * state.a_5h * preference(config, request.role, p.id)
             allocation.borrowing.add(p.id)
     if metered:
         sub_ids = [p.id for p in subscriptions]
@@ -555,10 +621,10 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
             if not sub_ids:
                 weights[p.id] = max(seed, priors[p.id]) * price[p.id]
                 continue
+            # New overflow is split by price rank once; an existing paid share is kept as is.
             overflow = max(0.0, 1.0 - m_bar) * s_sub * price[p.id]
             factor = params.m_soft_clip if m_bar <= _EPS else min(params.m_soft_clip, 1.0 / m_bar)
-            weights[p.id] = max(seed, overflow) * factor * price[p.id] * \
-                preference(config, request.role, p.id)
+            weights[p.id] = max(seed, overflow) * factor * preference(config, request.role, p.id)
 
     total = sum(weights.values())
     if total <= _EPS:
@@ -568,16 +634,24 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
         total = sum(weights.values())
     raw = {pid: value / total for pid, value in weights.items()}
     allocation.raw = raw
-    allocation.targets = damp(raw, previous, params.eta)
+    # Damp from the actual routed split when there is one (spec 6.3 step 6), otherwise from
+    # the last published target (advice-only use has no routing records).
+    routed = {pid: actual.get(pid, 0.0) for pid in raw}
+    baseline = routed if sum(routed.values()) > _EPS else previous
+    allocation.targets = damp(raw, baseline, params.eta)
     return allocation
 
 
-def damp(raw: dict[str, float], previous: dict[str, float] | None, eta: float) -> dict[str, float]:
-    """Move at most ``eta`` of the way from the previous published target (spec 6.3 step 6)."""
-    if not previous:
+def damp(raw: dict[str, float], baseline: dict[str, float] | None, eta: float) -> dict[str, float]:
+    """Move at most ``eta`` of the way from ``baseline`` (projected onto ``raw``'s pools)."""
+    if not baseline:
         return dict(raw)
-    moved = {pid: previous.get(pid, value) + eta * (value - previous.get(pid, value))
-             for pid, value in raw.items()}
+    start = {pid: baseline.get(pid, 0.0) for pid in raw}
+    total = sum(start.values())
+    if total <= _EPS:
+        return dict(raw)
+    start = {pid: value / total for pid, value in start.items()}
+    moved = {pid: start[pid] + eta * (value - start[pid]) for pid, value in raw.items()}
     total = sum(moved.values())
     return {pid: value / total for pid, value in moved.items()} if total > _EPS else dict(raw)
 
@@ -585,7 +659,26 @@ def damp(raw: dict[str, float], previous: dict[str, float] | None, eta: float) -
 def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
                refusals: dict[str, list[dict]], now: datetime, params: EngineParams,
                aging: Aging) -> dict[str, PoolState]:
-    return {pid: pool_state(config, pool, histories.get(pid, []), refusals.get(pid, []),
-                            now, params, aging)
-            for pid, pool in config.pools.items()}
-
+    """Every pool's state. Readings and refusals of a constraint shared by several pools
+    apply to all of them; one pool's invalid stored data never breaks another pool."""
+    by_constraint: dict[str, dict[tuple, dict]] = {}
+    for pid, rows in histories.items():
+        for observation in rows:
+            for item in observation["constraints"]:
+                by_constraint.setdefault(item["id"], {})[(pid, observation["observed_at"])] = observation
+    ordered: dict[str, list[dict]] = {}
+    for cid, rows in by_constraint.items():
+        try:
+            ordered[cid] = sorted(rows.values(), key=_at)
+        except (QuotaError, ValueError, OverflowError):
+            ordered[cid] = []
+    shared_refusals = [row for rows in refusals.values() for row in rows]
+    states = {}
+    for pid, pool in config.pools.items():
+        mine = [r for r in shared_refusals if r["constraint"] in pool.constraints or r["pool"] == pid]
+        try:
+            states[pid] = pool_state(config, pool, histories.get(pid, []), ordered, mine,
+                                     now, params, aging)
+        except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+            states[pid] = _unknown(pool, "stored readings could not be evaluated", params)
+    return states

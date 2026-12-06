@@ -112,9 +112,12 @@ class QuotaStore:
             ).fetchall()
         return [json.loads(row[0]) for row in reversed(rows)]
 
-    def save_advice(self, scope: str, as_of: datetime, targets: dict[str, float]) -> None:
-        """Remember the last published targets per request scope, for damping."""
-        state = {"as_of": iso(as_of), "targets": {safe_alias(k): float(v) for k, v in targets.items()}}
+    def save_advice(self, scope: str, as_of: datetime, targets: dict[str, float], *,
+                    expires_at: str, blocked: list[str]) -> None:
+        """Remember the last published advice per request scope, for damping and holding."""
+        state = {"as_of": iso(as_of), "expires_at": iso(timestamp(expires_at)),
+                 "targets": {safe_alias(k): float(v) for k, v in targets.items()},
+                 "blocked": sorted(safe_alias(pool) for pool in blocked)}
         with self.store.transaction() as db:
             db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)",
                        (ADVICE, scope, canonical(state)))

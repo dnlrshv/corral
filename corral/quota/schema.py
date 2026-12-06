@@ -65,9 +65,13 @@ def timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
         raise QuotaError("expected a timezone-qualified ISO timestamp")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
     except (ValueError, OverflowError):
         raise QuotaError("invalid timestamp") from None
+    # Bounded so date arithmetic downstream (epoch rounding, rollover) cannot overflow.
+    if not 2000 <= moment.year <= 2200:
+        raise QuotaError("timestamp out of range")
+    return moment
 
 
 def iso(value: datetime) -> str:

@@ -558,8 +558,16 @@ pools:
 - `argv` is executed directly (no shell). `argv[0]` must be an absolute path, or a bare name
   resolved only through **trusted** `PATH` entries. A trusted entry is absolute, is not inside
   the current worktree or any git working tree, and is owned by the user or root and not
-  group- or world-writable. The resolved file must meet the same ownership rule. `run` refuses
-  otherwise.
+  group- or world-writable. The resolved file is checked after resolving symlinks. It, and
+  every directory above it, must meet the same ownership rule. `run` refuses otherwise.
+- The child's `PATH` is the caller's `PATH` filtered to trusted entries, so a trusted launcher
+  cannot pick up an interpreter or helper from the worktree. `env` may set `PATH` explicitly,
+  and the same trust filter applies to it.
+- **Repository authorization.** `repositories: {allow: [...], deny: [...]}` (owner/name
+  patterns with `*`) restricts which repositories a pool may receive work for, for example
+  "never send `example-org/*` to a given pool". It applies in both modes, before ranking and to
+  pins. Without it, a pool may take work for any repository in pooled mode, and for its home
+  contexts (or by borrowing) in separated mode.
 - **Prompt delivery** defaults to stdin. `{prompt_file}` substitutes a private `0600`
   temporary file, removed afterwards; it must be a whole argument. A `{prompt}` argument is
   refused unless the pool sets `prompt_in_argv: true`, because arguments are visible in process
@@ -591,8 +599,8 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    effective mode comes from that repository (13.1). `--context` sets the context but can never
    override a repository's mode exception. If `--repo` names a different repository from the
    current worktree, `run` refuses.
-2. **Eligibility first.** Only pools with a trusted `launch` command, and allowed for the role
-   (`role_preferences` above 0), enter `allocate`. A `--pin` must name a pool in that same
+2. **Eligibility first.** Only pools with a trusted `launch` command, allowed for the role
+   (`role_preferences` above 0) and authorized for the repository (13.2), enter `allocate`. A `--pin` must name a pool in that same
    candidate set; otherwise `run` refuses (exit `75`) rather than bypassing a role exclusion. So
    targets are computed over runnable pools. An unlaunchable pool can neither take share nor
    suppress metered overflow. Dispatch uses raw targets; holding (7.3) affects only the display
@@ -685,7 +693,9 @@ user and must not be group- or world-writable.
    - A group-writable user config is refused.
    - `{prompt}` without `prompt_in_argv` is refused.
    - An executable found only through a repository-relative or writable `PATH` entry is refused.
-   - A pin to a pool excluded for the role is refused.
+   - A pin to a pool excluded for the role, or denied for the repository, is refused; a denied
+     pool never receives ordinary allocation either.
+   - The child's `PATH` contains no worktree or writable entries.
    - Two `run` calls in one worktree serialise; with separate worktrees they run in parallel.
    - Outside a git worktree, `run` refuses.
    - Stripped credential variables are absent in the child.

@@ -456,15 +456,20 @@ def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: 
                      tuple(warnings))
 
 
+def _row_ok(row: dict) -> bool:
+    """A stored row whose timestamps can still be evaluated (bounded since M2)."""
+    try:
+        _at(row)
+        for item in row["constraints"]:
+            if item.get("resets_at") is not None:
+                timestamp(item["resets_at"])
+    except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
+        return False
+    return True
+
+
 def _valid_rows(rows: list[dict]) -> list[dict]:
-    valid = []
-    for row in rows:
-        try:
-            _at(row)
-        except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
-            continue
-        valid.append(row)
-    return valid
+    return [row for row in rows if _row_ok(row)]
 
 
 def _unknown(pool: Pool, warning: str, params: EngineParams,
@@ -623,9 +628,10 @@ def allocate(config: QuotaConfig, states: dict[str, PoolState], now: datetime,
         s_ref = sum(base[p.id] for p in home_subs) / len(home_subs)
         # Pools that share a donor's binding constraint share one surplus: the group gets it
         # once (at its best availability) and splits it by each pool's availability.
-        groups: dict[str, list[Pool]] = {}
+        groups: dict[tuple[str, str], list[Pool]] = {}
         for p in borrow_subs:
-            key = states[p.id].binding.id if states[p.id].binding is not None else "pool:" + p.id
+            binding = states[p.id].binding
+            key = ("constraint", binding.id) if binding is not None else ("pool", p.id)
             groups.setdefault(key, []).append(p)
         for members in groups.values():
             total_a = sum(states[p.id].a_5h for p in members)
@@ -703,14 +709,18 @@ def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
                 by_constraint.setdefault(item["id"], {})[(pid, observation["observed_at"])] = observation
     ordered: dict[str, list[dict]] = {}
     for cid, rows in by_constraint.items():
-        valid = []
-        for row in rows.values():
-            try:
-                valid.append((_at(row), row))
-            except (QuotaError, ValueError, OverflowError, KeyError, TypeError):
-                continue                  # e.g. a stored row from before timestamps were bounded
-        # Ties: an exhaustion flag sorts after a clearance, so the conservative reading wins.
-        valid.sort(key=lambda pair: (pair[0], _item(pair[1], cid).get("provider_exhausted") is True))
+        # Skip rows that can no longer be evaluated (e.g. stored before timestamps were bounded).
+        valid = [(_at(row), row) for row in rows.values() if _row_ok(row)]
+
+        def tie(pair: tuple) -> tuple:
+            # Equal times: an active exhaustion sorts last (the conservative reading wins),
+            # then the reading of the later window.
+            item = _item(pair[1], cid)
+            resets = timestamp(item["resets_at"]) if item.get("resets_at") else None
+            active = item.get("provider_exhausted") is True and resets is not None and resets > now
+            return pair[0], active, resets or pair[0]
+
+        valid.sort(key=tie)
         ordered[cid] = [row for _, row in valid]
     shared_refusals = [row for rows in refusals.values() for row in rows]
     states = {}

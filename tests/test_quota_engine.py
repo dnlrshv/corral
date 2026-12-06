@@ -899,3 +899,90 @@ def test_no_record_and_stale_holds_never_rewrite_a_newer_publication(tmp_path):
     last = store.last_advice("s")
     assert last["targets"] == {"a": 0.5, "b": 0.5}
     assert last["expires_at"] == iso(NOW + timedelta(minutes=33))
+
+
+# ----------------------------------------------------------------- review round 4
+
+
+def test_legacy_reset_time_does_not_hide_a_valid_exhaustion(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]},
+                                     "b": {"account": "b", "constraints": ["b:weekly"]}})
+    reset = NOW + timedelta(days=1)
+    exhausted = obs("a", NOW - timedelta(minutes=5), [("a:weekly", 100.0, reset, 10080)], exhausted=True)
+    legacy = obs("a", NOW - timedelta(minutes=1), [("a:weekly", 10.0, reset, 10080)])
+    legacy["constraints"][0]["resets_at"] = "9999-12-31T23:59:50Z"
+    states, params = states_for(config, {"a": [exhausted, legacy],
+                                         "b": linear("b", "b:weekly", 50.0, 0.5, 100, 10080)})
+    assert states["a"].blocked_until == reset
+    assert "a" not in allocate(config, states, NOW, params, Request()).targets
+
+
+def test_expired_exhaustion_does_not_replace_a_fresh_equal_time_reading(tmp_path):
+    config = write_config(tmp_path, {"a": {"account": "acct", "constraints": ["acct:weekly"]},
+                                     "b": {"account": "acct", "constraints": ["acct:weekly"]}})
+    at = NOW - timedelta(minutes=1)
+    histories = {
+        "a": [obs("a", at, [("acct:weekly", 100.0, NOW, 10080)], exhausted=True)],
+        "b": [obs("b", at, [("acct:weekly", 80.0, NOW + timedelta(days=2), 10080)])],
+    }
+    states, _ = states_for(config, histories)
+    constraint = states["b"].constraints[0]
+    assert constraint.pct_used == pytest.approx(80.0) and not constraint.rolled_over
+
+
+def test_borrow_groups_cannot_collide_with_pool_names(tmp_path):
+    def donor_share(extra):
+        pools = {"home": {"account": "h", "constraints": ["h:weekly"]},
+                 "donor": {"account": "d", "constraints": ["pool:ghost"]}, **extra}
+        config = write_config(tmp_path, pools, accounts={"h": ["personal"], "d": ["org"], "g": ["org"]})
+        histories = {"home": linear("home", "h:weekly", 50.0, 0.5, 100, 10080),
+                     "donor": linear("donor", "pool:ghost", 10.0, 0.5, 10, 10080)}
+        states, params = states_for(config, histories)
+        return allocate(config, states, NOW, params, Request(context="personal")).raw["donor"]
+
+    alone = donor_share({})
+    assert donor_share({"ghost": {"account": "g", "constraints": ["g:weekly"]}}) == pytest.approx(alone)
+
+
+def test_history_limit_covers_three_monthly_windows_at_five_minutes():
+    from corral.quota.advice import HISTORY_LIMIT
+
+    assert HISTORY_LIMIT * 5 >= 3 * 30 * 24 * 60 + 24 * 60
+
+
+def test_shared_constraint_is_fit_once(tmp_path, monkeypatch):
+    from corral.quota import engine
+
+    pools = {f"p{i}": {"account": "acct", "constraints": ["acct:weekly"]} for i in range(12)}
+    config = write_config(tmp_path, pools)
+    rows = linear("p0", "acct:weekly", 50.0, 0.5, 100, 10080)
+    calls = []
+    original = engine.constraint_state
+    monkeypatch.setattr(engine, "constraint_state", lambda *a, **k: calls.append(1) or original(*a, **k))
+    states_for(config, {pid: [{**row, "pool": pid} for row in rows] for pid in pools})
+    assert len(calls) == 1
+
+
+def test_cli_no_record_never_persists(tmp_path, capsys, monkeypatch):
+    from corral.execution.store import Store
+    from corral.quota import cli as quota_cli
+    from corral.quota.store import QuotaStore
+
+    (tmp_path / "corral.yaml").write_text("quota_file: quota.yaml\n")
+    write_config(tmp_path, {"a": {"account": "a", "constraints": ["a:weekly"]},
+                            "b": {"account": "b", "constraints": ["b:5h"]}})
+    base = ["quota", "--config", str(tmp_path / "corral.yaml"), "--state", str(tmp_path / "s")]
+    clock = {"now": NOW}
+    monkeypatch.setattr(quota_cli, "utc_now", lambda: clock["now"])
+    week = (NOW + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert corral_main([*base, "record", "a", "a:weekly", "50", "--resets-at", week]) == 0
+    assert corral_main([*base, "advise", "--format", "json"]) == 0
+    store = QuotaStore(Store(tmp_path / "s" / "controller.sqlite"))
+    saved = store.last_advice("-|personal")
+    clock["now"] = NOW + timedelta(minutes=1)
+    soon = (NOW + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert corral_main([*base, "record", "b", "b:5h", "100", "--resets-at", soon]) == 0
+    capsys.readouterr()
+    assert corral_main([*base, "advise", "--format", "json", "--no-record"]) == 0
+    assert json.loads(capsys.readouterr().out)["expires_at"].startswith(soon[:16])
+    assert store.last_advice("-|personal") == saved

@@ -49,8 +49,8 @@ with the same deadline, unless that deadline passed or the eligible or blocked p
 
 `role_preferences` multiply a pool's weight for one role; `0` makes a pool ineligible for that role.
 
-Collect every 15 minutes or so: advice reads up to 10,000 readings per pool (about 104 days at
-that cadence), enough for burn priors from three earlier monthly windows.
+Advice reads up to 30,000 readings per pool: about 104 days at a 5-minute collection cadence,
+enough for burn priors from three earlier monthly windows.
 
 ## Engine settings
 

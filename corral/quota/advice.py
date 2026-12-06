@@ -13,8 +13,8 @@ from corral.quota.engine import (
 )
 from corral.quota.schema import SCHEMA_VERSION, iso, timestamp
 
-# Readings per pool: ~104 days at the recommended 15-minute cadence (three monthly epochs).
-HISTORY_LIMIT = 10_000
+# Readings per pool: ~104 days at a 5-minute cadence (three earlier monthly windows).
+HISTORY_LIMIT = 30_000
 ADVICE_SCHEMA = 1
 
 

@@ -37,6 +37,7 @@ Layout::
       lookback_days: 7
       required_ci_contexts: ["lint", "test"]
     seats_file: seats.yaml
+    quota_file: quota.yaml
     retro:
       drafter_seat: retro-drafter
       verifier_seats: [retro-verifier]
@@ -112,6 +113,7 @@ DEFAULT_TELEMETRY_ROLLOUT_OUTPUT_DIR = "agent_telemetry"
 DEFAULT_TELEMETRY_LOOKBACK_DAYS = 7
 DEFAULT_REQUIRED_CI_CONTEXTS = ("lint", "test")
 DEFAULT_SEATS_FILE = "seats.yaml"
+DEFAULT_QUOTA_FILE = "quota.yaml"
 DEFAULT_RETRO_DRAFTER_SEAT = "retro-drafter"
 DEFAULT_RETRO_VERIFIER_SEATS = ("retro-verifier",)
 DEFAULT_RETRO_VERIFICATION_TIMEOUT_S = 300
@@ -365,6 +367,8 @@ class Config:
     governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     #: Repo-root-relative registry used by retrospective model seats.
     seats_file: str = DEFAULT_SEATS_FILE
+    #: Repo-root-relative quota registry, loaded only by quota commands.
+    quota_file: str = DEFAULT_QUOTA_FILE
     #: Resolved path of the loaded ``corral.yaml``; ``None`` when no file
     #: was found and plain defaults apply.
     source_path: Path | None = None
@@ -729,6 +733,9 @@ def load_config(path: Path | str | None = None) -> Config:
     seats_file = DEFAULT_SEATS_FILE
     if "seats_file" in document:
         seats_file = _as_str(document["seats_file"], "seats_file")
+    quota_file = DEFAULT_QUOTA_FILE
+    if "quota_file" in document:
+        quota_file = _as_str(document["quota_file"], "quota_file")
 
     return Config(
         codemap=codemap,
@@ -739,5 +746,6 @@ def load_config(path: Path | str | None = None) -> Config:
         retro=retro,
         governance=governance,
         seats_file=seats_file,
+        quota_file=quota_file,
         source_path=config_path.resolve(),
     )

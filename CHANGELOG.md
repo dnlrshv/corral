@@ -3,6 +3,16 @@
 All notable changes to Corral are recorded here, following Keep a Changelog.
 Every release section must include a `### Consumer action` subsection, even when no action is required.
 
+## [Unreleased]
+
+### Added
+
+- Opt-in quota collection with a validated snapshot format, local observation and refusal history, provider collectors, and the `corral quota` CLI. Snapshots report reading age and confidence without changing routing.
+
+### Consumer action
+
+None. Quota collection is opt-in.
+
 ## [0.2.1] - 2026-09-28
 
 ### Fixed

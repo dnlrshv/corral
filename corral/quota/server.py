@@ -278,33 +278,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.auth.check_aliases(*options.values())
         except ValueError:
             raise _RequestError(400, "invalid_query") from None
-        try:
-            from corral.quota.advice import advise
+        from corral.quota.advice import advise, render_text
 
-            config = self.server.config
-            result = advise(self.server.store.snapshot_records(config.pools), config, self.server.now(), **options)
-        except ImportError:
-            raise _RequestError(501, "advice_unavailable") from None
-        if fmt == "json":
-            return result
-        try:
-            from corral.quota.advice import render_text
-        except ImportError:
-            render_text = _advice_text
-        return render_text(result)
-
-
-def _advice_text(result: dict) -> str:
-    lines = [f"Quota advice ({result.get('as_of', 'unknown')}, valid until {result.get('expires_at', 'unknown')})"]
-    for index, row in enumerate(result.get("ranking", []), start=1):
-        line = f"{index}. {row['pool']}: ~{row['share']:.0%} of work"
-        why = row.get("why")
-        if isinstance(why, list):
-            why = " ".join(map(str, why))
-        lines.append(f"{line}. {why}" if why else f"{line}.")
-    for key in ("warnings", "blocked"):
-        if items := result.get(key):
-            lines.append(f"{key.capitalize()}: " + ", ".join(
-                item if isinstance(item, str) else json.dumps(item, sort_keys=True) for item in items
-            ))
-    return "\n".join(lines) + "\n"
+        # Stateless: HTTP advice is not damped against earlier calls (the CLI is).
+        result = advise(self.server.store, self.server.config, self.server.now(), **options)
+        return result if fmt == "json" else render_text(result) + "\n"

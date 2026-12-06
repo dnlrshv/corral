@@ -214,36 +214,24 @@ def test_refusal_snapshot_and_health_round_trip(request_quota, setup, store, cap
     })
 
 
-def test_advice_missing_is_lazy_and_typed(monkeypatch, request_quota):
-    monkeypatch.setitem(sys.modules, "corral.quota.advice", None)
+def test_advice_requires_read_token_and_valid_query(request_quota):
     assert request_quota("/advice") == (401, {"error": "unauthorized"})
-    assert request_quota("/advice", token=READ_ENV) == (501, {"error": "advice_unavailable"})
     assert request_quota("/advice?format=invalid", token=READ_ENV) == (400, {"error": "invalid_query"})
+    assert request_quota("/advice?unknown=1", token=READ_ENV) == (400, {"error": "invalid_query"})
 
 
-def test_advice_calls_optional_adapter_with_raw_history(monkeypatch, request_quota, store):
+def test_advice_uses_the_engine_with_full_history(request_quota, store):
     refusal = {"schema_version": 1, "observed_at": iso(NOW), "pool": "pool-a",
                "constraint": "acct-a:5h", "until": UNTIL}
     store.append_observation(reading(-1))
     store.append_refusal(refusal)
-    result = {"as_of": iso(NOW), "expires_at": UNTIL, "ranking": [
-        {"pool": "pool-a", "share": 1, "why": ["On pace."]},
-    ]}
-
-    def advise(records, config, now, *, role, context, repo):
-        assert records == [reading(-1), refusal]
-        assert records.history("pool-a", limit=1) == [reading(-1)]
-        assert records.refusals("pool-a") == [refusal]
-        assert now == NOW and "pool-a" in config.pools
-        assert (role, context, repo) == ("review", "ctx-a", "example-org/repo")
-        return result
-
-    monkeypatch.setitem(sys.modules, "corral.quota.advice", SimpleNamespace(advise=advise))
-    path = "/advice?role=review&context=ctx-a&repo=example-org%2Frepo"
-    assert request_quota(path, token=READ_ENV) == (200, result)
-    status, text = request_quota(path + "&format=text", token=READ_ENV)
+    status, result = request_quota("/advice?role=review&context=ctx-a", token=READ_ENV)
     assert status == 200
-    assert "1. pool-a: ~100% of work. On pace." in text
+    assert result["role"] == "review" and result["context"] == "ctx-a"
+    assert [row["pool"] for row in result["blocked"]] == ["pool-a"]  # refusal reached the engine
+    assert [row["pool"] for row in result["ranking"]] == ["pool-b"]
+    status, text = request_quota("/advice?format=text", token=READ_ENV)
+    assert status == 200 and text.startswith("Quota advice") and "pool-a" in text
 
 
 @pytest.mark.parametrize("settings", [{}, {"read_token_env": READ_ENV}, {

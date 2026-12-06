@@ -105,6 +105,7 @@ One observation per pool per collection run:
 - `diagnostic` is a typed code (`auth_expired`, `rate_limited`, `parse_error`, `unavailable`,
   …), never raw provider text. Raw text could leak details into agent prompts and dashboards.
 - `provider_exhausted` is set only when the provider itself says so (6.6).
+- Optional `reset_credits` carries available banked resets (section 14).
 - Metered pools use `balance` (`amount`, `currency`, and `mtd_spend` from the provider, never
   derived from corral's partial usage ledger).
 - Payloads are bounded and strictly validated: unknown keys are rejected, any value that looks
@@ -112,12 +113,13 @@ One observation per pool per collection run:
 
 The aggregator's snapshot (`GET /v1/quota/snapshot`) returns the latest observation per pool,
 plus the derived fields from section 6: `burn_pct_per_h`, `need_pct_per_h`, `pace_ratio`,
-`projected_left_at_reset_pct`, `exhausts_at`, `blocked_until`, `effective_confidence` and
+`projected_left_at_reset_pct`, `exhausts_at`, `horizon_at`, `horizon_source`,
+`blocked_until`, `effective_confidence` and
 `age_seconds`, per constraint and per pool.
 
 ## 6. Engine
 
-The engine is a pure function `(observations, refusals, dispatch records, config, now) →
+The engine is a pure function `(observations, refusals, dispatch records, reset plans, config, now) →
 derived state + weights`. It is deterministic and tested with numeric fixtures (section 11).
 
 ### 6.1 Per-constraint quantities
@@ -125,7 +127,7 @@ derived state + weights`. It is deterministic and tested with numeric fixtures (
 For constraint `c`:
 
 - `R` = remaining fraction (`1 − pct_used/100`).
-- `T` = hours until `resets_at`.
+- `T` = hours until the effective planning horizon (normally `resets_at`, see section 14).
 - `b` = burn rate: total pct/hour from **all** usage. Snapshots see interactive chat use too,
   and that is what we want to forecast (6.2).
 - `q` = queued work already committed to this constraint, in pct (from the dispatcher's
@@ -302,6 +304,8 @@ other hysteresis.
 | `corral quota collect [--only <collector>] [--push]` | Run collectors and write to the local Store; optionally push to the aggregator. Run on a timer, every 5–15 min. |
 | `corral quota record <pool> <constraint> <pct_used> --resets-at <t>` | Manual reading. |
 | `corral quota refusal <pool> --constraint <id> --until <t>` | Record a classified provider refusal. |
+| `corral quota bank <pool> --expires <t> [--count N]` | Add manual banked resets. Also supports `<pool> --clear` and `--list`. |
+| `corral quota expect-reset <pool> --at <t>` | Record or replace an expected reset. Also supports `<pool> --clear` and `--list`. |
 | `corral quota snapshot [--json]` | Derived state. |
 | `corral quota advise [--role R] [--repo P] [--context C] [--format text\|json]` | Ranked advice. |
 | `corral quota serve` | Aggregator. |
@@ -331,7 +335,8 @@ Quota advice (21:00, valid until 21:30) for review/personal:
 Nothing blocked. Refresh with `corral quota advise` after the valid-until time; never reuse old advice.
 ```
 
-`expires_at` is the earliest of the freshness deadline and the next relevant reset or unblock.
+`expires_at` is the earliest of the freshness deadline and the next relevant planning
+horizon or unblock.
 Text advice changes are smoothed for display only; the dispatcher always reads raw targets.
 
 ### 7.4 Integration
@@ -705,3 +710,39 @@ user and must not be group- or world-writable.
    - Advice output contains no argv or environment values.
 6. **Exit codes** `75`–`78` for `run`'s own failures; otherwise the child's status passes
    through.
+
+## 14. Reset-aware planning
+
+For every constraint of a pool, plan through the earliest known time among its scheduled
+reset, the pool's earliest unexpired banked reset, and the pool's current expected ad-hoc
+reset. If dates tie, prefer the scheduled reset, then the expected reset. This horizon
+replaces `T` in the pace ratio, projected quota left and exhaustion forecast, reset-proximity
+bias, and borrowing surplus. It does not change provider timestamps, window rollover, or
+refusal/exhaustion blocks. Shared constraints still share the same readings, burn and blocks,
+but a planning input applies only to its own pool.
+
+- **Banked.** Codex's live rate-limit response yields optional schema-v1
+  `reset_credits: {available: int, expires_at: [ISO, ...]}`. Keep only the count of available,
+  unexpired Codex rate-limit credits and their earliest 16 expiries (duplicates allowed).
+  Absent means unknown. The engine uses the latest observation only, ignores elapsed
+  expiries at read time, and adds any manual credits. No provider credit IDs or text are stored.
+- **Expected.** A user-supplied date is treated as certain while active. Ignore it at or after
+  that date, or when a reading observed after recording shows an advanced reset epoch or
+  a usage drop versus its preceding reading. Any of the pool's constraints can supply that
+  evidence, including shared constraints. The CLI accepts timezone-qualified ISO 8601 or
+  `+12h`, `+2d`, `+90m`-style relative times.
+- **Store.** Manual bank entries and expectations are separate latest-state records keyed by
+  pool. Bank adds counts by expiry timestamp, expect replaces the previous date, and clear
+  deletes the corresponding manual record. List and planning filter expired or fulfilled
+  entries at read time. Manual planning records are local to the Store, not pushed.
+- **Advice.** Report the non-scheduled horizon in `why` and as `horizon_at` and
+  `horizon_source` (`scheduled`, `banked`, `expected`) per derived constraint. Advice JSON
+  includes `planning_horizons` when any eligible pool uses an override. Use the earlier
+  horizons when setting the advice deadline. Nudge in `warnings` and `why` within
+  `bank_nudge_hours` (default 24) of expiry and when the binding window is at or above
+  `bank_redeem_pct` (default 90) with a banked reset available. Redemption is always manual.
+
+**Acceptance.** An earlier expiry or expected date increases a pool's pace ratio at unchanged
+burn. A credit that expires after the scheduled reset does not shorten it. The earliest active
+credit wins, and a confirmed block still holds through its original deadline. An expectation
+that passes or is fulfilled by a later reading must no longer affect the ranking.

@@ -45,12 +45,44 @@ Base shares come from `corral quota assign` records, decayed with a 24-active-ho
 (`prior_weight`, default equal). Each 15-minute tick moves at most half way towards the new
 target, starting from the actual routed split (or, with no routing records, from the last
 published advice), so the advice does not flap. Calls within one tick return the same targets
-with the same deadline, unless that deadline passed or the eligible or blocked pools changed.
+with the same deadline, unless that deadline passed, a non-scheduled horizon changed, or the
+eligible or blocked pools changed.
 
 `role_preferences` multiply a pool's weight for one role; `0` makes a pool ineligible for that role.
 
 Advice reads up to 30,000 readings per pool: about 104 days at a 5-minute collection cadence,
 enough for burn priors from three earlier monthly windows.
+
+## Plan around an early reset
+
+If you have a banked reset, advice aims to use the pool's quota by its earliest credit expiry
+when that comes before a scheduled reset. Codex credits are read automatically from the most
+recent observation. Add credits manually for providers that do not report them:
+
+```sh
+corral quota bank pool-a --expires 2026-12-08T18:00:00Z --count 2
+corral quota bank --list
+corral quota bank pool-a --clear
+```
+
+`bank --list` shows active manual entries as pool, expiry, and count. To see reported Codex
+credits, look at `reset_credits` in `snapshot --json`. Clearing the bank does not change what
+Codex reported. Advice nudges you to use remaining quota before a credit expires and to redeem
+when the binding window is nearly used up. Corral never redeems a credit for you.
+
+If an extra reset is expected, record its time so advice can steer work toward quota that would
+otherwise go unused:
+
+```sh
+corral quota expect-reset pool-a --at +12h
+corral quota expect-reset --list
+corral quota expect-reset pool-a --clear
+```
+
+Expectations accept timezone-qualified ISO timestamps and relative minutes, hours, or days.
+An expectation stops applying when its time arrives or a later reading shows the window
+reset. Neither input lifts a provider block. Check `derived.constraints[].horizon_at` and
+`horizon_source` in the JSON snapshot to see what governed each constraint.
 
 ## Engine settings
 
@@ -68,6 +100,8 @@ All optional, under `engine:` in `quota.yaml`:
 | `borrow_delta_floor` | 0.2 | Minimum surplus margin before a secondary account is borrowed |
 | `share_half_life_active_hours`, `share_idle_gap_hours` | 24, 1 | Memory of routed work |
 | `blend_hours` | 3 | Hours of current-epoch samples before the fit fully replaces the prior |
+| `bank_nudge_hours` | 24 | Warn when a banked credit expires within this many hours |
+| `bank_redeem_pct` | 90 | Nudge to redeem when the binding window is at least this percent used |
 
 ## Claude Code hook
 

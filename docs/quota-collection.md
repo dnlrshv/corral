@@ -1,4 +1,4 @@
-# Local quota collection (M1)
+# Quota collection and aggregation
 
 Quota collection is opt-in and does not change which provider runs a task. Copy
 [`quota.example.yaml`](../quota.example.yaml) to your own `quota.yaml`, or set
@@ -28,7 +28,71 @@ All quota commands honor `--config PATH`. Commands that use SQLite accept
 `--state DIR` and use Corral's `controller.sqlite` in that directory. The default
 is `$XDG_STATE_HOME/corral`, or `~/.local/state/corral` when unset. Specify
 different state directories for independent overlays that reuse the same aliases.
-`collect --push` is not available in M1.
+
+## Optional quota aggregator
+
+### Single host
+
+On one host, `corral quota collect` and `corral quota snapshot --json` work
+without an aggregator. To give a local dashboard HTTP access to the same local
+Store, run `corral quota serve` with the same `--state` and `--config` as the
+collector. It listens on `127.0.0.1:8787` by default. `--bind` and `--port`
+override the corresponding `aggregator` settings. Local collection still
+writes directly to the Store and does not need `--push`.
+
+`GET /v1/quota/snapshot` returns the same JSON as the CLI. If you set
+`read_token_env`, send that bearer token for snapshot and advice requests.
+`GET /v1/quota/advice` accepts `role`, `context`, `repo`, and `format` query
+parameters. It defaults to JSON, or use `format=text` for the readable brief.
+The route returns `advice_unavailable` (HTTP 501) until the advice module is
+installed. For an unauthenticated `GET /v1/quota/healthz`, the server
+returns counts and the oldest and newest reading ages, without pool or
+collector names. With the read token it also returns the latest observation
+time, age, and effective confidence for each collector and pool pair.
+
+### Multi-host push
+
+Run collectors on the hosts that hold provider logins. Set up an always-on
+aggregator with the relevant pools and constraint IDs in its own registry.
+The aggregator does not need any provider credentials.
+
+1. On the aggregator, start from the commented block in
+   [`quota.example.yaml`](../quota.example.yaml). Set `bind` to the private
+   interface address, for example `100.100.100.10` on a tailnet. Configure
+   a separate `read_token_env` and one `writers` entry per collector host,
+   with only that host's pool aliases. Set the named variables in the
+   server's process environment to distinct bearer tokens. The server
+   reads them at startup, so restart it after rotation. It refuses to
+   listen off loopback without a read token and at least one writer.
+2. On each collector host, set `aggregator.url` to the aggregator origin,
+   such as `http://100.100.100.10:8787`. Set `aggregator.push_token_env` and
+   put only that host's writer token in the named environment variable.
+   Collector hosts do not need the server's `writers` or `read_token_env`
+   settings. Keep token values out of the registry and out of command lines.
+   Use HTTPS or an encrypted private overlay. Plain HTTP pushes are
+   accepted only for loopback or a literal tailnet IPv4 address in
+   `100.64.0.0/10`. For HTTPS, terminate TLS outside `corral quota serve`.
+3. Run `corral quota collect --push` every 5–15 minutes. For example, this
+   crontab entry runs every 10 minutes. Supply the writer variable through
+   the scheduler's private environment or a local credential wrapper.
+
+   ```cron
+   */10 * * * * /opt/example/bin/corral quota --config /opt/example/corral.yaml collect --push
+   ```
+
+Push writes to the local Store first and sends one batch, with a timeout and
+without proxies or redirects. On failure it exits nonzero with a diagnostic
+such as `push_unauthorized` or `push_rejected`. Local data is still available.
+A later poll can resend a reused current cached observation. Push does not
+backfill older history.
+
+`POST /v1/quota/observations` accepts one observation or a batch of at most 64.
+Exact replays count as duplicates. New observations must strictly increase
+in `observed_at` within a pool. Batches report accepted and duplicate counts
+and indexed rejection codes. `POST /v1/quota/refusals` accepts a `pool`,
+`constraint`, and `until` and records the refusal in the same history as
+`corral quota refusal`. Both endpoints require a writer's bearer token, only
+accept JSON, and cap request bodies at 256 KiB.
 
 ## Collector settings
 
@@ -79,7 +143,7 @@ has. A new provider failure, if there is no usable fallback, is recorded as
 
 The `confidence` on an observation is its source label. A snapshot adds
 `age_seconds` and `effective_confidence`, without changing the measured values.
-The M1 defaults are `cached` at 5 minutes, `estimated` at 30 minutes, `stale` at
+The defaults are `cached` at 5 minutes, `estimated` at 30 minutes, `stale` at
 120 minutes, and `unknown` at 48 hours. Override the four thresholds with the
 `engine` settings shown in the example. M1 reads just those fields from that
 block. It does not extrapolate a reading, compute blocking or weights, or

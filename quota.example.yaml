@@ -44,3 +44,14 @@ engine:
   # Engine tunables (all optional; see docs/quota-advice.md): lambda, gamma_base, eta, ...
 role_preferences:
   review: {pool-a: 1.0, pool-c: 0.5}   # 0 would make a pool ineligible for the role
+
+# Optional HTTP aggregation. Uncomment the relevant settings on each host.
+# Only environment variable names belong here, never token values.
+# aggregator:
+#   url: http://127.0.0.1:8787          # On a collector host, the aggregator origin.
+#   push_token_env: EXAMPLE_QUOTA_PUSH_TOKEN
+#   bind: 127.0.0.1                    # On the server, the private listen address.
+#   port: 8787
+#   read_token_env: EXAMPLE_QUOTA_READ_TOKEN
+#   writers:
+#     ws-a: {token_env: EXAMPLE_QUOTA_WS_A_TOKEN, pools: [pool-a, pool-c]}

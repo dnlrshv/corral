@@ -198,6 +198,15 @@ class _Handler(BaseHTTPRequestHandler):
             raise _RequestError(400, "invalid_content_length")
         digits = lengths[0].lstrip("0") or "0"
         if len(digits) > len(str(MAX_BODY)) or int(digits) > MAX_BODY:
+            # Read and discard a modestly oversized body so the client receives the 413
+            # instead of a connection reset; anything larger is cut off unread.
+            if len(digits) <= len(str(MAX_BODY)) + 1 and int(digits) <= 4 * MAX_BODY:
+                remaining = int(digits)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
             raise _RequestError(413, "body_too_large")
         types = self.headers.get_all("Content-Type", [])
         if len(types) != 1 or types[0].partition(";")[0].strip().lower() != "application/json":

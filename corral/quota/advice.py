@@ -99,7 +99,9 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     obs, refusals, assignments = histories(store, config)
-    states = all_states(config, obs, refusals, now, params, aging)
+    cooldowns = ({pid: store.cooldowns(pid) for pid in config.pools}
+                 if hasattr(store, "cooldowns") else {})
+    states = all_states(config, obs, refusals, now, params, aging, cooldowns)
     request = Request(role=role, context=context, repo=repo, pin=pin)
     shares = routed_shares(assignments, config.pools, params, resolve_context(config, request))
     allocation = allocate(config, states, now, params, request, shares, previous)
@@ -124,13 +126,14 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
             "borrowing": pid in allocation.borrowing,
             "pace_ratio": round(state.m_long, 3), "a_5h": round(state.a_5h, 3),
             "confidence": state.confidence, "why": why(state, pid in allocation.borrowing, now),
+            "launchable": state.pool.launch is not None,
         })
     blocked = [{"pool": pid, "until": iso(until), "why": why(states[pid], False, now)}
                for pid, until in sorted(allocation.blocked.items())]
     result = {
         "schema_version": ADVICE_SCHEMA, "as_of": iso(now),
         "expires_at": iso(expires),
-        "role": role, "context": allocation.context, "pin": pin,
+        "role": role, "context": allocation.context, "pin": pin, "mode": allocation.mode,
         "ranking": ranking, "blocked": blocked,
         "warnings": sorted(set(allocation.warnings)),
         "targets": {pid: round(v, 6) for pid, v in allocation.targets.items()},
@@ -161,7 +164,7 @@ def render_text(advice: dict) -> str:
         return value[11:16]
 
     scope = "/".join(part for part in (advice["role"], advice["context"]) if part) or "any work"
-    lines = [f"Quota advice ({clock(advice['as_of'])} UTC, valid until "
+    lines = [f"Quota advice ({advice['mode']} mode, {clock(advice['as_of'])} UTC, valid until "
              f"{clock(advice['expires_at'])} UTC) for {scope}:"]
     for index, row in enumerate(advice["ranking"], 1):
         share = row["share"]
@@ -176,7 +179,8 @@ def render_text(advice: dict) -> str:
     for warning in advice["warnings"]:
         lines.append(f"Note: {warning}.")
     if advice.get("alternatives"):
-        lines.append(f"Pinned pool is blocked; alternatives: {', '.join(advice['alternatives'])}.")
+        reason = "blocked" if advice["blocked"] else "ineligible"
+        lines.append(f"Pinned pool is {reason}; alternatives: {', '.join(advice['alternatives'])}.")
     if advice.get("opportunity_cost"):
         lines.append(f"Pinned: {advice['opportunity_cost']}.")
     lines.append("Refresh with `corral quota advise` after the valid-until time; never reuse old advice.")

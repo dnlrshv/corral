@@ -1,0 +1,485 @@
+"""``corral quota run``: delegate one task to the pool the quota engine picks (spec 13.3).
+
+Launch commands are executable configuration, so they are read only from the user's own
+configuration and only resolve to trusted executables (13.2, 13.6). The child acts as the
+user, in the current git worktree, holding a per-worktree lock.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import selectors
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import nullcontext
+from datetime import timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from corral.execution.store import Store
+from corral.quota.advice import HISTORY_LIMIT
+from corral.quota.aging import Aging
+from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
+from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
+from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
+from corral.quota.schema import QuotaError, number, safe_alias
+from corral.quota.store import QuotaStore, pick_pool
+
+EXIT_NO_POOL = 75
+EXIT_SPAWN = 76
+EXIT_REFUSED = 77
+EXIT_TIMEOUT = 78
+
+
+class RunError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+# ----------------------------------------------------------------------------- trust
+
+
+def _safe_owner(path: Path) -> bool:
+    """Configuration files: owned by the user, not group- or world-writable."""
+    info = path.stat()
+    return info.st_uid == os.getuid() and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+def _safe_exec_dir(path: Path) -> bool:
+    """Executables and PATH entries: owned by the user or root and never world-writable;
+    group-writable only when the user owns it (for example a Homebrew prefix)."""
+    info = path.stat()
+    if info.st_uid not in (os.getuid(), 0) or info.st_mode & stat.S_IWOTH:
+        return False
+    return not (info.st_mode & stat.S_IWGRP) or info.st_uid == os.getuid()
+
+
+def trusted_config_path(explicit: Path | None) -> Path:
+    """The user's own corral.yaml (13.6): ``--config`` or the XDG location, never discovery."""
+    if explicit is not None:
+        path = explicit.expanduser()
+    else:
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+        root = xdg if xdg.is_absolute() else Path.home() / ".config"
+        path = root / "corral" / "corral.yaml"
+    if not path.is_file():
+        raise RunError(EXIT_NO_POOL, f"no user configuration at {path}")
+    return path.resolve()
+
+
+def load_trusted_config(path: Path) -> QuotaConfig:
+    import yaml
+
+    if not _safe_owner(path):
+        raise RunError(EXIT_NO_POOL, "configuration must be owned by you and not group/world-writable")
+    try:
+        document = yaml.safe_load(path.read_text())
+        if document is None:
+            document = {}
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+        raise RunError(EXIT_NO_POOL, "could not read the user configuration") from None
+    if not isinstance(document, dict) or not isinstance(document.get("quota_file", "quota.yaml"), str):
+        raise RunError(EXIT_NO_POOL, "invalid user configuration")
+    quota_file = (path.parent / Path(document.get("quota_file", "quota.yaml")).expanduser()).resolve()
+    if not quota_file.is_file() or not _safe_owner(quota_file):
+        raise RunError(EXIT_NO_POOL, "quota file must exist, be owned by you and not group/world-writable")
+    return load_quota_config(quota_file)
+
+
+def trusted_path_entries(path_value: str, worktree: Path) -> list[str]:
+    entries = []
+    for raw in path_value.split(os.pathsep):
+        if not raw or not os.path.isabs(raw):
+            continue
+        entry = Path(raw)
+        try:
+            real = entry.resolve(strict=True)
+            if real.is_dir() and not _inside(entry, worktree) and not _inside(real, worktree) \
+                    and all(_safe_exec_dir(p) for p in (real, *real.parents)):
+                entries.append(str(real))
+        except (OSError, RuntimeError):
+            continue
+    return entries
+
+
+def _inside(path: Path, worktree: Path) -> bool:
+    return Path(os.path.normpath(path)).is_relative_to(worktree)
+
+
+def resolve_executable(name: str, trusted: list[str], worktree: Path) -> str:
+    """Absolute path of a launch executable, only from trusted locations (13.2)."""
+    if not os.path.isabs(name) and ("/" in name or name in (".", "..")):
+        raise RunError(EXIT_NO_POOL, "launch executable must be an absolute path or bare name")
+    candidates = [Path(name)] if os.path.isabs(name) else [Path(d) / name for d in trusted]
+    for candidate in candidates:
+        try:
+            real = candidate.resolve(strict=True)
+            if not _inside(candidate, worktree) and not _inside(real, worktree) \
+                    and real.is_file() and os.access(real, os.X_OK) \
+                    and all(_safe_exec_dir(p) for p in (real, *real.parents)):
+                return str(real)
+        except (OSError, RuntimeError):
+            continue
+    raise RunError(EXIT_NO_POOL, "no trusted launch executable")
+
+
+# ----------------------------------------------------------------------------- worktree
+
+
+def current_worktree(cwd: Path) -> tuple[Path, Path, str | None]:
+    """(top level, git dir, owner/name of origin) of the worktree containing ``cwd``."""
+    def git(*args: str) -> str:
+        # The worktree is not known yet. Do not run a git shim from the caller's PATH
+        # or let inherited Git overrides redirect discovery to a different repository.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env["PATH"] = os.defpath
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                              timeout=10, check=True, env=env).stdout.strip()
+    try:
+        top, git_dir = (Path(value).resolve() for value in
+                        git("rev-parse", "--show-toplevel", "--absolute-git-dir").rsplit("\n", 1))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RunError(EXIT_NO_POOL, "run must be started inside a git worktree") from None
+    try:
+        url = git("remote", "get-url", "origin")
+    except (OSError, subprocess.SubprocessError):
+        return top, git_dir, None
+    if "://" in url:
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            return top, git_dir, None
+    elif ":" in url and not url.startswith(("/", ".")):
+        path = url.split(":", 1)[1]
+    else:
+        path = url
+    parts = path.strip("/").removesuffix(".git").split("/")
+    repo = "/".join(parts[-2:]) if len(parts) >= 2 else ""
+    valid = REPOSITORY.fullmatch(repo) and not {".", ".."}.intersection(parts[-2:])
+    return top, git_dir, repo if valid else None
+
+
+class WorktreeLock:
+    def __init__(self, git_dir: Path, wait: bool):
+        self.path, self.wait, self.handle = git_dir / "corral-run.lock", wait, None
+
+    def __enter__(self):
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            self.handle = os.fdopen(fd, "rb")
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular lock file")
+            fcntl.flock(self.handle, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            if self.handle is not None:
+                self.handle.close()
+            raise RunError(EXIT_NO_POOL, "another corral run holds this worktree (use a separate worktree)") from None
+        except (OSError, KeyboardInterrupt) as exc:
+            if self.handle is not None:
+                self.handle.close()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise RunError(EXIT_NO_POOL, "could not lock the worktree") from None
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()
+
+
+# ----------------------------------------------------------------------------- launch
+
+
+def child_env(launch: LaunchConfig, worktree: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update({key: os.path.expanduser(value) for key, value in launch.env.items()})
+    for name in launch.strip_env:
+        if name not in launch.pass_env:
+            env.pop(name, None)
+    # An empty PATH denotes the current directory on POSIX. A non-directory
+    # disables helper lookups when every real entry has been rejected.
+    trusted = trusted_path_entries(env.get("PATH", ""), worktree)
+    env["PATH"] = os.pathsep.join(trusted) if trusted else os.devnull
+    return env
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout: float | None,
+            early: float) -> tuple[int, float, bytes]:
+    """Feed stdin and stream stderr without letting either pipe delay the deadline."""
+    pending = memoryview(data or b"")
+    captured = bytearray()
+    ended = None
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stderr, selectors.EVENT_READ)
+        if proc.stdin is not None:
+            os.set_blocking(proc.stdin.fileno(), False)
+            selector.register(proc.stdin, selectors.EVENT_WRITE)
+        while True:
+            code = proc.poll()
+            now = time.monotonic()
+            if code is not None:
+                if ended is None:
+                    ended = now
+                # A background descendant may still hold the pipe. Drain output already
+                # in flight without waiting indefinitely for a descendant's EOF.
+                if proc.stderr.closed or now >= ended + 0.2:
+                    break
+            elif timeout is not None and now - started >= timeout:
+                raise RunError(EXIT_TIMEOUT, "the task exceeded --timeout")
+            delay = 0.05
+            if ended is not None:
+                delay = 0
+            elif timeout is not None:
+                delay = min(delay, timeout - (now - started))
+            events = selector.select(delay) if selector.get_map() else []
+            if not events and ended is not None:
+                break
+            if not selector.get_map():
+                time.sleep(delay)
+            for key, event in events:
+                if event == selectors.EVENT_WRITE:
+                    try:
+                        pending = pending[os.write(key.fd, pending):]
+                    except BrokenPipeError:
+                        pending = pending[len(pending):]
+                    except BlockingIOError:
+                        continue
+                    if not pending:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                else:
+                    chunk = os.read(key.fd, 8192)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    if (ended or now) - started <= early:
+                        captured.extend(chunk)
+                    try:
+                        sys.stderr.buffer.write(chunk)
+                        sys.stderr.buffer.flush()
+                    except (OSError, AttributeError):
+                        pass  # Keep draining even if the caller closed stderr.
+    return code, ended - started, bytes(captured)
+
+
+def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
+                env: dict[str, str], timeout: float | None, lock_fd: int | None) -> tuple[int, float, bytes]:
+    """Run one attempt, returning its wait status, duration, and early stderr."""
+    argv = [executable, *launch.argv[1:]]
+    prompt_file = None
+    stdin_data: bytes | None = prompt.encode()
+    try:
+        try:
+            if "{prompt_file}" in argv:
+                handle, prompt_file = tempfile.mkstemp(prefix="corral-prompt-")
+                with os.fdopen(handle, "wb") as out:
+                    out.write(stdin_data)
+                argv = [prompt_file if item == "{prompt_file}" else item for item in argv]
+                stdin_data = None
+            elif "{prompt}" in argv:
+                argv = [prompt if item == "{prompt}" else item for item in argv]
+                stdin_data = None
+            started = time.monotonic()
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
+                                    # A live worker keeps the lock even if Corral dies.
+                                    pass_fds=() if lock_fd is None else (lock_fd,),
+                                    stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                                    stdout=None, stderr=subprocess.PIPE)
+        except (OSError, ValueError):
+            raise RunError(EXIT_SPAWN, "the launch command could not be started") from None
+        with proc:
+            try:
+                return _stream(proc, stdin_data, started, timeout,
+                               launch.early_exit_seconds if launch.refusal_patterns else 0)
+            except BaseException:
+                _kill_group(proc)
+                raise
+    finally:
+        if prompt_file:
+            Path(prompt_file).unlink(missing_ok=True)
+
+
+def early_refusal(launch: LaunchConfig, code: int, seconds: float, stderr: bytes) -> bool:
+    """A refusal before work began: quick non-zero exit with a refusal pattern on stderr."""
+    if code <= 0 or seconds > launch.early_exit_seconds:
+        return False
+    text = stderr.decode("utf-8", "replace")
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in launch.refusal_patterns)
+
+
+# ----------------------------------------------------------------------------- command
+
+
+def _status(pool: str, attempt: int, job_id: str, outcome: str) -> None:
+    print(f"corral: ran on {pool} (attempt {attempt}, job {job_id}), {outcome}", file=sys.stderr)
+
+
+def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str, str],
+              store: QuotaStore | None, prompt: str, top: Path, lock_fd: int | None, now_fn) -> int:
+    params = EngineParams.from_engine(config.engine)
+    aging = Aging.from_engine(config.engine)
+    context = resolve_context(config, request)
+    if context is not None:
+        safe_alias(context)
+    job_id = uuid.uuid4().hex[:12]
+    excluded: set[str] = set()
+
+    def pick(attempt: int, pin: str | None, *, write: bool) -> str | None:
+        now = now_fn()
+        obs = {pid: store.history(pid, limit=HISTORY_LIMIT) for pid in config.pools} if store else {}
+        refusals = {pid: store.refusals(pid) for pid in config.pools} if store else {}
+        base_states = all_states(config, obs, refusals, now, params, aging)
+        candidates = set(executables) - excluded
+
+        def targets(assignments, db):
+            cooldowns = {pid: store.cooldowns(pid, db=db) for pid in candidates} if store else {}
+            states = with_cooldowns(base_states, obs, cooldowns, now)
+            eligible = {pid for pid in candidates if not states[pid].blocked_until}
+            shares = routed_shares(assignments, eligible, params, context)
+            scope = Request(role=request.role, context=context, repo=request.repo, pin=pin)
+            return allocate(config, states, now, params, scope, shares, candidates=candidates).raw
+
+        if store is None:
+            return pick_pool(targets([], None), {})
+        return store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
+                             role=request.role, context=context, at=now, params=params, write=write)
+
+    for attempt in (1, 2):
+        pool_id = pick(attempt, request.pin, write=not args.dry_run)
+        if pool_id is None:
+            if attempt == 2:
+                return EXIT_REFUSED
+            raise RunError(EXIT_NO_POOL, "no launchable pool is available")
+        if args.dry_run:
+            print(f"corral: would run on {pool_id} ({effective_mode(config, request)} mode)",
+                  file=sys.stderr)
+            return 0
+        launch = config.pools[pool_id].launch
+        try:
+            code, seconds, stderr = launch_once(launch, executables[pool_id], prompt, top,
+                                                child_env(launch, top), args.timeout, lock_fd)
+        except RunError as exc:
+            store.set_reservation_status(job_id, attempt, "cancelled" if exc.code == EXIT_SPAWN
+                                         else "failed")
+            _status(pool_id, attempt, job_id, str(exc))
+            return exc.code
+        except KeyboardInterrupt:
+            store.set_reservation_status(job_id, attempt, "failed")
+            _status(pool_id, attempt, job_id, "interrupted")
+            return 130
+        except (OSError, ValueError):
+            store.set_reservation_status(job_id, attempt, "failed")
+            _status(pool_id, attempt, job_id, "could not finish reading the launch result")
+            return EXIT_SPAWN
+        if early_refusal(launch, code, seconds, stderr):
+            now = now_fn()
+            until = now + timedelta(minutes=launch.cooldown_minutes)
+            store.set_reservation_status(job_id, attempt, "refused", cooldown=(until, now))
+            excluded.add(pool_id)
+            if args.replay_safe and not request.pin and attempt == 1:
+                _status(pool_id, attempt, job_id, "quota refusal, retrying if another pool is available")
+                continue
+            next_pool = pick(attempt + 1, None, write=False)
+            _status(pool_id, attempt, job_id, f"quota refusal, not retried (next pick: {next_pool or 'none'})")
+            return EXIT_REFUSED
+        store.set_reservation_status(job_id, attempt, "completed" if code == 0 else "failed")
+        status = code if code >= 0 else 128 - code
+        _status(pool_id, attempt, job_id, f"exit {status}")
+        return status
+    return EXIT_REFUSED
+
+
+def run(args, db_path: Path, now_fn) -> int:
+    try:
+        config = load_trusted_config(trusted_config_path(args.config))
+        top, git_dir, repo = current_worktree(Path.cwd().resolve())
+        if repo is None:
+            raise RunError(EXIT_NO_POOL, "could not identify the current worktree's origin repository")
+        if args.repo and args.repo.casefold() != repo.casefold():
+            raise RunError(EXIT_NO_POOL, "--repo does not match the current worktree")
+        if args.prompt_file and args.prompt:
+            raise RunError(EXIT_NO_POOL, "give either --prompt-file or a positional prompt")
+        prompt = Path(args.prompt_file).read_bytes().decode() if args.prompt_file else " ".join(args.prompt)
+        if not prompt.strip():
+            raise RunError(EXIT_NO_POOL, "no prompt given")
+        QuotaStore.assignment_size(args.size)
+        if args.timeout is not None and not 0 < number(args.timeout):
+            raise RunError(EXIT_NO_POOL, "--timeout must be positive")
+        role = safe_alias(args.role) if args.role is not None else None
+        context = safe_alias(args.context) if args.context is not None else None
+        request = Request(role=role, context=context, repo=repo, pin=args.pin)
+        lock = nullcontext() if args.dry_run or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
+        # Do not reserve against stale state while waiting for another job in this worktree.
+        with lock as acquired:
+            trusted = trusted_path_entries(os.environ.get("PATH", ""), top)
+            executables = {}
+            for pid, pool in config.pools.items():
+                if pool.launch is None or not pool.repositories.permits(repo) \
+                        or preference(config, role, pid) <= 0:
+                    continue
+                try:
+                    executables[pid] = resolve_executable(pool.launch.argv[0], trusted, top)
+                except RunError:
+                    continue
+            if args.pin and args.pin not in executables:
+                raise RunError(EXIT_NO_POOL, "the pinned pool is not launchable or not allowed here")
+            if not executables:
+                raise RunError(EXIT_NO_POOL, "no launchable pool is allowed for this request")
+            store = None
+            if not args.dry_run or db_path.exists():
+                store = QuotaStore(Store(db_path, read_only=args.dry_run))
+            lock_fd = None if acquired is None else acquired.handle.fileno()
+            return _delegate(args, config, request, executables, store, prompt, top, lock_fd, now_fn)
+    except RunError as exc:
+        print(f"corral: {exc}", file=sys.stderr)
+        return exc.code
+    except QuotaError as exc:
+        print(f"corral: {exc}", file=sys.stderr)
+        return EXIT_NO_POOL
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        print("corral: could not read the prompt, configuration or local Store", file=sys.stderr)
+        return EXIT_NO_POOL
+    except KeyboardInterrupt:
+        print("corral: interrupted", file=sys.stderr)
+        return 130
+
+
+def add_run_parser(commands):
+    parser = commands.add_parser("run", help="Delegate one task to the pool the quota engine picks")
+    parser.add_argument("--role")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--repo", help="owner/name; must match the current worktree")
+    scope.add_argument("--context")
+    parser.add_argument("--pin", help="Run on this pool (must be launchable and allowed)")
+    parser.add_argument("--size", type=float, default=1.0, help="Relative job size (default 1)")
+    parser.add_argument("--timeout", type=float, help="Seconds before the task is stopped")
+    parser.add_argument("--replay-safe", action="store_true",
+                        help="The task may run twice: retry once on a quota refusal")
+    parser.add_argument("--dry-run", action="store_true", help="Show the pick; launch nothing")
+    parser.add_argument("--no-wait", action="store_true",
+                        help="Fail instead of waiting for another run in this worktree")
+    parser.add_argument("--shared-worktree", action="store_true",
+                        help="Read-only task: do not take the worktree lock")
+    parser.add_argument("--prompt-file")
+    parser.add_argument("prompt", nargs="*")
+    return parser
+
+
+__all__ = ["run", "add_run_parser", "EXIT_NO_POOL", "EXIT_SPAWN", "EXIT_REFUSED", "EXIT_TIMEOUT"]

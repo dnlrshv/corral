@@ -1,8 +1,8 @@
 # Quota-aware routing — design spec (draft 2)
 
 Status: design draft. [M1 quota collection and local snapshots](quota-collection.md) are
-implemented, and so are the M2 engine and [advice](quota-advice.md). The aggregator and
-dispatcher routing are still design only. Draft 2
+implemented, and so are the M2 engine, [advice](quota-advice.md) and the M3 aggregator.
+Dispatcher routing is still design only. Section 13 (pooled mode and delegation) is a draft. Draft 2
 replaces draft 1's greedy reset-order allocation with a damped pace controller, after two
 adversarial review rounds.
 
@@ -303,7 +303,7 @@ other hysteresis.
 | `corral quota record <pool> <constraint> <pct_used> --resets-at <t>` | Manual reading. |
 | `corral quota refusal <pool> --constraint <id> --until <t>` | Record a classified provider refusal. |
 | `corral quota snapshot [--json]` | Derived state. |
-| `corral quota advise [--role R] [--repo P \| --context C] [--format text\|json]` | Ranked advice. |
+| `corral quota advise [--role R] [--repo P] [--context C] [--format text\|json]` | Ranked advice. |
 | `corral quota serve` | Aggregator. |
 | `corral quota check` | Validate config and probe collectors (no model calls). |
 
@@ -505,3 +505,203 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
    collector host scoped to its pools and a separate read token. This lives in the personal
    overlay.
 5. **Secondary accounts** take a large share when much of them is about to expire unused (6.4).
+
+## 13. Pooled mode and delegation (draft, owner request 2026-12-06)
+
+The design so far keeps accounts separate per context: an account is borrowed only for
+capacity its home work will not use (6.4). Some users want the opposite: one orchestrating
+agent, any repository, with every subscription treated as one pool of capacity. Pooled mode is
+an **alternative** to that behaviour, chosen in configuration. The separated behaviour stays
+the default, and nothing in sections 1–12 changes for users who do not opt in.
+
+### 13.1 Mode
+
+```yaml
+mode: pooled                 # separated (default) | pooled
+contexts:
+  repositories: {example-org/app: ctx-2}
+  mode_by_repository:        # optional exceptions to the global mode
+    example-org/app: separated
+```
+
+- In `pooled` mode every account is home for every request. There is no borrowing, and 6.4
+  does not apply. The secondary-account surplus rule is skipped, and every pool is weighted as
+  in 6.3.
+- Everything else is unchanged:
+  - pace ratios, 5-hour availability, the reset bias and damping;
+  - refusals and provider-confirmed exhaustion;
+  - metered overflow, pins, and role preferences and eligibility.
+
+  Pooled mode removes the account boundary, not the quality boundary.
+- `mode_by_repository` overrides the global mode per repository. The request's repository is
+  resolved as in 6.5.
+- Advice output reports the effective `mode`.
+
+### 13.2 Launch commands
+
+Each pool may declare how to delegate one task to it. Launch definitions are executable
+configuration, so they are trusted only from the user's own configuration (13.6):
+
+```yaml
+pools:
+  pool-a2:
+    launch:
+      argv: [claude, -p]                          # the prompt goes to stdin by default
+      env: {CLAUDE_CONFIG_DIR: "~/.vendor-a-2"}   # select the second account's login
+      refusal_patterns: ["usage limit reached"]
+  pool-b:
+    launch:
+      argv: [codex, exec, "-"]
+      refusal_patterns: ["hit your usage limit"]
+```
+
+- `argv` is executed directly (no shell). `argv[0]` must be an absolute path, or a bare name
+  resolved only through **trusted** `PATH` entries. A trusted entry is absolute and not inside
+  the current worktree. It is owned by the user or root and never world-writable; it may be
+  group-writable only when the user owns it, as with a Homebrew prefix. The resolved file is
+  checked after resolving symlinks, and it and every directory above it must meet the same
+  rule. `run` refuses otherwise.
+- The child's `PATH` is the caller's `PATH` filtered to trusted entries, so a trusted launcher
+  cannot pick up an interpreter or helper from the worktree. `env` may set `PATH` explicitly,
+  and the same trust filter applies to it.
+- **Repository authorization.** `repositories: {allow: [...], deny: [...]}` (owner/name
+  patterns with `*`, matched without regard to case) restricts which repositories a pool may receive work for, for example
+  "never send `example-org/*` to a given pool". It applies in both modes, before ranking and to
+  pins. Without it, a pool may take work for any repository in pooled mode, and for its home
+  contexts (or by borrowing) in separated mode.
+- **Prompt delivery** defaults to stdin. `{prompt_file}` substitutes a private `0600`
+  temporary file, removed afterwards; it must be a whole argument. A `{prompt}` argument is
+  refused unless the pool sets `prompt_in_argv: true`, because arguments are visible in process
+  lists.
+- **Environment.** The child inherits the caller's environment, since delegation acts as the
+  user. `env` sets variables, with `~` expanded. Credential variables that would override the
+  selected login are removed unless listed in `pass_env`:
+  - `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`;
+  - `OPENAI_API_KEY`, `CODEX_API_KEY`;
+  - `GEMINI_API_KEY`, `GOOGLE_API_KEY`;
+  - `DASHSCOPE_API_KEY`;
+  - any extra names in `strip_env`.
+
+  No credential value is ever written to configuration, the Store or output.
+- **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
+  templates or environment.
+
+### 13.3 `corral quota run`
+
+```
+corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
+                 [--timeout DURATION] [--replay-safe] [--dry-run]
+                 (--prompt-file F | -- PROMPT...)
+```
+
+1. **Scope.** The repository is `--repo`, or else the current worktree's `origin` remote. If
+   the current directory is not inside a git worktree whose identity can be established, `run`
+   refuses (exit `75`), even with an explicit `--repo` that cannot be verified against origin. The
+   effective mode comes from that repository (13.1). `--context` sets the context but can never
+   override a repository's mode exception. If `--repo` names a different repository from the
+   current worktree, `run` refuses.
+2. **Eligibility first.** Only pools with a trusted `launch` command, allowed for the role
+   (`role_preferences` above 0) and authorized for the repository (13.2), enter `allocate`. A `--pin` must name a pool in that same
+   candidate set; otherwise `run` refuses (exit `75`) rather than bypassing a role exclusion. So
+   targets are computed over runnable pools. An unlaunchable pool can neither take share nor
+   suppress metered overflow. Dispatch uses raw targets; holding (7.3) affects only the display
+   form of `advise`.
+3. **Atomic pick and reserve.** In one Store transaction, `run`:
+   - reads recent reservations for the same role and context (24-active-hour memory, 6.3);
+   - picks the pool with the largest `target − reserved share`;
+   - writes a reservation `{job_id, pool, size, role, context, at}`.
+
+   Concurrent `run` calls on one host therefore spread work, because they share the local
+   Store. Cross-host coordination is out of scope for v1, but each host's reservations can later
+   be pushed to the aggregator. `--dry-run` computes the pick, writes nothing and launches
+   nothing.
+4. **Worktree lock and launch.** A worker may edit files, so `run` takes an exclusive lock on
+   the current worktree (a lock file in its git directory) before reserving and holds it for the
+   job's duration. Concurrent
+   `run` calls in the same worktree wait, or fail with `--no-wait`. To run workers in parallel,
+   give each its own worktree. `--shared-worktree` skips the lock for read-only tasks. The
+   child runs in the worktree with stdout and stderr streamed through. `--timeout` kills the
+   process group (default: none).
+5. **Exit codes.**
+   - Success, or the task's own failure: the child's exit status.
+   - `run`'s own failures use reserved codes: `75` no launchable pool, `76` launch failed to
+     spawn, `77` every attempted pool refused, `78` timeout.
+   - On exit, `run` prints one status line to stderr: pool, attempt, `job_id`, outcome.
+   - A reservation is marked `completed`, `failed`, `cancelled` (spawn failure, which does not
+     count towards shares) or `refused`.
+6. **Refusal and retry.**
+   - **Early refusal:** a non-zero exit within `early_exit_seconds` (default 30) whose stderr
+     matches one of the pool's `refusal_patterns`. Only that counts as a refusal before work
+     began. stdout is never matched, because model output can contain any text.
+   - On an early refusal, `run` writes a **pool-local cooldown**, a new record kind that blocks
+     only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
+     engine treats it like a refusal for that pool alone; the next collection supplies the
+     authoritative state. No constraint-level refusal is guessed.
+   - **Retry only on request:** an early refusal is never retried automatically,
+     because a worker may already have changed files or called out before hitting its limit.
+     `run` exits `77`, records the cooldown, and prints the next pick, so the orchestrator
+     decides. With `--replay-safe` (the caller asserts the task can run twice), `run` retries
+     once on the next pick, with the same `job_id` and a new attempt number. A pin is never
+     switched. A later stderr match is an ordinary child failure, with no cooldown or retry.
+
+### 13.4 Orchestrator instructions
+
+The orchestrator's own account is whatever the session started on; its usage shows up in that
+pool's readings and the controller adjusts the other shares around it. The recommended setup is
+instructions, not tooling:
+
+> You orchestrate. Delegate substantial work with `corral quota run --role <role> -- "<task>"`
+> (or `--prompt-file`), and keep your own work to planning, review and integration. Re-check
+> `corral quota advise` when the advice expires. It already moves work towards pools that would
+> otherwise go unused and away from pools running out early. Use subagents whenever they help;
+> they draw on your own account, which the advice already accounts for.
+
+The hook (7.4) shows the advice as before, including the effective mode. Pooled mode does not
+depend on it.
+
+### 13.5 Data boundary
+
+In pooled mode an organization account may process personal repositories, and the reverse.
+This is the user's decision, and it is why pooled mode is opt-in, never inferred.
+
+### 13.6 Trusted configuration
+
+`run` reads launch definitions only from the user's configuration: the file given by `--config`,
+or `$XDG_CONFIG_HOME/corral/corral.yaml`. The ownership and writeability rule below applies both
+to that file and to the quota file it references (the one that supplies `launch`). A `corral.yaml` or quota file found by walking up
+from a repository (the default for other commands) never supplies `launch` blocks, so a cloned
+repository cannot make `run` execute its commands. That configuration file must be owned by the
+user and must not be group- or world-writable.
+
+### 13.7 Acceptance
+
+1. **Pooled vs separated.** The same readings as fixture 6. In pooled mode, the org pool's
+   share for a personal request equals its 6.3 weight and no pool is borrowing. In separated
+   mode the result is unchanged.
+2. **Per-repository exception.** Global pooled with `example-org/app: separated` gives
+   separated results for that repository, also when `--context` is given.
+3. **`run` follows targets among runnable pools.**
+   - With an unlaunchable pool, targets are computed over the launchable ones only.
+   - Ten sequential picks with reservations and targets 0.6 / 0.4 choose 6 / 4 (±1).
+     Repeated dry picks against unchanged history do not move the shares.
+   - Eight concurrent fake launches spread within ±1 of the targets.
+4. **Refusal handling.**
+   - An early stderr match writes a pool-local cooldown and exits `77` with the next pick, with
+     no retry. With `--replay-safe` it retries once with the same `job_id`.
+   - A match after `early_exit_seconds`, or one only in stdout, is returned unchanged with no
+     cooldown and no retry.
+   - A shared constraint's other pools stay unblocked.
+5. **Trust and exposure.**
+   - Launch blocks from a repository-discovered config are ignored.
+   - A group-writable user config is refused.
+   - `{prompt}` without `prompt_in_argv` is refused.
+   - An executable found only through a repository-relative or writable `PATH` entry is refused.
+   - A pin to a pool excluded for the role, or denied for the repository, is refused; a denied
+     pool never receives ordinary allocation either.
+   - The child's `PATH` contains no worktree or writable entries.
+   - Two `run` calls in one worktree serialise; with separate worktrees they run in parallel.
+   - Outside a git worktree, `run` refuses.
+   - Stripped credential variables are absent in the child.
+   - Advice output contains no argv or environment values.
+6. **Exit codes** `75`–`78` for `run`'s own failures; otherwise the child's status passes
+   through.

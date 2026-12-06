@@ -76,8 +76,11 @@ def digest(value):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, read_only=False):
         self.path = Path(path)
+        self.read_only = read_only
+        if read_only:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -108,9 +111,12 @@ class Store:
 
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        if self.read_only:
+            db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", timeout=30, uri=True)
+        else:
+            db = sqlite3.connect(self.path, timeout=30)
         try:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:

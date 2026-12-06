@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from sqlite3 import Connection
 
 from corral.execution.store import Store, canonical, digest
 from corral.quota.schema import QuotaError, iso, number, safe_alias, timestamp
@@ -14,6 +16,7 @@ OBSERVATION = "quota.observation.v1"
 REFUSAL = "quota.refusal.v1"
 POLL_STATE = "quota.poll-state.v1"
 ASSIGNMENT = "quota.assignment.v1"
+COOLDOWN = "quota.cooldown.v1"
 ADVICE = "quota.advice.v1"
 MAX_ASSIGNMENTS = 5000
 _POOL_RANGE = "kind=? AND key>? AND key<?"
@@ -31,6 +34,12 @@ def _bounds(kind: str, pool: str) -> tuple[str, str, str]:
 
 def _key(row: dict) -> str:
     return row["pool"] + "!" + timestamp(row["observed_at"]).isoformat(timespec="microseconds")
+
+
+def pick_pool(targets: dict[str, float], shares: dict[str, float]) -> str | None:
+    return min((pid for pid in targets if targets[pid] > 0),
+               key=lambda pid: (shares.get(pid, 0.0) - targets[pid], -targets[pid], pid),
+               default=None)
 
 
 class QuotaStore:
@@ -73,12 +82,14 @@ class QuotaStore:
         """Refusal records newest first, including expired evidence."""
         return self._history(REFUSAL, pool, None)
 
-    def _history(self, kind: str, pool: str, limit: int | None) -> list[dict]:
-        with self.store.transaction() as db:
-            rows = db.execute(
-                f"SELECT value FROM records WHERE {_POOL_RANGE} ORDER BY key DESC LIMIT ?",
-                (*_bounds(kind, pool), -1 if limit is None else limit),
-            ).fetchall()
+    def _history(self, kind: str, pool: str, limit: int | None, *, db=None) -> list[dict]:
+        if db is None:
+            with self.store.transaction() as db:
+                return self._history(kind, pool, limit, db=db)
+        rows = db.execute(
+            f"SELECT value FROM records WHERE {_POOL_RANGE} ORDER BY key DESC LIMIT ?",
+            (*_bounds(kind, pool), -1 if limit is None else limit),
+        ).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def latest_per_pool(self) -> dict[str, dict]:
@@ -92,24 +103,81 @@ class QuotaStore:
             ).fetchall()
         return {row["pool"]: row for (raw,) in rows if (row := json.loads(raw))}
 
-    def append_assignment(self, pool: str, size: float, at: datetime, *,
-                          role: str | None = None, context: str | None = None) -> None:
-        """Record routed work (estimated job size) for the controller's base shares."""
+    @staticmethod
+    def assignment_size(size: float) -> float:
         size = number(size)
         if not 0 < size <= 1_000_000:
             raise QuotaError("assignment size must be within (0, 1e6]")
+        return size
+
+    def append_assignment(self, pool: str, size: float, at: datetime, *,
+                          role: str | None = None, context: str | None = None) -> None:
+        """Record routed work (estimated job size) for the controller's base shares."""
+        size = self.assignment_size(size)
         row = {"pool": safe_alias(pool), "size": size, "at": iso(at),
                "role": safe_alias(role) if role else None,
                "context": safe_alias(context) if context else None}
         self.store.put_once(ASSIGNMENT, iso(at) + "!" + uuid.uuid4().hex, row)
 
+    def append_cooldown(self, pool: str, until: datetime, at: datetime, *, db=None) -> None:
+        """A pool-local block after a classified refusal (13.3); never a shared constraint."""
+        row = {"pool": safe_alias(pool), "observed_at": iso(at), "until": iso(until)}
+        self.store.put_once(COOLDOWN, safe_alias(pool) + "!" + iso(at) + "!" + uuid.uuid4().hex, row, db=db)
+
+    def cooldowns(self, pool: str, *, db=None) -> list[dict]:
+        return self._history(COOLDOWN, pool, None, db=db)
+
+    def reserve(self, targets: dict[str, float] | Callable[[list[dict], Connection], dict[str, float]],
+                *, job_id: str, attempt: int, size: float,
+                role: str | None, context: str | None, at: datetime, params,
+                write: bool = True) -> str | None:
+        """Atomically pick the pool with the largest target deficit and reserve it (13.3).
+
+        Runs in one IMMEDIATE transaction, so concurrent callers on this host see each other's
+        reservations. With ``write=False`` it only computes the pick (``--dry-run``)."""
+        from corral.quota.engine import routed_shares
+
+        size = self.assignment_size(size)
+        with self.store.transaction() as db:
+            if callable(targets):
+                targets = targets(self._assignments(db), db)
+            scoped = [json.loads(raw) for (raw,) in db.execute(
+                """SELECT value FROM records WHERE kind=?
+                   AND json_extract(value,'$.job_id') IS NOT NULL
+                   AND json_extract(value,'$.role') IS ? AND json_extract(value,'$.context') IS ?
+                   AND json_extract(value,'$.status') != 'cancelled'
+                   ORDER BY key DESC LIMIT ?""",
+                (ASSIGNMENT, role, context, MAX_ASSIGNMENTS))]
+            shares = routed_shares(scoped, targets, params)
+            pool = pick_pool(targets, shares)
+            if write and pool is not None:
+                row = {"pool": pool, "size": size, "at": iso(at), "role": role,
+                       "context": context, "job_id": job_id, "attempt": attempt, "status": "running"}
+                db.execute("INSERT INTO records VALUES(?,?,?)",
+                           (ASSIGNMENT, f"{iso(at)}!{job_id}!{attempt}", canonical(row)))
+        return pool
+
+    def set_reservation_status(self, job_id: str, attempt: int, status: str,
+                               *, cooldown: tuple[datetime, datetime] | None = None) -> None:
+        with self.store.transaction() as db:
+            for key, raw in db.execute("SELECT key, value FROM records WHERE kind=? AND key LIKE ?",
+                                       (ASSIGNMENT, f"%!{job_id}!{attempt}")).fetchall():
+                row = json.loads(raw)
+                row["status"] = status
+                db.execute("UPDATE records SET value=? WHERE kind=? AND key=?",
+                           (canonical(row), ASSIGNMENT, key))
+                if cooldown is not None:
+                    self.append_cooldown(row["pool"], *cooldown, db=db)
+
     def assignments(self) -> list[dict]:
         """The newest assignments, oldest first."""
         with self.store.transaction() as db:
-            rows = db.execute(
-                "SELECT value FROM records WHERE kind=? ORDER BY key DESC LIMIT ?",
-                (ASSIGNMENT, MAX_ASSIGNMENTS),
-            ).fetchall()
+            return self._assignments(db)
+
+    @staticmethod
+    def _assignments(db) -> list[dict]:
+        rows = db.execute("SELECT value FROM records WHERE kind=? ORDER BY key DESC LIMIT ?",
+                          (ASSIGNMENT, MAX_ASSIGNMENTS)).fetchall()
         return [json.loads(row[0]) for row in reversed(rows)]
 
     def save_advice(self, scope: str, as_of: datetime, targets: dict[str, float], *,

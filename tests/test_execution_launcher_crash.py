@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -187,10 +188,12 @@ def _killed_mid_dispatch(controller, repo, tmp_path, stage):
                                   "hosts": controller.hosts, "default_host": "fixture"}))
     task = controller.submit("owner", "killed-" + stage, spec(repo))
     gate = tmp_path / ("gate-" + stage)
+    source = str(Path(__file__).resolve().parents[1])
     process = subprocess.Popen([sys.executable, str(launcher), str(config), task, str(gate), stage],
-                               stdin=subprocess.DEVNULL)
+                               stdin=subprocess.DEVNULL, env={**os.environ, "PYTHONPATH": source})
     try:
-        _wait(gate.exists, "the dispatcher reached " + stage)
+        _wait(lambda: gate.exists() or process.poll() is not None, "the dispatcher reached " + stage)
+        assert gate.exists(), f"dispatcher exited before {stage}: {process.returncode}"
         state = controller.store.get("state", task)
         assert state["status"] == "dispatching"
         assert state["dispatcher_identity"]["pid"] == process.pid

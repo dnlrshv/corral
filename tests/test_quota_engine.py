@@ -979,14 +979,14 @@ def test_cli_no_record_never_persists(tmp_path, capsys, monkeypatch):
     assert corral_main([*base, "record", "a", "a:weekly", "50", "--resets-at", week]) == 0
     assert corral_main([*base, "advise", "--format", "json"]) == 0
     store = QuotaStore(Store(tmp_path / "s" / "controller.sqlite"))
-    saved = store.last_advice("-|personal")
+    saved = store.last_advice("-|personal|separated")
     clock["now"] = NOW + timedelta(minutes=1)
     soon = (NOW + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert corral_main([*base, "record", "b", "b:5h", "100", "--resets-at", soon]) == 0
     capsys.readouterr()
     assert corral_main([*base, "advise", "--format", "json", "--no-record"]) == 0
     assert json.loads(capsys.readouterr().out)["expires_at"].startswith(soon[:16])
-    assert store.last_advice("-|personal") == saved
+    assert store.last_advice("-|personal|separated") == saved
 
 
 # ----------------------------------------------------------------- review round 5

@@ -52,6 +52,45 @@ class CollectorConfig:
     timeout: float
 
 
+MODES = ("separated", "pooled")
+DEFAULT_STRIP_ENV = (
+    "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "DASHSCOPE_API_KEY",
+)
+_PROMPT = "{prompt}"
+_PROMPT_FILE = "{prompt_file}"
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+@dataclass(frozen=True)
+class LaunchConfig:
+    """How to delegate one task to a pool (13.2). Trusted only from user configuration."""
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    refusal_patterns: tuple[str, ...]
+    prompt_in_argv: bool = False
+    pass_env: tuple[str, ...] = ()
+    strip_env: tuple[str, ...] = DEFAULT_STRIP_ENV
+    early_exit_seconds: float = 30.0
+    cooldown_minutes: float = 15.0
+
+
+@dataclass(frozen=True)
+class RepositoryPolicy:
+    allow: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+
+    def permits(self, repo: str | None) -> bool:
+        from fnmatch import fnmatchcase
+
+        if repo is None:
+            return not (self.allow or self.deny)
+        repo = repo.casefold()
+        if any(fnmatchcase(repo, pattern.casefold()) for pattern in self.deny):
+            return False
+        return not self.allow or any(fnmatchcase(repo, pattern.casefold()) for pattern in self.allow)
+
+
 @dataclass(frozen=True)
 class Pool:
     id: str
@@ -62,6 +101,8 @@ class Pool:
     collector: CollectorConfig
     monthly_spend_target_usd: float | None = None
     prior_weight: float | None = None
+    launch: LaunchConfig | None = None
+    repositories: RepositoryPolicy = field(default_factory=RepositoryPolicy)
 
 
 @dataclass(frozen=True)
@@ -91,6 +132,8 @@ class QuotaConfig:
     engine: Any = None
     role_preferences: Any = None
     aggregator: AggregatorConfig = field(default_factory=AggregatorConfig)
+    mode: str = "separated"
+    mode_by_repository: dict[str, str] = field(default_factory=dict)
 
 
 def _mapping(value: Any) -> dict:
@@ -216,6 +259,7 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
 def _parse(raw: Any, root: Path) -> QuotaConfig:
     data = fields(raw, {"schema_version", "accounts", "pools"}, {
         "default_context", "contexts", "constraints", "engine", "role_preferences", "aggregator",
+        "mode",
     })
     if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
         raise QuotaError("unsupported quota config schema version")
@@ -223,7 +267,16 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
         safe_alias(key): _aliases(fields(row, {"home_contexts"})["home_contexts"])
         for key, row in _mapping(data["accounts"]).items()
     }
-    contexts = fields(data.get("contexts", {}), set(), {"repositories"})
+    contexts = fields(data.get("contexts", {}), set(), {"repositories", "mode_by_repository"})
+    mode = data.get("mode", "separated")
+    if mode not in MODES:
+        raise QuotaError("mode must be separated or pooled")
+    mode_by_repository = {}
+    for repo, value in _mapping(contexts.get("mode_by_repository", {})).items():
+        repo = safe_alias(repo).casefold()
+        if not REPOSITORY.fullmatch(repo) or value not in MODES or repo in mode_by_repository:
+            raise QuotaError("mode_by_repository needs owner/name keys and separated|pooled values")
+        mode_by_repository[repo] = value
     repositories = {
         safe_alias(key): safe_alias(context)
         for key, context in _mapping(contexts.get("repositories", {})).items()
@@ -244,7 +297,8 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
         pool_id = safe_alias(key)
         entry = fields(
             row, {"account", "kind", "collector"},
-            {"profile_pools", "constraints", "monthly_spend_target_usd", "prior_weight"},
+            {"profile_pools", "constraints", "monthly_spend_target_usd", "prior_weight",
+             "launch", "repositories"},
         )
         account = safe_alias(entry["account"])
         if account not in accounts:
@@ -273,7 +327,10 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
             if profile in profile_pools:
                 raise QuotaError("profile pool maps to more than one quota pool")
             profile_pools[profile] = pool_id
-        pools[pool_id] = Pool(pool_id, account, kind, profiles, constraints, collector, spend, prior)
+        launch = _launch(entry["launch"]) if "launch" in entry else None
+        policy = _repository_policy(entry.get("repositories", {}))
+        pools[pool_id] = Pool(pool_id, account, kind, profiles, constraints, collector, spend, prior,
+                              launch, policy)
     names: dict[str, tuple] = {}
     for pool in pools.values():
         collector = pool.collector
@@ -287,7 +344,75 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     return QuotaConfig(
         accounts, pools, profile_pools, lengths, repositories, default_context,
         engine, preferences, _aggregator(data.get("aggregator", {}), pools),
+        mode, mode_by_repository,
     )
+
+
+def _env_names(value: Any, what: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or len(value) > MAX_ITEMS:
+        raise QuotaError(f"{what} must be a list of environment variable names")
+    names = tuple(_text(item) for item in value)
+    if not all(_ENV_NAME.fullmatch(name) for name in names):
+        raise QuotaError(f"invalid name in {what}")
+    return names
+
+
+def _launch(value: Any) -> LaunchConfig:
+    raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
+                                   "strip_env", "early_exit_seconds", "cooldown_minutes"})
+    argv = raw["argv"]
+    if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
+        raise QuotaError("launch argv must be a non-empty list")
+    argv = tuple(_text(item) for item in argv)
+    if argv[0] in (_PROMPT, _PROMPT_FILE):
+        raise QuotaError("a prompt placeholder cannot be the executable")
+    prompt_in_argv = raw.get("prompt_in_argv", False)
+    if type(prompt_in_argv) is not bool:
+        raise QuotaError("prompt_in_argv must be true or false")
+    for item in argv:
+        if (_PROMPT in item and item != _PROMPT) or (_PROMPT_FILE in item and item != _PROMPT_FILE):
+            raise QuotaError("prompt placeholders must be whole arguments")
+    if _PROMPT in argv and not prompt_in_argv:
+        raise QuotaError("{prompt} in argv requires prompt_in_argv: true")
+    if argv.count(_PROMPT) + argv.count(_PROMPT_FILE) > 1:
+        raise QuotaError("at most one prompt placeholder")
+    env = {}
+    for key, item in _mapping(raw.get("env", {})).items():
+        if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
+            raise QuotaError("invalid launch env name")
+        env[key] = _text(item)
+    patterns = raw.get("refusal_patterns", [])
+    if not isinstance(patterns, list) or len(patterns) > MAX_ITEMS:
+        raise QuotaError("refusal_patterns must be a list")
+    import re as _re
+
+    for pattern in patterns:
+        try:
+            _re.compile(_text(pattern), _re.IGNORECASE)
+        except _re.error:
+            raise QuotaError("invalid refusal pattern") from None
+    early = number(raw.get("early_exit_seconds", 30))
+    cooldown = number(raw.get("cooldown_minutes", 15))
+    if not 0 < early <= 3600 or not 0 < cooldown <= 24 * 60:
+        raise QuotaError("invalid launch timing")
+    strip = DEFAULT_STRIP_ENV + _env_names(raw.get("strip_env", []), "strip_env")
+    return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
+                        _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown)
+
+
+def _repository_policy(value: Any) -> RepositoryPolicy:
+    raw = fields(value, set(), {"allow", "deny"})
+
+    def patterns(key: str) -> tuple[str, ...]:
+        items = raw.get(key, [])
+        if not isinstance(items, list) or len(items) > MAX_ITEMS:
+            raise QuotaError("repository patterns must be a list")
+        result = tuple(_text(item) for item in items)
+        if any(not REPOSITORY.fullmatch(item.replace("*", "x")) for item in result):
+            raise QuotaError("repository patterns must look like owner/name")
+        return result
+
+    return RepositoryPolicy(patterns("allow"), patterns("deny"))
 
 
 def _preferences(value: Any, pools: dict) -> dict | None:

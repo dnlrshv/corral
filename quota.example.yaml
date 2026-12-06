@@ -55,3 +55,10 @@ role_preferences:
 #   read_token_env: EXAMPLE_QUOTA_READ_TOKEN
 #   writers:
 #     ws-a: {token_env: EXAMPLE_QUOTA_WS_A_TOKEN, pools: [pool-a, pool-c]}
+# Pooled mode and delegation (docs/quota-routing.md section 13). Launch commands are read only
+# from your own ~/.config/corral configuration, never from a repository.
+# mode: pooled
+# pools:
+#   pool-a:
+#     launch: {argv: [vendor-cli, -p], env: {VENDOR_CONFIG_DIR: "~/.vendor-a"},
+#              refusal_patterns: ["usage limit"]}

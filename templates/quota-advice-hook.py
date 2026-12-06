@@ -65,14 +65,14 @@ def _repo(cwd: str | None) -> str | None:
 
 def _bundle(extra: list[str], repo: str | None) -> dict:
     argv = ["corral", "quota", "advise", "--format", "bundle", *extra]
-    if repo and "--repo" not in argv and "--context" not in argv:
+    if repo and not any(arg == "--repo" or arg.startswith("--repo=") for arg in extra):
         argv += ["--repo", repo]
     out = subprocess.run(argv, capture_output=True, text=True, timeout=DEADLINE_S, check=True).stdout
     return json.loads(out)
 
 
 def _signature(advice: dict) -> list:
-    return [[(row["pool"], round(row["share"], 2)) for row in advice["ranking"]],
+    return [advice.get("mode"), [(row["pool"], round(row["share"], 2)) for row in advice["ranking"]],
             sorted((row["pool"], row["until"]) for row in advice["blocked"]), advice["warnings"]]
 
 

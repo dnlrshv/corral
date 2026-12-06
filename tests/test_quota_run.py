@@ -300,6 +300,30 @@ def test_late_or_stdout_refusals_are_plain_failures(env, monkeypatch):
     assert store(env).cooldowns("alpha") == []
 
 
+@pytest.mark.parametrize("source", ["banked", "expected"])
+def test_dry_run_uses_reset_plans_without_bypassing_cooldowns(env, capsys, source):
+    quota_store = store(env)
+    for pool, constraint in [("alpha", "a:weekly"), ("beta", "b:weekly")]:
+        for reading in linear(pool, constraint, 40, 1, 80, 10080):
+            quota_store.append_observation(reading)
+
+    def pick(pool):
+        assert run_cli(env, "--dry-run", "--", "task") == 0
+        assert f"would run on {pool} (pooled mode)" in capsys.readouterr().err
+
+    pick("alpha")  # Equal capacity and usage, so the pool ID breaks the tie.
+    earlier = NOW + timedelta(hours=20)
+    if source == "banked":
+        quota_store.bank_reset("beta", earlier, 1, NOW)
+    else:
+        quota_store.expect_reset("beta", earlier, NOW)
+    pick("beta")
+    quota_store.append_cooldown("beta", NOW + timedelta(minutes=15), NOW)
+    pick("alpha")
+    assert quota_store.assignments() == []
+    assert launches(env) == []
+
+
 def test_dry_run_launches_nothing(env, capsys):
     assert run_cli(env, "--dry-run", "--", "task") == 0
     assert not env["state"].exists()

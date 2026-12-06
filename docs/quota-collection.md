@@ -89,7 +89,10 @@ backfill older history.
 `POST /v1/quota/observations` accepts one observation or a batch of at most 64.
 Exact replays count as duplicates. New observations must strictly increase
 in `observed_at` within a pool. Batches report accepted and duplicate counts
-and indexed rejection codes. `POST /v1/quota/refusals` accepts a `pool`,
+and indexed rejection codes. Observations may include `reset_credits` as
+described in [quota-routing.md](quota-routing.md#14-reset-aware-planning).
+Manual reset plans are not pushed. Set them against the Store that serves advice.
+`POST /v1/quota/refusals` accepts a `pool`,
 `constraint`, and `until` and records the refusal in the same history as
 `corral quota refusal`. Both endpoints require a writer's bearer token, only
 accept JSON, and cap request bodies at 256 KiB.
@@ -137,6 +140,8 @@ Claude reuses its reading for five minutes. An HTTP 401/403 backs off for one
 hour and a 429 honors a bounded `Retry-After`. Codex falls back to its newest valid
 local reading from the tails of `rollout-*.jsonl` files when the live request
 fails. Cache hits and fallback readings preserve the actual observation time.
+Only the live Codex response reports reset credits. The collector preserves
+their available count and bounded expiry list, never credit metadata.
 The ledger skips cached repetitions and fallbacks older than what it already
 has. A new provider failure, if there is no usable fallback, is recorded as
 `unknown` with a diagnostic code. Provider error text is never stored.

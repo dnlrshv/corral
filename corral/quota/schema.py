@@ -14,6 +14,8 @@ from corral.redaction import check_outbound_safe
 SCHEMA_VERSION = 1
 MAX_OBSERVATION_BYTES = 16 * 1024
 MAX_ITEMS = 128
+MAX_RESET_EXPIRIES = 16
+MAX_RESET_COUNT = 2**31 - 1
 KINDS = {"subscription", "metered", "rate_limit_only"}
 CONFIDENCES = ("live", "cached", "estimated", "stale", "unknown")
 WINDOW_MINUTES = {"5h": 300, "daily": 1440, "weekly": 10080}
@@ -140,13 +142,28 @@ def validate_balance(value: Any) -> dict:
     return {"amount": number(row["amount"]), "currency": currency, "mtd_spend": spend}
 
 
+def reset_count(value: Any) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_RESET_COUNT:
+        raise QuotaError("invalid reset credit count")
+    return value
+
+
+def validate_reset_credits(value: Any) -> dict:
+    row = fields(value, {"available", "expires_at"})
+    count = reset_count(row["available"])
+    expires = row["expires_at"]
+    if not isinstance(expires, list) or not len(expires) <= min(count, MAX_RESET_EXPIRIES):
+        raise QuotaError("invalid reset credit expiries")
+    return {"available": count, "expires_at": [iso(at) for at in sorted(map(timestamp, expires))]}
+
+
 def validate_observation(value: Any, *, previous_observed_at: str | None = None) -> dict:
     """Validate and normalize a schema-v1 observation, without echoing input."""
     _bounded(value)
     row = fields(value, {
         "schema_version", "observed_at", "collector", "pool", "kind", "confidence",
         "diagnostic", "constraints", "balance",
-    })
+    }, {"reset_credits"})
     if type(row["schema_version"]) is not int or row["schema_version"] != SCHEMA_VERSION:
         raise QuotaError("unsupported quota schema version")
     observed_at = timestamp(row["observed_at"])
@@ -175,12 +192,15 @@ def validate_observation(value: Any, *, previous_observed_at: str | None = None)
         raise QuotaError("unknown observations cannot include readings")
     if confidence != "unknown" and not constraints and balance is None:
         raise QuotaError("observation has no readings")
-    return {
+    normalized = {
         "schema_version": SCHEMA_VERSION, "observed_at": iso(observed_at),
         "collector": safe_alias(row["collector"]), "pool": safe_alias(row["pool"]),
         "kind": kind, "confidence": confidence, "diagnostic": diagnostic,
         "constraints": constraints, "balance": balance,
     }
+    if "reset_credits" in row:
+        normalized["reset_credits"] = validate_reset_credits(row["reset_credits"])
+    return normalized
 
 
 def validate_refusal(value: Any) -> dict:

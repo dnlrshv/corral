@@ -28,21 +28,31 @@ def _span(hours: float) -> str:
 
 
 def why(state: PoolState, borrowing: bool, now: datetime) -> str:
+    horizons: dict[tuple, list[str]] = {}
+    for item in state.constraints:
+        if item.horizon_source != "scheduled":
+            horizons.setdefault((item.horizon_at, item.horizon_source), []).append(item.label)
+    notes = []
+    for (at, source), labels in horizons.items():
+        reason = "banked reset expiry" if source == "banked" else "expected reset"
+        notes.append(f"{', '.join(dict.fromkeys(labels))} planning horizon {iso(at)} ({reason})")
+    notes.extend(state.bank_nudges)
     if state.blocked_until:
-        return f"blocked until {iso(state.blocked_until)} (provider refusal)"
+        return "; ".join([f"blocked until {iso(state.blocked_until)} (provider refusal)", *notes])
     if not state.known:
-        return "no recent reading; treated as on pace"
+        return "; ".join(["no recent reading; treated as on pace", *notes])
     parts = []
     binding = state.binding
-    if binding is not None and binding.hours_to_reset is not None:
-        text = f"{binding.label} resets in {_span(binding.hours_to_reset)} with " \
-               f"{binding.remaining:.0f}% left"
+    if binding is not None and binding.hours_to_horizon is not None:
+        event = "resets" if binding.horizon_source == "scheduled" else "planning horizon"
+        text = f"{binding.label} {event} in {_span(binding.hours_to_horizon)} with {binding.remaining:.0f}% left"
         left = binding.projected_left_pct
         if binding.burn.rate is None:
             text += "; burn not yet known"
         elif binding.exhausts_at is not None:
-            early = binding.hours_to_reset - (binding.exhausts_at - now).total_seconds() / 3600
-            text += f"; on pace to run out ~{_span(max(early, 0))} before reset"
+            early = binding.hours_to_horizon - (binding.exhausts_at - now).total_seconds() / 3600
+            deadline = "reset" if binding.horizon_source == "scheduled" else "the planning horizon"
+            text += f"; on pace to run out ~{_span(max(early, 0))} before {deadline}"
         elif left is not None and left > 5:
             text += f"; on pace to leave ~{left:.0f}%"
         else:
@@ -51,19 +61,21 @@ def why(state: PoolState, borrowing: bool, now: datetime) -> str:
     elif state.pool.kind == "metered":
         parts.append("metered: used only for overflow or when pinned")
     for item in state.constraints:
-        if item.short and item.hours_to_reset is not None and state.a_5h < 0.5:
-            parts.append(f"{item.label} window nearly used (resets in {_span(item.hours_to_reset)})")
+        if item.short and item.hours_to_horizon is not None and state.a_5h < 0.5:
+            parts.append(f"{item.label} window nearly used")
+            if item.resets_at:
+                parts[-1] += f" (resets in {_span((item.resets_at - now).total_seconds() / 3600)})"
             break
-    text = "; ".join(parts) or "no constraint data"
+    text = "; ".join(parts + notes) or "no constraint data"
     return ("borrowed from another context: " + text) if borrowing else text
 
 
-def _expires(config: QuotaConfig, states: dict[str, PoolState], allocation: Allocation,
+def _expires(states: dict[str, PoolState], allocation: Allocation,
              now: datetime, aging: Aging) -> datetime:
     deadline = now + timedelta(seconds=aging.estimated)
     for pid in allocation.eligible:
         state = states[pid]
-        candidates = [item.resets_at for item in state.constraints if item.resets_at]
+        candidates = [item.horizon_at for item in state.constraints if item.horizon_at]
         if state.blocked_until:
             candidates.append(state.blocked_until)
         for moment in candidates:
@@ -87,31 +99,46 @@ def histories(store: Any, config: QuotaConfig) -> tuple[dict, dict, list]:
     return obs, {}, []
 
 
+def _states(store, config, obs, refusals, now, params, aging):
+    banked = store.banked_resets() if hasattr(store, "banked_resets") else {}
+    expected = store.expected_resets() if hasattr(store, "expected_resets") else {}
+    cooldowns = ({pid: store.cooldowns(pid) for pid in config.pools}
+                 if hasattr(store, "cooldowns") else {})
+    return all_states(config, obs, refusals, now, params, aging, cooldowns,
+                      banked=banked, expected=expected)
+
+
 def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None = None,
            context: str | None = None, repo: str | None = None, pin: str | None = None,
            previous: dict[str, float] | None = None, hold: dict | None = None) -> dict:
     """Ranked advice for one request. ``store`` is a QuotaStore or latest observations.
 
     ``previous`` is the last published target, for damping. ``hold`` is the last published
-    advice record (``targets``, ``blocked``, ``expires_at``): within one damping tick it is
+    advice record: within one damping tick it is
     republished unchanged, with its original deadline, unless it expired or the eligible or
-    blocked pools changed."""
+    blocked pools or non-scheduled horizons changed."""
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     obs, refusals, assignments = histories(store, config)
-    cooldowns = ({pid: store.cooldowns(pid) for pid in config.pools}
-                 if hasattr(store, "cooldowns") else {})
-    states = all_states(config, obs, refusals, now, params, aging, cooldowns)
+    states = _states(store, config, obs, refusals, now, params, aging)
     request = Request(role=role, context=context, repo=repo, pin=pin)
     shares = routed_shares(assignments, config.pools, params, resolve_context(config, request))
     allocation = allocate(config, states, now, params, request, shares, previous)
-    expires = _expires(config, states, allocation, now, aging)
+    expires = _expires(states, allocation, now, aging)
+    horizons = {
+        pid: {item.id: [iso(item.horizon_at), item.horizon_source]
+              for item in states[pid].constraints if item.horizon_source != "scheduled"}
+        for pid in allocation.eligible
+    }
+    horizons = {pid: values for pid, values in horizons.items() if values}
+
     def positive(targets: dict) -> set:
         return {pid for pid, value in targets.items() if value > 0}
 
     # Hold only while nothing material changed: same eligible, blocked and positive pools
     # (a pool whose fresh target fell to zero, or rose from it, invalidates the hold).
     held = bool(hold) and now < timestamp(hold["expires_at"]) \
+        and hold.get("planning_horizons", {}) == horizons \
         and set(hold["targets"]) == set(allocation.targets) \
         and positive(hold["targets"]) == positive(allocation.targets) \
         and sorted(hold.get("blocked", [])) == sorted(allocation.blocked)
@@ -139,6 +166,8 @@ def advise(store: Any, config: QuotaConfig, now: datetime, *, role: str | None =
         "targets": {pid: round(v, 6) for pid, v in allocation.targets.items()},
         "held": held,
     }
+    if horizons:
+        result["planning_horizons"] = horizons
     if pin and ranking:
         result["opportunity_cost"] = _pin_cost(config, states, now, params, request, shares)
     elif pin:
@@ -192,7 +221,7 @@ def derived(store: Any, config: QuotaConfig, now: datetime) -> dict[str, dict]:
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     obs, refusals, _ = histories(store, config)
-    states = all_states(config, obs, refusals, now, params, aging)
+    states = _states(store, config, obs, refusals, now, params, aging)
     return {pid: state.to_json() for pid, state in states.items()}
 
 

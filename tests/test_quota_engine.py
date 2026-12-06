@@ -10,14 +10,16 @@ from pathlib import Path
 import pytest
 
 from corral.cli import main as corral_main
+from corral.execution.store import Store
 from corral.quota.advice import advise, render_text
-from corral.quota.aging import Aging
+from corral.quota.aging import Aging, snapshot
 from corral.quota.config import load_quota_config
 from corral.quota.engine import (
     EngineParams, Request, all_states, allocate, estimate_burn, routed_shares,
     soft_clip,
 )
 from corral.quota.schema import iso
+from corral.quota.store import QuotaStore
 
 NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
 CLIP = 10.0
@@ -79,6 +81,166 @@ def states_for(config, histories, refusals=None, now=NOW):
 def shares_from(**sizes: float) -> list[dict]:
     return [{"pool": pool, "size": size, "at": iso(NOW - timedelta(minutes=1))}
             for pool, size in sizes.items()]
+
+
+def test_banked_plans_are_pool_local_and_do_not_change_provider_blocks(tmp_path):
+    config = write_config(tmp_path, {
+        "p": {"account": "a", "constraints": ["a:weekly", "a:5h"]},
+        "alias": {"account": "a", "constraints": ["a:weekly"]},
+    })
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    reset = NOW + timedelta(hours=60)
+    earlier = NOW + timedelta(hours=3)
+    short = NOW + timedelta(hours=4)
+    latest = {
+        **obs("p", NOW, [("a:weekly", 80, reset, 10080), ("a:5h", 10, short, 300)]),
+        "reset_credits": {"available": 2, "expires_at": [
+            iso(NOW - timedelta(hours=1)), iso(NOW + timedelta(hours=8)),
+        ]},
+    }
+    for row in linear("p", "a:weekly", 80, 1, 60, 10080)[:-1] + [latest]:
+        store.append_observation(row)
+    store.append_observation(dict(latest, pool="alias", reset_credits={"available": 0, "expires_at": []}))
+    store.bank_reset("p", earlier, 2, NOW)
+    store.bank_reset("p", NOW + timedelta(hours=72), 1, NOW)
+    store.expect_reset("p", NOW + timedelta(hours=6), NOW)
+
+    def by_pool():
+        return {row["pool"]: row["derived"] for row in snapshot(config, store, NOW)["pools"]}
+
+    pools = by_pool()
+    long, five = pools["p"]["constraints"]
+    for item, scheduled in [(long, reset), (five, short)]:
+        assert (item["horizon_at"], item["horizon_source"]) == (iso(earlier), "banked")
+        assert item["resets_at"] == iso(scheduled)
+    assert long["pace_ratio"] == pytest.approx(20 / 3, abs=0.0001)
+    assert long["need_pct_per_h"] == pytest.approx(20 / 3, abs=0.0001)
+    assert long["projected_left_at_reset_pct"] == 17
+    assert long["exhausts_at"] is None
+    alias, = pools["alias"]["constraints"]
+    assert (alias["horizon_at"], alias["horizon_source"]) == (iso(reset), "scheduled")
+    assert alias["exhausts_at"] == iso(NOW + timedelta(hours=20))
+
+    store.clear_reset("p", banked=True)
+    store.clear_reset("p", banked=False)
+    long, five = by_pool()["p"]["constraints"]
+    assert (long["horizon_at"], long["horizon_source"]) == (iso(NOW + timedelta(hours=8)), "banked")
+    assert (five["horizon_at"], five["horizon_source"]) == (iso(short), "scheduled")
+    store.append_refusal({"schema_version": 1, "pool": "p", "constraint": "a:weekly",
+                          "observed_at": iso(NOW), "until": iso(reset)})
+    blocked = {row["pool"]: row for row in advise(store, config, NOW)["blocked"]}
+    assert blocked["p"]["until"] == blocked["alias"]["until"] == iso(reset)
+    assert "banked reset expiry" in blocked["p"]["why"]
+
+
+def test_late_bank_does_not_shorten_horizon_or_reuse_prior_report(tmp_path):
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": ["a:weekly"]}})
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    reset = NOW + timedelta(hours=30)
+    row = obs("p", NOW - timedelta(minutes=1), [("a:weekly", 40, reset, 10080)])
+    store.append_observation(dict(row, reset_credits={
+        "available": 1, "expires_at": [iso(NOW + timedelta(hours=1))],
+    }))
+    store.append_observation(dict(row, observed_at=iso(NOW)))
+    store.bank_reset("p", NOW + timedelta(hours=31), 1, NOW)
+    item, = snapshot(config, store, NOW)["pools"][0]["derived"]["constraints"]
+    assert (item["horizon_at"], item["horizon_source"]) == (iso(reset), "scheduled")
+
+
+def test_expected_reset_shortens_horizon_and_moves_work_to_underused_pool(tmp_path):
+    config = write_config(tmp_path, {
+        p: {"account": p, "constraints": [f"{p}:weekly"]} for p in ("a", "b")
+    })
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    for pool in config.pools:
+        for row in linear(pool, f"{pool}:weekly", 40, 1, 80, 10080):
+            store.append_observation(row)
+    baseline = advise(store, config, NOW)
+    assert baseline["targets"] == {"a": 0.5, "b": 0.5}
+    expected = NOW + timedelta(hours=20)
+    store.expect_reset("a", expected, NOW)
+    result = advise(store, config, NOW, hold=baseline)
+    assert result["held"] is False
+    # m_a = 60 / 20 = 3, m_b = 60 / 80 = 0.75. Equal base shares and no abundance bias.
+    assert result["targets"]["a"] == pytest.approx(m_(3) / (m_(3) + m_(0.75)), abs=1e-6)
+    assert "expected reset" in result["ranking"][0]["why"]
+    item, = snapshot(config, store, NOW)["pools"][0]["derived"]["constraints"]
+    assert (item["horizon_at"], item["horizon_source"]) == (iso(expected), "expected")
+    assert item["projected_left_at_reset_pct"] == 40
+    assert item["exhausts_at"] is None
+
+
+@pytest.mark.parametrize("evidence", ["expired", "new epoch", "usage drop", "no reset stamp"])
+def test_expected_reset_is_ignored_after_time_or_observed_reset(tmp_path, evidence):
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": ["a:weekly"]}})
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    cid = "a:weekly"
+    reset = NOW + timedelta(hours=40)
+    old = obs("p", NOW, [(cid, 40, reset, 10080)])
+    if evidence == "no reset stamp":
+        old["constraints"][0]["resets_at"] = None
+    store.append_observation(old)
+    expected = NOW + timedelta(hours=2)
+    store.expect_reset("p", expected, NOW)
+    assert snapshot(config, store, NOW)["pools"][0]["derived"]["constraints"][0]["horizon_source"] == "expected"
+    now = expected if evidence == "expired" else NOW + timedelta(minutes=5)
+    if evidence != "expired":
+        if evidence == "new epoch":
+            reset += timedelta(hours=168)
+        row = obs("p", now, [(cid, 42 if evidence == "new epoch" else 2, reset, 10080)])
+        if evidence == "no reset stamp":
+            row["constraints"][0]["resets_at"] = None
+        store.append_observation(row)
+        store.append_observation(obs("p", now + timedelta(minutes=1), [(cid, 43, reset, 10080)]))
+        now += timedelta(minutes=1)
+    item, = snapshot(config, store, now)["pools"][0]["derived"]["constraints"]
+    assert (item["horizon_at"], item["horizon_source"]) == (iso(reset), "scheduled")
+
+
+@pytest.mark.parametrize(("window", "config_window", "source"), [
+    (300, None, "expected"),
+    (360, None, "expected"),
+    (361, None, "scheduled"),
+    (None, None, "expected"),
+    (None, 10080, "scheduled"),
+])
+def test_only_a_known_long_window_can_fulfill_an_expectation(tmp_path, window, config_window, source):
+    cid = "x:monthly" if config_window else "a:other"
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": ["a:weekly", cid]}})
+    if config_window:
+        path = tmp_path / "quota.yaml"
+        path.write_text(path.read_text().replace("43200", str(config_window)))
+        config = load_quota_config(path)
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    weekly_reset = NOW + timedelta(days=3)
+    rollover = NOW + timedelta(minutes=1)
+    expected = NOW + timedelta(hours=2)
+    store.append_observation(obs("p", NOW, [
+        ("a:weekly", 40, weekly_reset, 10080), (cid, 90, rollover, window),
+    ]))
+    store.expect_reset("p", expected, NOW)
+    store.append_observation(obs("p", rollover, [
+        ("a:weekly", 41, weekly_reset, 10080),
+        (cid, 1, rollover + timedelta(minutes=window or config_window or 300), window),
+    ]))
+    constraints = snapshot(config, store, rollover)["pools"][0]["derived"]["constraints"]
+    weekly = next(item for item in constraints if item["id"] == "a:weekly")
+    assert weekly["horizon_source"] == source
+    assert weekly["horizon_at"] == iso(expected if source == "expected" else weekly_reset)
+
+
+@pytest.mark.parametrize(("hours", "used", "expiring", "redeem"), [
+    (24, 89, True, False), (24.1, 90, False, True), (8, 90, True, True),
+    (0, 95, False, False),
+])
+def test_bank_nudges_appear_in_why_and_warnings(tmp_path, hours, used, expiring, redeem):
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": ["a:weekly"]}})
+    rows = linear("p", "a:weekly", used, 0.2, 48, 10080)
+    rows[-1]["reset_credits"] = {"available": 1, "expires_at": [iso(NOW + timedelta(hours=hours))]}
+    result = advise(rows, config, NOW)
+    for text in (" ".join(result["warnings"]), result["ranking"][0]["why"]):
+        assert (f"banked reset expires in {hours:.1f}h: use the remaining {100 - used}%" in text) == expiring
+        assert (f"{used}% used and a banked reset is available: redeem it now" in text) == redeem
 
 
 # ----------------------------------------------------------------- spec section 11

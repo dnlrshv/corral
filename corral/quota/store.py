@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Collection
 from datetime import datetime, timedelta
 
 from corral.execution.store import Store, canonical, digest
@@ -22,16 +21,6 @@ _POOL_RANGE = "kind=? AND key>? AND key<?"
 
 class NonMonotonicObservation(QuotaError):
     """A different observation would violate the append order for this pool."""
-
-
-class SnapshotRecords(list[dict]):
-    """Raw records with read-only history access for Store-oriented advice adapters."""
-
-    def history(self, pool: str, *, limit: int | None = None) -> list[dict]:
-        return [row for row in reversed(self) if row["pool"] == pool and "constraints" in row][:limit]
-
-    def refusals(self, pool: str) -> list[dict]:
-        return [row for row in reversed(self) if row["pool"] == pool and "constraint" in row]
 
 
 def _bounds(kind: str, pool: str) -> tuple[str, str, str]:
@@ -146,16 +135,6 @@ class QuotaStore:
                 (OBSERVATION, OBSERVATION),
             ).fetchall()
         return [json.loads(raw) for (raw,) in rows]
-
-    def snapshot_records(self, pools: Collection[str]) -> SnapshotRecords:
-        """Return raw schema-v1 observations and refusals, oldest first, for advice."""
-        with self.store.transaction() as db:
-            rows = db.execute(
-                "SELECT value FROM records WHERE kind IN (?,?) ORDER BY kind, key",
-                (OBSERVATION, REFUSAL),
-            ).fetchall()
-        records = (row for (raw,) in rows if (row := json.loads(raw))["pool"] in pools)
-        return SnapshotRecords(sorted(records, key=lambda row: row["observed_at"].removesuffix("Z")))
 
     def claim_poll(self, source: tuple, now: datetime, interval: timedelta) -> tuple[bool, dict | None]:
         """Reserve a poll interval across CLI processes, even if the request fails.

@@ -719,7 +719,8 @@ reset. If dates tie, prefer the scheduled reset, then the expected reset. This h
 replaces `T` in the pace ratio, projected quota left and exhaustion forecast, reset-proximity
 bias, and borrowing surplus. It does not change provider timestamps, window rollover, or
 refusal/exhaustion blocks. Shared constraints still share the same readings, burn and blocks,
-but a planning input applies only to its own pool.
+but a planning input applies only to its own pool. Advice and `corral quota run` both use
+these horizons without relaxing repository eligibility or pool cooldowns.
 
 - **Banked.** Codex's live rate-limit response yields optional schema-v1
   `reset_credits: {available: int, expires_at: [ISO, ...]}`. Keep only the count of available,

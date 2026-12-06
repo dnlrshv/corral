@@ -345,7 +345,10 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         now = now_fn()
         obs = {pid: store.history(pid, limit=HISTORY_LIMIT) for pid in config.pools} if store else {}
         refusals = {pid: store.refusals(pid) for pid in config.pools} if store else {}
-        base_states = all_states(config, obs, refusals, now, params, aging)
+        banked = store.banked_resets() if store else {}
+        expected = store.expected_resets() if store else {}
+        base_states = all_states(config, obs, refusals, now, params, aging,
+                                 banked=banked, expected=expected)
         candidates = set(executables) - excluded
 
         def targets(assignments, db):

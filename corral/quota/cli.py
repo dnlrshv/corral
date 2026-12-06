@@ -1,4 +1,4 @@
-"""Local quota CLI. No quota routing or aggregator calls."""
+"""Quota collection, local history and aggregation commands."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import yaml
 
 from corral.config import load_config
 from corral.execution.store import Store, StoreSchemaError
-from corral.quota.aging import Aging
+from corral.quota.aging import snapshot as quota_snapshot
 from corral.quota.collectors import groups
 from corral.quota.collectors.base import observation
 from corral.quota.config import QuotaConfig, load_quota_config
@@ -72,7 +72,10 @@ def add_quota_parser(sub) -> None:
     assign.add_argument("--size", type=float, default=1.0, help="Estimated job size (default 1)")
     assign.add_argument("--role")
     assign.add_argument("--context")
-    for parser in (collect, record, refusal, snapshot, check, advise, assign):
+    serve = commands.add_parser("serve", help="Serve the private quota HTTP API")
+    serve.add_argument("--bind", help="Listen on this host (default: 127.0.0.1)")
+    serve.add_argument("--port", type=int, help="Listen on this port (default: 8787)")
+    for parser in (collect, record, refusal, snapshot, check, advise, assign, serve):
         _options(parser, argparse.SUPPRESS)
         parser.set_defaults(handler=_run)
 
@@ -115,6 +118,16 @@ def _run(args: argparse.Namespace) -> int:
             if args.pool not in config.pools:
                 raise QuotaError("pool is not configured")
             store.append_assignment(args.pool, args.size, now, role=args.role, context=args.context)
+            return 0
+        if command == "serve":
+            from corral.quota.server import create_server
+
+            with create_server(config, store, bind=args.bind, port=args.port, now=utc_now) as server:
+                print(f"Quota server listening on {server.server_address[0]} port {server.server_port}", flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
             return 0
         pool = config.pools.get(args.pool)
         if pool is None or args.constraint not in pool.constraints:
@@ -187,16 +200,11 @@ def _advise(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, no
 
 
 def _snapshot(config: QuotaConfig, store: QuotaStore, now: datetime, *, as_json: bool) -> None:
-    from corral.quota.advice import derived
-
-    aging = Aging.from_engine(config.engine)
-    state = derived(store, config, now)
-    pools = [{**aging.snapshot(row, now), "derived": state.get(pool)}
-             for pool, row in store.latest_per_pool().items() if pool in config.pools]
+    snapshot = quota_snapshot(config, store, now)
     if as_json:
-        print(json.dumps({"schema_version": SCHEMA_VERSION, "as_of": iso(now), "pools": pools},
-                         sort_keys=True))
+        print(json.dumps(snapshot, sort_keys=True))
         return
+    pools = snapshot["pools"]
     if not pools:
         print("No quota observations.")
     for row in pools:

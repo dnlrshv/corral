@@ -174,7 +174,6 @@ def config_data():
 def test_config_shared_constraint_and_future_blocks(tmp_path):
     data = config_data() | {
         "role_preferences": {"review": {"pool-a": 0.5}}, "engine": {"future_key": ["not validated"]},
-        "aggregator": False,
     }
     path = tmp_path / "quota.yaml"
     path.write_text(json.dumps(data))
@@ -190,7 +189,8 @@ def test_config_shared_constraint_and_future_blocks(tmp_path):
         with pytest.raises(QuotaError):
             load_quota_config(path)
     assert config.engine == {"future_key": ["not validated"]}
-    assert config.aggregator is False
+    assert config.aggregator.bind == "127.0.0.1"
+    assert config.aggregator.port == 8787
 
 
 @pytest.mark.parametrize("document", [

@@ -3,7 +3,10 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from corral.quota.config import QuotaConfig
 from corral.quota.schema import CONFIDENCES, QuotaError, number, timestamp
+from corral.quota.schema import SCHEMA_VERSION, iso
+from corral.quota.store import QuotaStore
 
 
 @dataclass(frozen=True)
@@ -44,3 +47,16 @@ class Aging:
             )),
         )
         return {**observation, "age_seconds": age, "effective_confidence": CONFIDENCES[confidence]}
+
+
+def snapshot(config: QuotaConfig, store: QuotaStore, now: datetime) -> dict:
+    """The shared CLI and HTTP snapshot: latest reading per pool plus engine-derived state."""
+    from corral.quota.advice import derived  # the engine imports this module
+
+    aging = Aging.from_engine(config.engine)
+    state = derived(store, config, now)
+    return {
+        "schema_version": SCHEMA_VERSION, "as_of": iso(now),
+        "pools": [{**aging.snapshot(row, now), "derived": state.get(pool)}
+                  for pool, row in store.latest_per_pool().items() if pool in config.pools],
+    }

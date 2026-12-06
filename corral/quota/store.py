@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timedelta
 
 from corral.execution.store import Store, canonical, digest
@@ -17,6 +18,20 @@ ASSIGNMENT = "quota.assignment.v1"
 ADVICE = "quota.advice.v1"
 MAX_ASSIGNMENTS = 5000
 _POOL_RANGE = "kind=? AND key>? AND key<?"
+
+
+class NonMonotonicObservation(QuotaError):
+    """A different observation would violate the append order for this pool."""
+
+
+class SnapshotRecords(list[dict]):
+    """Raw records with read-only history access for Store-oriented advice adapters."""
+
+    def history(self, pool: str, *, limit: int | None = None) -> list[dict]:
+        return [row for row in reversed(self) if row["pool"] == pool and "constraints" in row][:limit]
+
+    def refusals(self, pool: str) -> list[dict]:
+        return [row for row in reversed(self) if row["pool"] == pool and "constraint" in row]
 
 
 def _bounds(kind: str, pool: str) -> tuple[str, str, str]:
@@ -33,8 +48,9 @@ class QuotaStore:
     def __init__(self, store: Store):
         self.store = store
 
-    def append_observation(self, value: dict, *, skip_cached: bool = False) -> bool:
-        """Reject non-increasing times atomically, or skip a reused cached reading."""
+    def append_observation(self, value: dict, *, skip_cached: bool = False,
+                           allow_duplicate: bool = False) -> bool:
+        """Reject non-increasing times atomically, with opt-in cache and replay handling."""
         row = validate_observation(value)
         key = _key(row)
         with self.store.transaction() as db:
@@ -43,9 +59,15 @@ class QuotaStore:
                 _bounds(OBSERVATION, row["pool"]),
             ).fetchone()
             if previous is not None and key <= previous[0]:
+                if allow_duplicate:
+                    existing = db.execute(
+                        "SELECT value FROM records WHERE kind=? AND key=?", (OBSERVATION, key),
+                    ).fetchone()
+                    if existing is not None and existing[0] == canonical(row):
+                        return False
                 if skip_cached and row["confidence"] in {"cached", "unknown"}:
                     return False
-                raise QuotaError("observed_at must increase per pool")
+                raise NonMonotonicObservation("observed_at must increase per pool")
             return self.store.put_once(OBSERVATION, key, row, db=db)
 
     def append_refusal(self, value: dict) -> bool:
@@ -113,6 +135,27 @@ class QuotaStore:
             row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
                              (ADVICE, scope)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def latest_per_collector_pool(self) -> list[dict]:
+        with self.store.transaction() as db:
+            rows = db.execute(
+                """SELECT value FROM records WHERE kind=? AND key IN (
+                     SELECT MAX(key) FROM records WHERE kind=?
+                     GROUP BY substr(key, 1, instr(key, '!') - 1), json_extract(value, '$.collector')
+                   ) ORDER BY key""",
+                (OBSERVATION, OBSERVATION),
+            ).fetchall()
+        return [json.loads(raw) for (raw,) in rows]
+
+    def snapshot_records(self, pools: Collection[str]) -> SnapshotRecords:
+        """Return raw schema-v1 observations and refusals, oldest first, for advice."""
+        with self.store.transaction() as db:
+            rows = db.execute(
+                "SELECT value FROM records WHERE kind IN (?,?) ORDER BY kind, key",
+                (OBSERVATION, REFUSAL),
+            ).fetchall()
+        records = (row for (raw,) in rows if (row := json.loads(raw))["pool"] in pools)
+        return SnapshotRecords(sorted(records, key=lambda row: row["observed_at"].removesuffix("Z")))
 
     def claim_poll(self, source: tuple, now: datetime, interval: timedelta) -> tuple[bool, dict | None]:
         """Reserve a poll interval across CLI processes, even if the request fails.

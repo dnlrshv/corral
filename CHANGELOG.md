@@ -15,6 +15,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - `preflight.effort` config key and `corral preflight --effort`. `null` omits the parameter for models that reject it.
 - Seat status `incomplete` for refusals and output-limit stops; per-seat `options.max_tokens`.
 - Optional structured outputs for `anthropic-sdk` seats (`options.structured_output`), plus `options.effort`; replies are rendered back into the existing text contracts.
+- `corral instructions lint`: instruction discovery, suppression comments, text and JSON reports, and deterministic repeated-emphasis and retired-model checks.
 
 ### Fixed
 
@@ -41,6 +42,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Existing `- **MUST** ...` lines from earlier proposals stay until edited; rewrite them by hand if wanted. Registry entries need no change.
 - Endpoints that cap output below 16000 tokens: set `options.max_tokens` on those seats, or set `retro.max_tokens`.
 - Code that switches on `SeatStatus` values must handle `incomplete`.
+- None. Instruction lint is opt-in.
 
 ## [0.2.1] - 2026-09-28
 

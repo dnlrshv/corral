@@ -36,6 +36,8 @@ Every release section must include a `### Consumer action` subsection, even when
 - Retro prompts ask for one plain rule sentence with its reason and no longer describe scoring; prompts state the configured evidence floor.
 - Proposal rule lines render as `- <statement>`; `modality` is kept in the registry only.
 - `retro.max_tokens` defaults to 16000 and now also bounds verifier calls (previously fixed at 1000); `retro.verification_timeout_s` and `retro.drafting_timeout_s` default to 900.
+- The default executor result schema is `corral-executor-result-v1`; native results include an informational per-criterion assessment. Task-specific schemas still override it.
+- The maintained Codex argv and route template pass `--output-schema` alongside `--output-last-message`.
 
 ### Consumer action
 
@@ -47,6 +49,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Endpoints that cap output below 16000 tokens: set `options.max_tokens` on those seats, or set `retro.max_tokens`.
 - Code that switches on `SeatStatus` values must handle `incomplete`.
 - None. The command and hook are opt-in; add `- id: instructions-lint` to `.pre-commit-config.yaml` to enable the hook.
+- Add `"--output-schema", "{schema_file}"` to previously copied Codex routes to enforce the result shape in the harness. Protocol and store schema remain at version 1.
 
 ## [0.2.1] - 2026-09-28
 

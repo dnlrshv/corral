@@ -27,6 +27,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - The `preflight` extra requires `anthropic>=0.88`.
 - The default preflight model is `claude-haiku-5-5` (was `claude-haiku-4-5-20251001`), sent with `effort: low`.
 - Retro prompts ask for one plain rule sentence with its reason and no longer describe scoring; prompts state the configured evidence floor.
+- Proposal rule lines render as `- <statement>`; `modality` is kept in the registry only.
 
 ### Consumer action
 
@@ -34,6 +35,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Repositories that set `preflight.max_tokens` explicitly to a small value should raise it before moving to a thinking model. Telemetry consumers that enumerate `fallback_reason` values should accept `llm_refused` and `llm_truncated`.
 - Upgrade the `anthropic` package in environments that install `corral[preflight]`. A `preflight.model` override must name a model that supports structured outputs. Code that imported the internal preflight retry module or YAML parser must switch to `corral.preflight.contract`.
 - To keep Claude Haiku 4.5, set `preflight.model: claude-haiku-4-5-20251001` and `preflight.effort: null`, because that model rejects the effort parameter. Briefs on the new default can end with `fallback_reason: llm_refused` when a safety classifier declines; the brief then falls back as it does when the model is unavailable.
+- Existing `- **MUST** ...` lines from earlier proposals stay until edited; rewrite them by hand if wanted. Registry entries need no change.
 
 ## [0.2.1] - 2026-09-28
 

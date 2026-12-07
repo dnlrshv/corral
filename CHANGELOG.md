@@ -12,6 +12,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Quota engine and advice: `corral quota advise` ranks eligible pools by how far each is from using its quota exactly at reset (pace controller with reset-proximity bias, secondary-account borrowing and metered overflow), `corral quota assign` records routed work, snapshots include derived burn and pace fields, and `templates/quota-advice-hook.py` injects fresh advice into Claude Code sessions.
 - Optional `corral quota serve` and `collect --push` for sharing quota observations and refusals across hosts, with pool-scoped writer tokens, authenticated reads, and a collector freshness endpoint.
 - Opt-in pooled mode (`mode: pooled`, per-repository exceptions) and `corral quota run`, which delegates one task to the pool the engine picks: launch commands from trusted user configuration only, atomic per-host reservations, a per-worktree lock, pool-local cooldowns after early quota refusals, and retries only with `--replay-safe`.
+- `preflight.effort` config key and `corral preflight --effort`. `null` omits the parameter for models that reject it.
 
 ### Fixed
 
@@ -24,12 +25,14 @@ Every release section must include a `### Consumer action` subsection, even when
 - The default `preflight.max_tokens` is 16000 (was 1500), because thinking counts toward the limit.
 - Preflight requests the brief with structured outputs (`output_config.format`, a JSON schema) and writes the same YAML brief file from the parsed result. The prompt no longer dictates YAML formatting, and the one-shot retry that replayed an invalid reply is removed: an invalid response falls back to the deterministic brief after one call.
 - The `preflight` extra requires `anthropic>=0.88`.
+- The default preflight model is `claude-haiku-5-5` (was `claude-haiku-4-5-20251001`), sent with `effort: low`.
 
 ### Consumer action
 
 - None. Quota collection, advice, aggregation, pooled mode and `run` are opt-in and do not change routing on their own.
 - Repositories that set `preflight.max_tokens` explicitly to a small value should raise it before moving to a thinking model. Telemetry consumers that enumerate `fallback_reason` values should accept `llm_refused` and `llm_truncated`.
 - Upgrade the `anthropic` package in environments that install `corral[preflight]`. A `preflight.model` override must name a model that supports structured outputs. Code that imported the internal preflight retry module or YAML parser must switch to `corral.preflight.contract`.
+- To keep Claude Haiku 4.5, set `preflight.model: claude-haiku-4-5-20251001` and `preflight.effort: null`, because that model rejects the effort parameter. Briefs on the new default can end with `fallback_reason: llm_refused` when a safety classifier declines; the brief then falls back as it does when the model is unavailable.
 
 ## [0.2.1] - 2026-09-28
 

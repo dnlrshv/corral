@@ -18,6 +18,7 @@ from corral.quota.config import Pool, QuotaConfig
 from corral.quota.schema import CONFIDENCES, QuotaError, iso, number, timestamp
 
 SHORT_WINDOW_MAX_MINUTES = 360
+IDLE_PCT = 0.5  # at or below this % used, a window without a reset time is idle
 MONTH_MINUTES = 30 * 1440
 _EPS = 1e-9
 
@@ -406,9 +407,17 @@ def constraint_state(config: QuotaConfig, rows: list[dict], constraint_id: str, 
         _refusal_block((r for r in refusals if r["constraint"] == constraint_id), now),
         _exhaustion_block(rows, constraint_id, now),
     ) if moment is not None]
+    horizon, source = resets_at, "scheduled"
+    if resets_at is None and window is not None and confidence != "unknown" and pct <= IDLE_PCT:
+        # An idle rolling window (it starts on first use, so the provider reports no reset):
+        # treat it as a fresh window starting now, with no burn yet, so unused quota counts as
+        # unused instead of "on pace".
+        horizon, source = now + timedelta(minutes=window), "idle-window"
+        if burn.rate is None:
+            burn = Burn(0.0, "idle", 0.5, burn.samples)
     state = ConstraintState(constraint_id, short, pct, resets_at, window, burn,
                             max(blocks) if blocks else None, rolled, confidence)
-    return state.plan_until(resets_at, "scheduled", now, queued)
+    return state.plan_until(horizon, source, now, queued)
 
 
 def active_expectation(config: QuotaConfig, expectation: dict | None, constraint_ids: Iterable[str],

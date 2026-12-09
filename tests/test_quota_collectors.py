@@ -373,11 +373,13 @@ def test_agy_all_groups_and_disabled_window(setup, monkeypatch, responses, tmp_p
     ]
 
 
-def test_agy_epoch_placeholder_reset_is_unknown_not_an_error(setup, monkeypatch, responses):
-    # An idle agy group reports reset_time 1970-01-01: that means "no reset", and must not
-    # fail the whole reading (which would also lose the other groups' windows).
+@pytest.mark.parametrize("reset", [None, "1970-01-01T00:00:00Z"])
+def test_agy_idle_group_without_reset_is_not_an_error(setup, monkeypatch, responses, reset):
+    # An idle agy group reports no reset time (null in the data, 1970-01-01 in the text):
+    # that means "no reset", and must not fail the whole reading, which would also lose
+    # the other groups' windows.
     data = json.loads(json.dumps(responses["agy"]))
-    data["command"]["data"]["groups"][1]["buckets"][0]["reset_time"] = "1970-01-01T00:00:00Z"
+    data["command"]["data"]["groups"][1]["buckets"][0]["reset_time"] = reset
     fake_run(monkeypatch, json.dumps(data).encode())
     row, = setup[0]("antigravity-agy").collect()
     assert row["confidence"] == "live" and row["diagnostic"] is None

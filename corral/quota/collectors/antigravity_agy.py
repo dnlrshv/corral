@@ -44,7 +44,8 @@ def _parse(data):
             label = next((label for label in _HORIZONS if key == label or key.endswith("-" + label)), key)
             pct = number(item.get("remaining_fraction"))
             reset = item.get("reset_time")
-            if not 0 <= pct <= 1 or not isinstance(reset, str):
+            # An idle group reports no reset (null, or an epoch placeholder): unknown, not invalid.
+            if not 0 <= pct <= 1 or not (reset is None or isinstance(reset, str)):
                 raise QuotaError("invalid Antigravity quota reading")
             selectors = [ident] if isinstance(ident, str) else []
             if isinstance(group_name, str):

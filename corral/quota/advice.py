@@ -29,8 +29,9 @@ def _span(hours: float) -> str:
 
 def why(state: PoolState, borrowing: bool, now: datetime) -> str:
     horizons: dict[tuple, list[str]] = {}
+    idle = all(item.horizon_source == "idle-window" for item in state.constraints) and state.constraints
     for item in state.constraints:
-        if item.horizon_source != "scheduled":
+        if item.horizon_source not in ("scheduled", "idle-window"):
             horizons.setdefault((item.horizon_at, item.horizon_source), []).append(item.label)
     notes = []
     for (at, source), labels in horizons.items():
@@ -43,6 +44,8 @@ def why(state: PoolState, borrowing: bool, now: datetime) -> str:
         return "; ".join(["no recent reading; treated as on pace", *notes])
     parts = []
     binding = state.binding
+    if idle and binding is not None:
+        return "; ".join(["unused: its windows start on first use", *notes])
     if binding is not None and binding.hours_to_horizon is not None:
         event = "resets" if binding.horizon_source == "scheduled" else "planning horizon"
         text = f"{binding.label} {event} in {_span(binding.hours_to_horizon)} with {binding.remaining:.0f}% left"

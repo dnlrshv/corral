@@ -1255,3 +1255,22 @@ def test_hold_is_dropped_when_a_pool_target_falls_to_zero(tmp_path):
     hold = {"targets": first["targets"], "blocked": [], "expires_at": first["expires_at"]}
     later = advise(Fake(0.5), config, NOW + timedelta(minutes=5), context="personal", hold=hold)
     assert later["held"] is False and later["targets"].get("donor", 0) == 0
+
+
+def test_idle_rolling_window_without_reset_counts_as_unused(tmp_path):
+    config = write_config(tmp_path, {"idle": {"account": "i", "constraints": ["i:weekly"]},
+                                     "busy": {"account": "b", "constraints": ["b:weekly"]}})
+    idle = obs("idle", NOW, [("i:weekly", 0.0, NOW, 10080)])
+    idle["constraints"][0]["resets_at"] = None      # agy: an unused window has no reset yet
+    states, params = states_for(config, {"idle": [idle],
+                                         "busy": linear("busy", "b:weekly", 50.0, 0.5, 100, 10080)})
+    constraint = states["idle"].constraints[0]
+    assert constraint.horizon_source == "idle-window"
+    assert constraint.horizon_at == NOW + timedelta(minutes=10080)
+    assert states["idle"].m_long == pytest.approx(10.0)
+    result = allocate(config, states, NOW, params, Request())
+    assert result.raw["idle"] > result.raw["busy"]
+    used = obs("idle", NOW, [("i:weekly", 30.0, NOW, 10080)])
+    used["constraints"][0]["resets_at"] = None      # used but no reset time: stays unknown pace
+    states, _ = states_for(config, {"idle": [used]})
+    assert states["idle"].constraints[0].horizon_source == "scheduled"

@@ -373,6 +373,25 @@ def test_agy_all_groups_and_disabled_window(setup, monkeypatch, responses, tmp_p
     ]
 
 
+def test_agy_epoch_placeholder_reset_is_unknown_not_an_error(setup, monkeypatch, responses):
+    # An idle agy group reports reset_time 1970-01-01: that means "no reset", and must not
+    # fail the whole reading (which would also lose the other groups' windows).
+    data = json.loads(json.dumps(responses["agy"]))
+    data["command"]["data"]["groups"][1]["buckets"][0]["reset_time"] = "1970-01-01T00:00:00Z"
+    fake_run(monkeypatch, json.dumps(data).encode())
+    row, = setup[0]("antigravity-agy").collect()
+    assert row["confidence"] == "live" and row["diagnostic"] is None
+    five = next(item for item in row["constraints"] if item["id"] == "acct-a:5h")
+    assert five["resets_at"] is None and five["pct_used"] == 50
+
+
+@pytest.mark.parametrize("value", [0, "1970-01-01T00:00:00Z", None])
+def test_provider_reset_placeholders(value):
+    from corral.quota.collectors.transport import provider_reset
+
+    assert provider_reset(value) is None
+
+
 def command_reading():
     return {
         "schema_version": 1, "observed_at": "2026-12-05T21:00:00Z",

@@ -154,7 +154,14 @@ def epoch(value, unit: int = 1) -> str:
         raise QuotaError("invalid provider timestamp") from None
 
 
+_UNSET_RESETS = ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00+00:00", "1970-01-01T00:00:00.000Z")
+
+
 def provider_reset(value) -> str | None:
-    if value is None:
+    """A provider reset time, or None when the provider reports none.
+
+    Some providers send the Unix epoch (0 or 1970-01-01T00:00:00Z) as a placeholder for an
+    idle window with no scheduled reset; that means "unknown", not a timestamp."""
+    if value is None or value == 0 or (isinstance(value, str) and value in _UNSET_RESETS):
         return None
     return iso(timestamp(value)) if isinstance(value, str) else epoch(value)

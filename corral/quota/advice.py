@@ -37,6 +37,10 @@ def why(state: PoolState, borrowing: bool, now: datetime) -> str:
     for (at, source), labels in horizons.items():
         reason = "banked reset expiry" if source == "banked" else "expected reset"
         notes.append(f"{', '.join(dict.fromkeys(labels))} planning horizon {iso(at)} ({reason})")
+    for item in state.constraints:
+        if item.planned_give_back_pct:
+            notes.append(f"{item.label} forecast includes {item.planned_give_back_pct:g} percentage points "
+                         "from a possible scoped reset")
     notes.extend(state.bank_nudges)
     if state.blocked_until:
         return "; ".join([f"blocked until {iso(state.blocked_until)} (provider refusal)", *notes])
@@ -79,6 +83,7 @@ def _expires(states: dict[str, PoolState], allocation: Allocation,
     for pid in allocation.eligible:
         state = states[pid]
         candidates = [item.horizon_at for item in state.constraints if item.horizon_at]
+        candidates.extend(item.give_back_until for item in state.constraints if item.give_back_until)
         if state.blocked_until:
             candidates.append(state.blocked_until)
         for moment in candidates:

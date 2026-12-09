@@ -8,7 +8,7 @@ from corral.execution.store import Store
 from corral.quota import cli
 from corral.quota.collectors import transport
 from corral.quota.schema import UTC, iso
-from corral.quota.store import QuotaStore
+from corral.quota.store import BANK, QuotaStore
 
 NOW = datetime(2026, 12, 5, 21, tzinfo=UTC)
 RESET = "2026-12-05T23:10:00Z"
@@ -190,6 +190,31 @@ def test_bank_adds_counts_lists_active_manual_credits_and_clears(project, monkey
     assert capsys.readouterr().out == ""
 
 
+def test_bank_lists_scoped_credits_separately_and_preserves_legacy_credits(project, monkeypatch, capsys):
+    _, db, document, write = project
+    document["pools"]["pool-a"]["constraints"].append("acct-a:fable-weekly")
+    write()
+    Store(db).put_once(BANK, "pool-a", {RESET: 2})
+    args = ["quota", "bank", "pool-a", "--expires", RESET]
+    give_back = ["--gives-back", "acct-a:weekly=acct-a:fable-weekly"]
+    assert main([*args, "--refills", "acct-a:5h,acct-a:fable-weekly", *give_back]) == 0
+    assert main([*args, "--refills", "acct-a:fable-weekly,acct-a:5h", *give_back]) == 0
+    assert main([*args, "--refills", "acct-a:5h,acct-a:fable-weekly"]) == 0
+    assert main(["quota", "bank", "--list"]) == 0
+    scope = "refills=acct-a:5h,acct-a:fable-weekly"
+    assert capsys.readouterr().out == (
+        f"pool-a {RESET} 2\npool-a {RESET} 1 {scope}\n"
+        f"pool-a {RESET} 2 {scope} gives-back=acct-a:weekly=acct-a:fable-weekly\n"
+    )
+    assert main(["quota", "bank", "pool-a", "--clear"]) == 0
+    assert main(["quota", "bank", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+    assert main([*args, "--refills", "acct-a:5h"]) == 0
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(hours=3))
+    assert main(["quota", "bank", "--list"]) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_expect_reset_replaces_lists_and_clears(project, monkeypatch, capsys):
     for time, delta in [
         ("+12h", timedelta(hours=12)), ("+2d", timedelta(days=2)), ("+90m", timedelta(minutes=90)),
@@ -231,6 +256,15 @@ def test_expect_reset_replaces_lists_and_clears(project, monkeypatch, capsys):
     ["bank", "pool-a", "--clear", "--count", "2"],
     ["bank", "pool-a", "--list"],
     ["bank", "pool-a", "--expires", iso(NOW)],
+    ["bank", "--list", "--refills", "acct-a:5h"],
+    ["bank", "pool-a", "--clear", "--gives-back", "acct-a:weekly=acct-a:5h"],
+    ["bank", "pool-a", "--expires", RESET, "--refills", ""],
+    ["bank", "pool-a", "--expires", RESET, "--refills", "acct-a:5h,acct-a:5h"],
+    ["bank", "pool-a", "--expires", RESET, "--refills", "acct-b:5h"],
+    ["bank", "pool-a", "--expires", RESET, "--gives-back", "acct-a:weekly=acct-a:5h"],
+    ["bank", "pool-a", "--expires", RESET, "--refills", "acct-a:5h", "--gives-back", "acct-a:weekly"],
+    ["bank", "pool-a", "--expires", RESET, "--refills", "acct-a:5h", "--gives-back", "acct-a:5h=acct-a:5h"],
+    ["bank", "pool-a", "--expires", RESET, "--refills", "acct-a:5h", "--gives-back", "acct-b:weekly=acct-a:5h"],
     ["expect-reset", "pool-a", "--at", "+0m"],
     ["expect-reset", "pool-a", "--at", "+999999999d"],
     ["expect-reset", "unknown", "--at", "+1h"],

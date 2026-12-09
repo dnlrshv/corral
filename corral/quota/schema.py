@@ -109,7 +109,8 @@ def _bounded(value: Any) -> None:
 
 
 def validate_constraint(value: Any) -> dict:
-    row = fields(value, {"id", "pct_used", "resets_at", "window_minutes"}, {"provider_exhausted"})
+    row = fields(value, {"id", "pct_used", "resets_at", "window_minutes"},
+                 {"provider_exhausted", "used_percent_of_weekly"})
     pct = number(row["pct_used"])
     if not 0 <= pct <= 100:
         raise QuotaError("pct_used must be within 0..100")
@@ -128,7 +129,16 @@ def validate_constraint(value: Any) -> dict:
         if row["provider_exhausted"] and reset is None:
             raise QuotaError("provider exhaustion requires a reset timestamp")
         result["provider_exhausted"] = row["provider_exhausted"]
+    if "used_percent_of_weekly" in row:
+        result["used_percent_of_weekly"] = weekly_share(row["used_percent_of_weekly"])
     return result
+
+
+def weekly_share(value: Any) -> float:
+    share = number(value)
+    if not 0 <= share <= 100:
+        raise QuotaError("used_percent_of_weekly must be within 0..100")
+    return share
 
 
 def validate_balance(value: Any) -> dict:

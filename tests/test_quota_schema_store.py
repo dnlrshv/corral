@@ -60,6 +60,22 @@ def test_constraint_types(field, value):
         validate_observation(entry)
 
 
+@pytest.mark.parametrize("value", [0, 11.125, 100])
+def test_optional_weekly_share_round_trips_in_schema_v1(value):
+    row = reading()
+    assert "used_percent_of_weekly" not in validate_observation(row)["constraints"][0]
+    row["constraints"][0]["used_percent_of_weekly"] = value
+    assert validate_observation(row) == row
+
+
+@pytest.mark.parametrize("value", [None, True, "10", [], -0.01, 100.01, float("inf"), float("nan")])
+def test_invalid_weekly_share_is_rejected(value):
+    row = reading()
+    row["constraints"][0]["used_percent_of_weekly"] = value
+    with pytest.raises(QuotaError):
+        validate_observation(row)
+
+
 def test_metered_balance_and_duplicate_constraints():
     balance = {"amount": -1.50, "currency": "USD", "mtd_spend": None}
     assert validate_observation(reading(kind="metered", constraints=[], balance=balance))["balance"] == balance

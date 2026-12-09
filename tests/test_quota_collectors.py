@@ -184,6 +184,58 @@ def test_claude_small_utilization_is_percent_not_fraction(setup, tmp_path, monke
     assert [r["pct_used"] for r in result["constraints"]] == [utilization]
 
 
+@pytest.mark.parametrize("selector", ["weekly-fable", "weekly_scoped:fable"])
+def test_claude_scoped_windows_join_shares_by_limit_index(setup, tmp_path, monkeypatch, responses, selector):
+    build, store = setup
+    oauth_file(tmp_path)
+    limits = [
+        {"kind": "session", "percent": 84, "scope": None},
+        {"kind": "weekly_all", "percent": 52, "scope": None},
+        {"kind": "weekly_scoped", "percent": 25, "percent_precise": 24.125, "resets_at": RESET,
+         "scope": {"model": {"id": "fixture-provider-id", "display_name": " Fable! "}, "surface": None},
+         "description": "fixture-provider-description"},
+        {"kind": "weekly_scoped", "percent": 11, "resets_at": RESET,
+         "scope": {"model": {"display_name": "Another Model"}}},
+    ]
+    calls = fake_http(monkeypatch, {
+        **responses["claude"], "limits": limits, "weekly_scoped_shares": [
+            {"limit_index": 3, "used_percent_of_weekly": 0},
+            {"limit_index": 2, "used_percent_of_weekly": 12.05, "allowance_percent_of_weekly": 50},
+            {"limit_index": True, "used_percent_of_weekly": 100},
+        ],
+    })
+    options = {
+        "constraints": ["acct-a:5h", "acct-a:weekly", "acct-a:fable-weekly", "acct-a:other"],
+        "windows": {"five_hour": "acct-a:5h", "seven_day": "acct-a:weekly",
+                    selector: "acct-a:fable-weekly", "weekly-another-model": "acct-a:other"},
+    }
+    result, = build("claude-oauth-usage", **options).collect()
+    five, weekly, fable, other = result["constraints"]
+    assert [r["pct_used"] for r in (five, weekly)] == [41, 12.5]
+    assert fable == {"id": "acct-a:fable-weekly", "pct_used": 24.125, "resets_at": RESET,
+                     "window_minutes": 10080, "used_percent_of_weekly": 12.05}
+    assert other["pct_used"] == 11 and other["used_percent_of_weekly"] == 0
+    cached, = build("claude-oauth-usage", when=NOW + timedelta(minutes=1), **options).collect()
+    assert cached == {**result, "confidence": "cached"} and len(calls) == 1
+    for data in (result, store.store.records(POLL_STATE)):
+        for private in ("fixture-provider-id", "fixture-provider-description", "allowance_percent_of_weekly"):
+            assert private not in str(data)
+
+
+@pytest.mark.parametrize("shares", [None, [{"limit_index": 0, "used_percent_of_weekly": 101}],
+                                     [{"limit_index": 0, "used_percent_of_weekly": 10}] * 2])
+def test_claude_keeps_scoped_window_when_share_is_missing_or_unreliable(setup, tmp_path, monkeypatch, shares):
+    oauth_file(tmp_path)
+    fake_http(monkeypatch, {"limits": [
+        {"kind": "weekly_scoped", "percent": 10, "resets_at": RESET,
+         "scope": {"model": {"display_name": "Fable"}}},
+    ], "weekly_scoped_shares": shares})
+    result, = setup[0]("claude-oauth-usage", constraints=["acct-a:weekly-fable"]).collect()
+    reading, = result["constraints"]
+    assert reading["pct_used"] == 10
+    assert "used_percent_of_weekly" not in reading
+
+
 def test_claude_keychain_is_explicit_and_isolated(setup, monkeypatch, responses):
     build, _ = setup
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-inherit")

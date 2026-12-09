@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import Connection
 
 from corral.execution.store import Store, canonical, digest
-from corral.quota.schema import QuotaError, iso, number, reset_count, safe_alias, timestamp
+from corral.quota.resets import BankedReset, read_bank
+from corral.quota.schema import QuotaError, iso, number, safe_alias, timestamp
 from corral.quota.schema import validate_observation, validate_refusal
 
 OBSERVATION = "quota.observation.v1"
@@ -74,16 +76,20 @@ class QuotaStore:
         row = validate_refusal(value)
         return self.store.put_once(REFUSAL, _key(row) + "!" + row["constraint"], row)
 
-    def bank_reset(self, pool: str, expires_at: datetime, count: int, now: datetime) -> None:
+    def bank_reset(self, pool: str, expires_at: datetime, count: int, now: datetime, *,
+                   refills: tuple[str, ...] = (), gives_back: tuple[str, str] | None = None) -> None:
         pool = safe_alias(pool)
-        expiry = iso(timestamp(iso(expires_at)))
-        if expires_at <= now or reset_count(count) == 0:
-            raise QuotaError("banking requires a future expiry and a positive count")
+        credit = BankedReset(timestamp(iso(expires_at)), count, refills, gives_back)
+        if credit.expires_at <= now:
+            raise QuotaError("banking requires a future expiry")
         with self.store.transaction() as db:
             old = db.execute("SELECT value FROM records WHERE kind=? AND key=?", (BANK, pool)).fetchone()
-            credits = {at: n for at, n in json.loads(old[0]).items() if timestamp(at) > now} if old else {}
-            credits[expiry] = reset_count(credits.get(expiry, 0) + count)
-            db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)", (BANK, pool, canonical(credits)))
+            credits = {r.key: r for r in read_bank(json.loads(old[0])) if r.expires_at > now} if old else {}
+            if credit.key in credits:
+                credit = replace(credit, count=credits[credit.key].count + count)
+            credits[credit.key] = credit
+            data = [credits[key].to_json() for key in sorted(credits)]
+            db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)", (BANK, pool, canonical(data)))
 
     def expect_reset(self, pool: str, at: datetime, now: datetime) -> None:
         pool = safe_alias(pool)
@@ -99,8 +105,8 @@ class QuotaStore:
         with self.store.transaction() as db:
             db.execute("DELETE FROM records WHERE kind=? AND key=?", (kind, safe_alias(pool)))
 
-    def banked_resets(self) -> dict[str, dict[str, int]]:
-        return self.store.records(BANK)
+    def banked_resets(self) -> dict[str, list[BankedReset]]:
+        return {pool: read_bank(value) for pool, value in self.store.records(BANK).items()}
 
     def expected_resets(self) -> dict[str, dict]:
         return self.store.records(EXPECTED_RESET)

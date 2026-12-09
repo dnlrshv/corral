@@ -68,6 +68,9 @@ def add_quota_parser(sub) -> None:
         action.add_argument("--clear", action="store_true")
         action.add_argument("--list", action="store_true")
     bank.add_argument("--count", type=int, help="Number of credits to add (default 1)")
+    bank.add_argument("--refills", help="Comma-separated constraint IDs (default: all)")
+    bank.add_argument("--gives-back", metavar="WEEKLY=SCOPED",
+                      help="Credit a scoped constraint's usage back to a weekly constraint")
     snapshot = commands.add_parser("snapshot", help="Show the latest stored observation per pool")
     snapshot.add_argument("--json", action="store_true")
     check = commands.add_parser("check", help="Validate config and check local collector readiness")
@@ -197,17 +200,23 @@ def _expected_time(value: str, now: datetime) -> datetime:
 def _reset_plan(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, now: datetime) -> None:
     banked = args.quota_command == "bank"
     count = getattr(args, "count", None)
-    if count is not None and args.reset_time is None:
-        raise QuotaError("--count requires --expires")
+    refill_arg = getattr(args, "refills", None)
+    give_back_arg = getattr(args, "gives_back", None)
+    for option, value in (("--count", count), ("--refills", refill_arg), ("--gives-back", give_back_arg)):
+        if value is not None and args.reset_time is None:
+            raise QuotaError(f"{option} requires --expires")
     if args.list:
         if args.pool is not None:
             raise QuotaError("--list does not take a pool")
         if banked:
             for pool, credits in store.banked_resets().items():
                 if pool in config.pools:
-                    for at, n in sorted(credits.items(), key=lambda entry: timestamp(entry[0])):
-                        if timestamp(at) > now:
-                            print(pool, at, n)
+                    for credit in sorted(credits, key=lambda item: item.key):
+                        if credit.expires_at > now:
+                            scope = [f"refills={','.join(credit.refills)}"] if credit.refills else []
+                            if credit.gives_back:
+                                scope.append(f"gives-back={'='.join(credit.gives_back)}")
+                            print(pool, iso(credit.expires_at), credit.count, *scope)
         else:
             from corral.quota.advice import HISTORY_LIMIT
             from corral.quota.engine import active_expectation, constraint_histories
@@ -227,7 +236,17 @@ def _reset_plan(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore
     if args.clear:
         store.clear_reset(args.pool, banked=banked)
     elif banked:
-        store.bank_reset(args.pool, _reset_time(args.reset_time), 1 if count is None else count, now)
+        refills = tuple(map(safe_alias, refill_arg.split(","))) if refill_arg is not None else ()
+        gives_back = None
+        if give_back_arg is not None:
+            target, sep, source = give_back_arg.partition("=")
+            if not sep:
+                raise QuotaError("--gives-back requires WEEKLY=SCOPED")
+            gives_back = safe_alias(target), safe_alias(source)
+        if not set(refills + (gives_back or ())) <= set(config.pools[args.pool].constraints):
+            raise QuotaError("bank reset constraints must be declared by the pool")
+        store.bank_reset(args.pool, _reset_time(args.reset_time), 1 if count is None else count, now,
+                         refills=refills, gives_back=gives_back)
     else:
         store.expect_reset(args.pool, _expected_time(args.reset_time, now), now)
 

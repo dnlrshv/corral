@@ -65,10 +65,30 @@ corral quota bank --list
 corral quota bank pool-a --clear
 ```
 
-`bank --list` shows active manual entries as pool, expiry, and count. To see reported Codex
+`bank --list` shows active manual entries as pool, expiry, and count, followed by any scoped
+refills and give-back mapping. To see reported Codex
 credits, look at `reset_credits` in `snapshot --json`. Clearing the bank does not change what
 Codex reported. Advice nudges you to use remaining quota before a credit expires and to redeem
 when the binding window is nearly used up. Corral never redeems a credit for you.
+
+For a partial reset such as Claude's Fable reset, name only the constraints that refill.
+Map the Claude collector's `weekly-fable` window to your scoped weekly constraint first.
+For a fictional pool named `example-claude`:
+
+```sh
+corral quota bank example-claude --expires 2027-03-09T07:59:00Z \
+  --refills example-team:5h,example-team:fable-weekly \
+  --gives-back example-team:weekly=example-team:fable-weekly
+```
+
+The expiry can shorten the 5-hour and Fable horizons, not the whole week's. When the expiry
+is earlier than the weekly reset, the forecast provisionally adds back Fable's reported
+share of weekly usage until the credit expires. This is planning capacity, not a change to
+live usage or blocks. Advice names what the scoped credit refills and nudges you to redeem
+only when one of those constraints is nearly used up or blocked. After redeeming your last
+manual credit, clear it with `corral quota bank example-claude --clear`. Clear removes all
+manual credits for that pool, so re-add any that remain. See the configuration example in
+[quota-routing.md](quota-routing.md#scoped-resets).
 
 If an extra reset is expected, record its time so advice can steer work toward quota that would
 otherwise go unused:
@@ -103,7 +123,7 @@ All optional, under `engine:` in `quota.yaml`:
 | `share_half_life_active_hours`, `share_idle_gap_hours` | 24, 1 | Memory of routed work |
 | `blend_hours` | 3 | Hours of current-epoch samples before the fit fully replaces the prior |
 | `bank_nudge_hours` | 24 | Warn when a banked credit expires within this many hours |
-| `bank_redeem_pct` | 90 | Nudge to redeem when the binding window is at least this percent used |
+| `bank_redeem_pct` | 90 | Nudge to redeem when the binding window (full reset) or any refilled window (scoped reset) is at least this percent used |
 
 ## Claude Code hook
 

@@ -7,6 +7,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Added
 
+- Scoped banked quota resets plan around partial refills such as Claude's Fable reset. The Claude collector exposes model-scoped weekly limits and their share of overall weekly usage, which advice can count as a potential give-back without treating the whole week as reset.
 - Reset-aware quota planning uses banked credit expiries and expected ad-hoc resets to steer work before quota goes unused. Codex credits are collected automatically, and `corral quota bank` and `corral quota expect-reset` manage manual planning inputs. Advice shows early horizons and redemption nudges without changing provider blocks or redeeming credits.
 - Opt-in quota collection with a validated snapshot format, local observation and refusal history, provider collectors, and the `corral quota` CLI. Snapshots report reading age and confidence without changing routing.
 - Quota engine and advice: `corral quota advise` ranks eligible pools by how far each is from using its quota exactly at reset (pace controller with reset-proximity bias, secondary-account borrowing and metered overflow), `corral quota assign` records routed work, snapshots include derived burn and pace fields, and `templates/quota-advice-hook.py` injects fresh advice into Claude Code sessions.

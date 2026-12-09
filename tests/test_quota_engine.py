@@ -147,6 +147,122 @@ def test_late_bank_does_not_shorten_horizon_or_reuse_prior_report(tmp_path):
     assert (item["horizon_at"], item["horizon_source"]) == (iso(reset), "scheduled")
 
 
+def test_scoped_and_full_banks_choose_a_horizon_per_constraint(tmp_path):
+    weekly, five, fable = "a:weekly", "a:5h", "a:fable-weekly"
+    config = write_config(tmp_path, {
+        "p": {"account": "a", "constraints": [weekly, five, fable]},
+        "alias": {"account": "a", "constraints": [weekly, five, fable]},
+    })
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    reset, short = NOW + timedelta(hours=60), NOW + timedelta(hours=4)
+    scoped, full = NOW + timedelta(hours=3), NOW + timedelta(hours=8)
+    store.append_observation(obs("p", NOW, [(weekly, 50, reset, 10080), (five, 40, short, 300),
+                                            (fable, 20, reset, 10080)]))
+    store.append_observation(obs("alias", NOW, [], confidence="unknown"))
+    store.bank_reset("p", scoped, 1, NOW, refills=(five, fable))
+
+    def horizons(pool):
+        rows = {row["pool"]: row for row in snapshot(config, store, NOW)["pools"]}
+        return {item["id"]: (item["horizon_at"], item["horizon_source"])
+                for item in rows[pool]["derived"]["constraints"]}
+
+    assert horizons("p") == {weekly: (iso(reset), "scheduled"), five: (iso(scoped), "banked"),
+                             fable: (iso(scoped), "banked")}
+    assert horizons("alias") == {weekly: (iso(reset), "scheduled"), five: (iso(short), "scheduled"),
+                                 fable: (iso(reset), "scheduled")}
+    store.bank_reset("p", full, 1, NOW)
+    assert horizons("p") == {weekly: (iso(full), "banked"), five: (iso(scoped), "banked"),
+                             fable: (iso(scoped), "banked")}
+    store.expect_reset("p", scoped, NOW)
+    assert all(at == iso(scoped) and source == "expected" for at, source in horizons("p").values())
+
+
+def test_scoped_bank_preserves_idle_horizon_of_unrelated_window(tmp_path):
+    weekly, five = "a:weekly", "a:5h"
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": [weekly, five]}})
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    expiry = NOW + timedelta(hours=3)
+    row = obs("p", NOW, [(weekly, 0, NOW, 10080), (five, 0, NOW, 300)])
+    for item in row["constraints"]:
+        item["resets_at"] = None
+    store.append_observation(row)
+    store.bank_reset("p", expiry, 1, NOW, refills=(five,))
+    long, short = snapshot(config, store, NOW)["pools"][0]["derived"]["constraints"]
+    assert (long["horizon_source"], long["horizon_at"]) == ("idle-window", iso(NOW + timedelta(days=7)))
+    assert (short["horizon_source"], short["horizon_at"]) == ("banked", iso(expiry))
+
+
+@pytest.mark.parametrize(("share", "expiry_hours", "used", "bonus"), [
+    (12.5, 3, 80, 12.5), (None, 3, 80, 0), (0, 3, 80, 0), (40, 3, 20, 20),
+    (12.5, 60, 80, 0), (12.5, 61, 80, 0),
+])
+def test_scoped_give_back_adds_only_planned_weekly_capacity(tmp_path, share, expiry_hours, used, bonus):
+    weekly, fable = "a:weekly", "a:fable-weekly"
+    config = write_config(tmp_path, {
+        "p": {"account": "a", "constraints": [weekly, fable]},
+        "alias": {"account": "a", "constraints": [weekly, fable]},
+    })
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    expiry, reset = NOW + timedelta(hours=expiry_hours), NOW + timedelta(hours=60)
+    rows = linear("p", weekly, used, 1, 60, 10080)
+    scoped = obs("p", NOW, [(fable, 25, reset, 10080)])["constraints"][0]
+    if share is not None:
+        scoped["used_percent_of_weekly"] = share
+    rows[-1]["constraints"].append(scoped)
+    for row in rows:
+        store.append_observation(row)
+    store.append_observation(obs("alias", NOW, [], confidence="unknown"))
+    store.bank_reset("p", expiry, 2, NOW, refills=(fable,), gives_back=(weekly, fable))
+    # A second grant backed by the same reading must not return the same usage twice.
+    store.bank_reset("p", expiry + timedelta(minutes=1), 1, NOW, refills=(fable,), gives_back=(weekly, fable))
+
+    def weekly_state(pool, at):
+        rows = {row["pool"]: row["derived"]["constraints"] for row in snapshot(config, store, at)["pools"]}
+        return next(item for item in rows[pool] if item["id"] == weekly)
+
+    item = weekly_state("p", NOW)
+    assert (item["horizon_at"], item["horizon_source"]) == (iso(reset), "scheduled")
+    assert item["pct_used"] == used
+    assert item.get("planned_give_back_pct", 0) == bonus
+    assert item["pace_ratio"] == pytest.approx((100 - used + bonus) / 60, abs=0.0001)
+    assert item["projected_left_at_reset_pct"] == 100 - used + bonus - 60
+    assert "planned_give_back_pct" not in weekly_state("alias", NOW)
+    assert "planned_give_back_pct" not in weekly_state("p", expiry + timedelta(minutes=1))
+    if bonus:
+        assert "forecast includes" in next(r["why"] for r in advise(store, config, NOW)["ranking"]
+                                            if r["pool"] == "p")
+
+
+@pytest.mark.parametrize(("weekly_used", "five_used", "fable_used", "block", "redeem"), [
+    (100, 10, 20, None, False), (100, 10, 20, "a:weekly", False),
+    (20, 90, 20, None, True), (20, 10, 90, None, True),
+    (20, 10, 20, "a:5h", True), (20, 10, None, "a:fable-weekly", True),
+])
+def test_scoped_nudges_use_only_refilled_constraints(tmp_path, weekly_used, five_used, fable_used, block, redeem):
+    weekly, five, fable = "a:weekly", "a:5h", "a:fable-weekly"
+    config = write_config(tmp_path, {"p": {"account": "a", "constraints": [weekly, five, fable]}})
+    store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    reset, short = NOW + timedelta(hours=60), NOW + timedelta(hours=4)
+    readings = [(weekly, weekly_used, reset, 10080), (five, five_used, short, 300)]
+    if fable_used is not None:
+        readings.append((fable, fable_used, reset, 10080))
+    row = obs("p", NOW, readings)
+    if block == five:
+        row["constraints"][1]["provider_exhausted"] = True
+    elif block:
+        store.append_refusal({"schema_version": 1, "pool": "p", "constraint": block,
+                              "observed_at": iso(NOW), "until": iso(reset)})
+    store.append_observation(row)
+    store.bank_reset("p", NOW + timedelta(hours=3), 1, NOW, refills=(five, fable), gives_back=(weekly, fable))
+    result = advise(store, config, NOW)
+    if block:
+        assert result["blocked"][0]["until"] == iso(short if block == five else reset)
+    for message in (" ".join(result["warnings"]), (result["blocked"] or result["ranking"])[0]["why"]):
+        assert "Fable reset expires in 3.0h — refills 5h and the Fable allowance" in message
+        assert ("Fable reset available" in message) == redeem
+        assert ("redeem it now" in message) == redeem
+
+
 def test_expected_reset_shortens_horizon_and_moves_work_to_underused_pool(tmp_path):
     config = write_config(tmp_path, {
         p: {"account": p, "constraints": [f"{p}:weekly"]} for p in ("a", "b")

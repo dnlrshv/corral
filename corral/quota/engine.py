@@ -15,7 +15,8 @@ from typing import Any, Iterable
 
 from corral.quota.aging import Aging
 from corral.quota.config import Pool, QuotaConfig
-from corral.quota.schema import CONFIDENCES, QuotaError, iso, number, timestamp
+from corral.quota.resets import BankedReset
+from corral.quota.schema import CONFIDENCES, QuotaError, iso, number, timestamp, weekly_share
 
 SHORT_WINDOW_MAX_MINUTES = 360
 IDLE_PCT = 0.5  # at or below this % used, a window without a reset time is idle
@@ -254,10 +255,17 @@ class ConstraintState:
     pace_ratio: float | None = None     # raw m = R / (b*T + q)
     projected_left_pct: float | None = None
     exhausts_at: datetime | None = None
+    used_percent_of_weekly: float = 0.0
+    planned_give_back_pct: float = 0.0
+    give_back_until: datetime | None = None
 
     @property
     def remaining(self) -> float:
         return max(0.0, 100.0 - self.pct_used)
+
+    @property
+    def planning_remaining(self) -> float:
+        return self.remaining + self.planned_give_back_pct
 
     @property
     def label(self) -> str:
@@ -271,7 +279,7 @@ class ConstraintState:
             "horizon_source": self.horizon_source,
             "burn_pct_per_h": None if self.burn.rate is None else round(self.burn.rate, 4),
             "burn_source": self.burn.source,
-            "need_pct_per_h": (round(self.remaining / self.hours_to_horizon, 4)
+            "need_pct_per_h": (round(self.planning_remaining / self.hours_to_horizon, 4)
                                if self.hours_to_horizon else None),
             "pace_ratio": None if self.pace_ratio is None else (
                 round(self.pace_ratio, 4) if math.isfinite(self.pace_ratio) else "inf"),
@@ -280,17 +288,20 @@ class ConstraintState:
             "exhausts_at": iso(self.exhausts_at) if self.exhausts_at else None,
             "blocked_until": iso(self.blocked_until) if self.blocked_until else None,
             "confidence": self.confidence, "rolled_over": self.rolled_over,
+            **({"planned_give_back_pct": round(self.planned_give_back_pct, 3)}
+               if self.planned_give_back_pct else {}),
         }
 
     def plan_until(self, at: datetime | None, source: str, now: datetime, queued: float) -> ConstraintState:
         hours = _hours(at - now) if at is not None else None
         rate = self.burn.rate
-        projected = None if rate is None or hours is None else self.remaining - rate * hours - queued
+        remaining = self.planning_remaining
+        projected = None if rate is None or hours is None else remaining - rate * hours - queued
         exhausts = None
         if projected is not None and projected < 0 and rate and rate > _EPS:
-            exhausts = now + timedelta(hours=max(0.0, self.remaining - queued) / rate)
+            exhausts = now + timedelta(hours=max(0.0, remaining - queued) / rate)
         return replace(self, horizon_at=at, horizon_source=source, hours_to_horizon=hours,
-                       pace_ratio=_ratio(self.remaining, rate, hours, queued),
+                       pace_ratio=_ratio(remaining, rate, hours, queued),
                        projected_left_pct=projected, exhausts_at=exhausts)
 
 
@@ -417,6 +428,11 @@ def constraint_state(config: QuotaConfig, rows: list[dict], constraint_id: str, 
             burn = Burn(0.0, "idle", 0.5, burn.samples)
     state = ConstraintState(constraint_id, short, pct, resets_at, window, burn,
                             max(blocks) if blocks else None, rolled, confidence)
+    if not rolled and confidence != "unknown" and "used_percent_of_weekly" in item:
+        try:
+            state = replace(state, used_percent_of_weekly=weekly_share(item["used_percent_of_weekly"]))
+        except QuotaError:
+            pass  # An invalid optional share from stored data cannot hide the reading or its block.
     return state.plan_until(horizon, source, now, queued)
 
 
@@ -465,11 +481,69 @@ def _bank_nudges(expiry: datetime | None, binding: ConstraintState | None, now: 
     return tuple(nudges)
 
 
+def _scoped_nudges(credits: list[BankedReset], states: list[ConstraintState], refusals: list[dict],
+                   now: datetime, params: EngineParams) -> tuple[str, ...]:
+    blocked = {item.id for item in states if item.blocked_until}
+    blocked.update(row["constraint"] for row in refusals if timestamp(row["until"]) > now)
+    nudges = []
+    for credit in credits:
+        name = "Scoped"
+        donor = None
+        if credit.gives_back:
+            donor = credit.gives_back[1]
+            label = donor.rsplit(":", 1)[-1].removeprefix("weekly-").removesuffix("-weekly")
+            name = (label[:1].upper() + label[1:]) or name
+        labels = " and ".join(
+            f"the {name} allowance" if cid == donor else cid.rsplit(":", 1)[-1]
+            for cid in credit.refills
+        )
+        scope = f"{name} reset"
+        hours = _hours(credit.expires_at - now)
+        if hours <= params.bank_nudge_hours:
+            nudges.append(f"{scope} expires in {hours:.1f}h — refills {labels}")
+        if blocked.intersection(credit.refills) or any(
+            item.id in credit.refills and item.confidence != "unknown"
+            and item.pct_used >= params.bank_redeem_pct for item in states
+        ):
+            nudges.append(f"{scope} available — refills {labels} "
+                          f"(expires {credit.expires_at.date().isoformat()}); redeem it now")
+    return tuple(nudges)
+
+
+def _plan_constraint(state: ConstraintState, scoped: list[BankedReset], full_expiry: datetime | None,
+                     expected: datetime | None, states: dict[str, ConstraintState],
+                     now: datetime, queued: float) -> ConstraintState:
+    # If dates tie, prefer the provider window's horizon, then an expected reset, then a banked one.
+    at, source = state.horizon_at, state.horizon_source
+    for when, kind in ((expected, "expected"), (full_expiry, "banked")):
+        if when is not None and (at is None or when < at):
+            at, source = when, kind
+
+    # Each scoped reading describes a single amount of usage. Extra credits cannot
+    # return it twice. A weekly epoch known to have ended cannot have a refund yet.
+    shares = {}
+    for credit in scoped:  # sorted earliest first
+        if state.id in credit.refills and (at is None or credit.expires_at < at):
+            at, source = credit.expires_at, "banked"
+        if (not credit.gives_back or state.resets_at is None or credit.expires_at >= state.resets_at
+                or state.rolled_over or state.confidence == "unknown"):
+            continue
+        target, donor = credit.gives_back
+        if target == state.id and donor in states and states[donor].used_percent_of_weekly > 0:
+            shares.setdefault(donor, (states[donor].used_percent_of_weekly, credit.expires_at))
+    if shares:
+        amount = min(state.pct_used, sum(share for share, _ in shares.values()))
+        if amount > 0:
+            state = replace(state, planned_give_back_pct=amount,
+                            give_back_until=min(until for _, until in shares.values()))
+    return state.plan_until(at, source, now, queued) if at != state.horizon_at or shares else state
+
+
 def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: dict[str, list[dict]],
                refusals: list[dict], now: datetime, params: EngineParams, aging: Aging,
                queued: dict[str, float] | None = None,
                cache: dict[str, ConstraintState] | None = None, *,
-               banked: dict[str, int] | None = None, expectation: dict | None = None) -> PoolState:
+               banked: list[BankedReset] | None = None, expectation: dict | None = None) -> PoolState:
     """State of one pool. Shared constraints use every pool's readings of that constraint;
     ``cache`` computes each constraint once however many pools share it."""
     own = sorted(_valid_rows(own), key=_at)
@@ -477,26 +551,28 @@ def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: 
     if own and own[-1]["diagnostic"] is not None:
         warnings.append(f"last collection reported {own[-1]['diagnostic']}")
     reported = own[-1].get("reset_credits", {}).get("expires_at", []) if own else []
-    active = (timestamp(at) for at in (*reported, *(banked or {})))
-    expiry = min((at for at in active if at > now), default=None)
+    full_expiries = [timestamp(at) for at in reported]
+    scoped = []
+    configured = set(pool.constraints)
+    for credit in banked or ():
+        if not credit.refills:
+            full_expiries.append(credit.expires_at)
+        elif credit.expires_at > now and set(credit.refills + (credit.gives_back or ())) <= configured:
+            scoped.append(credit)
+    scoped.sort(key=lambda credit: credit.key)
+    expiry = min((at for at in full_expiries if at > now), default=None)
     expected = active_expectation(config, expectation, pool.constraints, by_constraint, now)
-    # In a tie prefer the scheduled date, then a certain expectation over manual redemption.
-    overrides = [(at, source) for at, source in ((expected, "expected"), (expiry, "banked"))
-                 if at is not None]
-    override = min(overrides, key=lambda pair: pair[0], default=None)
     cache = {} if cache is None else cache
-    states = []
+    readings = {}
     for cid in pool.constraints:
         if not by_constraint.get(cid):
             continue
         if cid not in cache:
             cache[cid] = constraint_state(config, by_constraint[cid], cid, now, params, aging,
                                           refusals, (queued or {}).get(cid, 0.0))
-        state = cache[cid]
-        if override and (state.horizon_at is None or override[0] < state.horizon_at):
-            at, source = override
-            state = state.plan_until(at, source, now, (queued or {}).get(cid, 0.0))
-        states.append(state)
+        readings[cid] = cache[cid]
+    states = [_plan_constraint(state, scoped, expiry, expected, readings, now,
+                               (queued or {}).get(state.id, 0.0)) for state in readings.values()]
     if states:
         confidence = min((s.confidence for s in states), key=CONFIDENCES.index)
     elif own:
@@ -540,7 +616,7 @@ def pool_state(config: QuotaConfig, pool: Pool, own: list[dict], by_constraint: 
     if binding is not None:
         delta = max(delta, binding.burn.spread)
     nudge_window = binding or min(known, key=lambda item: item.remaining, default=None)
-    nudges = _bank_nudges(expiry, nudge_window, now, params)
+    nudges = _bank_nudges(expiry, nudge_window, now, params) + _scoped_nudges(scoped, states, refusals, now, params)
     return PoolState(pool, confidence, tuple(states), m_long, a_5h, binding, blocked, delta,
                      tuple(warnings) + nudges, nudges)
 
@@ -840,7 +916,7 @@ def constraint_histories(histories: dict[str, list[dict]], now: datetime) -> dic
 def all_states(config: QuotaConfig, histories: dict[str, list[dict]],
                refusals: dict[str, list[dict]], now: datetime, params: EngineParams,
                aging: Aging, cooldowns: dict[str, list[dict]] | None = None, *,
-               banked: dict[str, dict[str, int]] | None = None,
+               banked: dict[str, list[BankedReset]] | None = None,
                expected: dict[str, dict] | None = None) -> dict[str, PoolState]:
     """Shared readings and blocks apply to every pool using the constraint.
     Reset planning inputs and cooldowns apply only to their own pool."""

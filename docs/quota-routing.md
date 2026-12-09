@@ -106,6 +106,8 @@ One observation per pool per collection run:
   …), never raw provider text. Raw text could leak details into agent prompts and dashboards.
 - `provider_exhausted` is set only when the provider itself says so (6.6).
 - Optional `reset_credits` carries available banked resets (section 14).
+- Optional `used_percent_of_weekly` on a scoped constraint carries its contribution to the
+  overall weekly limit for give-back planning (section 14).
 - Metered pools use `balance` (`amount`, `currency`, and `mtd_spend` from the provider, never
   derived from corral's partial usage ledger).
 - Payloads are bounded and strictly validated: unknown keys are rejected, any value that looks
@@ -714,7 +716,7 @@ user and must not be group- or world-writable.
 ## 14. Reset-aware planning
 
 For every constraint of a pool, plan through the earliest known time among its scheduled
-reset, the pool's earliest unexpired banked reset, and the pool's current expected ad-hoc
+reset, the pool's earliest unexpired banked reset that refills it, and the pool's current expected ad-hoc
 reset. If dates tie, prefer the scheduled reset, then the expected reset. This horizon
 replaces `T` in the pace ratio, projected quota left and exhaustion forecast, reset-proximity
 bias, and borrowing surplus. It does not change provider timestamps, window rollover, or
@@ -734,7 +736,7 @@ these horizons without relaxing repository eligibility or pool cooldowns.
   rollover or a reading with unknown window length does not fulfill the expectation.
   The CLI accepts timezone-qualified ISO 8601 or `+12h`, `+2d`, `+90m`-style relative times.
 - **Store.** Manual bank entries and expectations are separate latest-state records keyed by
-  pool. Bank adds counts by expiry timestamp, expect replaces the previous date, and clear
+  pool. Bank adds counts for identical expiries and scopes, expect replaces the previous date, and clear
   deletes the corresponding manual record. List and planning filter expired or fulfilled
   entries at read time. Manual planning records are local to the Store, not pushed.
 - **Advice.** Report the non-scheduled horizon in `why` and as `horizon_at` and
@@ -749,3 +751,56 @@ burn. A credit that expires after the scheduled reset does not shorten it. The e
 credit wins, and a confirmed block still holds through its original deadline. An expectation
 that expires or is fulfilled by an observed long-window reset no longer affects the ranking.
 A routine 5-hour rollover leaves the expectation active.
+
+### Scoped resets
+
+Without `--refills`, a manual bank entry is a full reset, just like Codex's reported credits.
+With `--refills`, the expiry can shorten only the named constraints' horizons. An optional
+`--gives-back WEEKLY=SCOPED` returns the scoped constraint's contribution to a different
+weekly constraint. Both IDs must be declared by the pool, and only the source is refilled.
+For a scoped entry, advice nudges you to redeem when any refilled constraint is at least
+`bank_redeem_pct` used or is blocked. A block on a different constraint or a pool-only
+cooldown does not trigger that nudge. Expiry nudges also name what the credit refills.
+
+Claude's OAuth collector uses the model display name to select model-scoped weekly limits
+(for example, `weekly-fable` or `weekly_scoped:fable`). It prefers `percent_precise` for the
+scoped allowance and joins `weekly_scoped_shares` by the original index in `limits`. A
+constraint reading can carry the optional schema-v1 field `used_percent_of_weekly`, a
+number from 0 to 100. It measures percentage points of the overall weekly limit, not
+percent of the model allowance. Provider IDs and descriptions are not stored.
+
+If a scoped credit is unexpired and expires before the overall weekly constraint's scheduled
+reset, planning assumes the reported give-back is already available. It adds that many
+percentage points to the weekly forecast until the credit expires, up to the amount used.
+Multiple credits cannot return the same observed usage twice. No share means no extra
+capacity. This approximation does not predict a redemption time or assume future usage is
+refunded. It leaves observed usage, scheduled resets, and provider blocks unchanged. The
+JSON snapshot reports any applied amount as `derived.constraints[].planned_give_back_pct`.
+
+For example, a Fable reset refills the session (5h) and the Fable allowance and restores only
+Fable's contribution to the overall weekly limit. Configure it with aliases that identify
+your own pool and login. The aliases and path below are fictional.
+
+```yaml
+schema_version: 1
+accounts:
+  example-team: {home_contexts: [work]}
+pools:
+  example-claude:
+    account: example-team
+    kind: subscription
+    constraints: [example-team:5h, example-team:weekly, example-team:fable-weekly]
+    collector:
+      type: claude-oauth-usage
+      config_dir: ~/.example-claude
+      windows:
+        five_hour: example-team:5h
+        seven_day: example-team:weekly
+        weekly-fable: example-team:fable-weekly
+```
+
+```sh
+corral quota bank example-claude --expires 2027-03-09T07:59:00Z \
+  --refills example-team:5h,example-team:fable-weekly \
+  --gives-back example-team:weekly=example-team:fable-weekly
+```

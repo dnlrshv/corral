@@ -51,10 +51,13 @@ class Window:
 
 
 def window(selectors: tuple[str, ...], label: str, pct: float, resets_at: str | None,
-           minutes: int | None, provider_exhausted: object = None) -> Window:
+           minutes: int | None, provider_exhausted: object = None, *,
+           used_percent_of_weekly: float | None = None) -> Window:
     reading = {"id": "window", "pct_used": pct, "resets_at": resets_at, "window_minutes": minutes}
     if type(provider_exhausted) is bool:
         reading["provider_exhausted"] = provider_exhausted
+    if used_percent_of_weekly is not None:
+        reading["used_percent_of_weekly"] = used_percent_of_weekly
     normalized = validate_constraint(reading)
     del normalized["id"]
     return Window(selectors, label, normalized)

@@ -1,0 +1,135 @@
+# Quota display
+
+A small desk screen that shows the corral quota snapshot: one box per pool
+with the percentage used, a usage bar, the time until reset and the pace. It
+runs on its own from any USB charger and polls a read-only relay over Wi-Fi.
+
+```
+corral aggregator ──(read token, tailnet)──> relay.py ──(LAN, display token)──> ESP32 screen
+GET /v1/quota/snapshot                       GET /display.json                  polls every 60 s
+```
+
+- `relay.py` turns the snapshot into display rows. All quota logic lives here,
+  so most layout and wording changes need no firmware flash. Standard library
+  only.
+- `firmware/` draws the rows. It is written for the Waveshare
+  **ESP32-S3-LCD-3.16** (ESP32-S3R8, 16 MB flash, 8 MB PSRAM, 320×820 ST7701
+  RGB panel) and is built with PlatformIO (Arduino-ESP32 3.x via pioarduino).
+
+The screen never holds the aggregator's read token. It only knows the relay's
+own display token.
+
+## What the screen shows
+
+These rules are implemented in `relay.py` and checked by
+`tests/test_quota_display_relay.py`.
+
+- **Order** follows `QUOTA_DISPLAY_POOLS`. Pools not listed are hidden, unless
+  the list contains `*`. With no list, every pool is shown, sorted by name.
+- **Subscription pools** (kind `w`) show the binding constraint, which is
+  corral's `derived.binding` or else the most used constraint:
+  - the big number is the percentage **used**, clamped to 0–100;
+  - `reset` is the time until `resets_at`, or `not started` for an idle window;
+  - **pace and colour** are taken from the first rule that matches:
+    1. it is blocked (`blocked_until` in the future): red, `blocked 2h`;
+    2. it is 100% used: red, `full until reset`;
+    3. it runs out before reset (`exhausts_at` < `resets_at`): `100% in 17h`,
+       red if that is within 24 h, otherwise amber;
+    4. there is a projection: `~67% at reset`, green if at least 15% is
+       projected to be left, otherwise amber;
+    5. otherwise green, with no pace text;
+  - `p5` is the percentage used of an active `5h` window that is not the
+    binding one. It is drawn as a thin blue bar. It is -1 when there is no such
+    window or it is idle.
+- **Metered pools** (kind `b`) show their balance. The colour is red at zero or
+  below, amber under 5, and green otherwise.
+- **Flags**: a collector diagnostic (`timeout`, `unavailable`), else `est.` for
+  estimated readings, else any confidence other than live or cached. Readings
+  older than 3 h show their age instead.
+- If the relay cannot reach the aggregator, it still answers with `ok: false`
+  and a short error class name. The screen then greys out the boxes it has and
+  shows the problem in its footer. The screen also greys out its data when it
+  has heard nothing for 10 minutes.
+- `brightness` follows `QUOTA_DISPLAY_BRIGHTNESS` by day and
+  `QUOTA_DISPLAY_NIGHT_BRIGHTNESS` during `QUOTA_DISPLAY_NIGHT_HOURS`, in the
+  relay host's local time.
+- `rotation` (0–3) turns the picture. In landscape the screen uses four
+  columns of compact boxes.
+
+## Relay
+
+Run it on a host that can reach the aggregator and the screen's network:
+
+```sh
+export CORRAL_QUOTA_SNAPSHOT_URL=http://100.x.y.z:8787/v1/quota/snapshot
+export CORRAL_QUOTA_READ_TOKEN=...         # the aggregator's read token
+export QUOTA_DISPLAY_TOKEN=...             # shared with the screen
+export QUOTA_DISPLAY_BIND=0.0.0.0          # default 127.0.0.1
+export QUOTA_DISPLAY_PORT=8788
+export QUOTA_DISPLAY_POOLS="pool-a,pool-b,metered-c"
+export QUOTA_DISPLAY_LABELS="pool-a=Pool A,metered-c=Credits"
+python3 relay.py --print                   # one-off: print the display JSON
+python3 relay.py                           # serve GET /display.json and /healthz
+```
+
+Other optional settings: `QUOTA_DISPLAY_TITLE`, `QUOTA_DISPLAY_ROTATION`,
+`QUOTA_DISPLAY_BRIGHTNESS` (default 200), `QUOTA_DISPLAY_NIGHT_BRIGHTNESS`
+(default 40) and `QUOTA_DISPLAY_NIGHT_HOURS` (default `23-7`).
+
+The relay only serves GET. `/display.json` requires
+`Authorization: Bearer $QUOTA_DISPLAY_TOKEN` when that variable is set. Keep
+the relay on a trusted LAN: the display token travels in plain HTTP. It caches
+the snapshot for 20 seconds.
+
+To keep it running on macOS, use a LaunchAgent with `KeepAlive`, as you would
+for `corral quota serve`. Have it run a small wrapper script that sources the
+two token files and then runs `exec python3 relay.py`.
+
+## Firmware
+
+```sh
+cd firmware
+cp include/secrets.example.h include/secrets.h   # git-ignored: Wi-Fi, relay URLs, tokens
+pio run -e usb                                   # build
+```
+
+**First flash over USB.** Use a USB-C cable that carries data: a charge-only
+cable powers the board, but it never appears as a serial port. Flash the merged
+image at offset 0. Flashing the separate bootloader with a forced flash mode
+leaves the board boot-looping (`ets_loader.c 78`).
+
+```sh
+esptool --chip esp32s3 --port /dev/cu.usbmodemXXXX -b 921600 \
+  write-flash 0x0 .pio/build/usb/firmware.factory.bin
+```
+
+It is worth backing up the factory firmware first:
+`esptool ... read-flash 0 0x1000000 factory-backup.bin`.
+
+**After that, flash over Wi-Fi.** This needs `OTA_PASSWORD` set in `secrets.h`:
+
+```sh
+pio run -e ota -t upload --upload-port <screen-ip>
+```
+
+**Over USB serial** the firmware also accepts:
+- one line of display JSON (the same schema the relay serves). This is useful
+  for testing without Wi-Fi. The firmware answers `ok`.
+- `#dump`. The firmware sends `DUMP 320 820\n`, followed by the raw RGB565
+  little-endian frame in panel orientation. This gives a screenshot of exactly
+  what the panel shows.
+
+Opening the USB serial port resets the board.
+
+### Hardware notes (Waveshare ESP32-S3-LCD-3.16)
+
+The pin map, RGB timings and the ST7701 init sequence come from Waveshare's
+demo.
+- The ST7701 is configured over a bit-banged 3-wire SPI (9-bit words, mode 0)
+  on CS 0, SCK 2 and SDA 1. Reset is GPIO 16.
+- RGB565 data on D0–D15 is B0–B4 on 21, 5, 45, 48, 47, G0–G5 on 14, 13, 12,
+  11, 10, 9, and R0–R4 on 17, 46, 3, 8, 18. HSYNC 38, VSYNC 39, DE 40,
+  PCLK 41 at 18 MHz.
+- The backlight on GPIO 6 is **active-low** PWM: duty 0 is full brightness.
+  With the polarity reversed, the screen looks blank except for a flash at
+  reset.

@@ -53,8 +53,9 @@ These rules are implemented in `relay.py` and checked by
 - `brightness` follows `QUOTA_DISPLAY_BRIGHTNESS` by day and
   `QUOTA_DISPLAY_NIGHT_BRIGHTNESS` during `QUOTA_DISPLAY_NIGHT_HOURS`, in the
   relay host's local time.
-- `rotation` (0–3) turns the picture. In landscape the screen uses four
-  columns of compact boxes.
+- `rotation` is `-1` by default (`QUOTA_DISPLAY_ROTATION=auto`): the screen
+  follows its accelerometer, like a phone. `0`–`3` fixes the orientation. In
+  landscape, all boxes share a four-column grid.
 
 ## Relay
 
@@ -120,6 +121,22 @@ pio run -e ota -t upload --upload-port <screen-ip>
   what the panel shows.
 
 Opening the USB serial port resets the board.
+
+**Over Wi-Fi** the screen serves, with the same display token:
+- `GET /imu`: the smoothed accelerometer reading in g, plus the automatic and
+  effective rotation. Use it to calibrate the axes.
+- `GET /frame`: the same raw frame as `#dump`.
+
+### Auto-rotation
+
+The QMI8658 accelerometer (I2C SDA 15, SCL 7, address 0x6B) is read every
+250 ms and smoothed.
+- The edge whose axis reads closest to +1 g is "up". The orientation changes
+  only after the new one has held for 1.5 s.
+- A board lying flat, or held near a diagonal, keeps its current orientation.
+- `TOP_AXIS`/`TOP_SIGN` and `RIGHT_AXIS`/`RIGHT_SIGN` in `src/main.cpp` hold the
+  measured axes. On this board, +y points to the top edge and +x points to the
+  left edge.
 
 ### Hardware notes (Waveshare ESP32-S3-LCD-3.16)
 

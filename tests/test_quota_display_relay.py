@@ -150,3 +150,7 @@ def test_http_requires_display_token_and_reports_upstream_failure():
         assert json.load(urllib.request.urlopen(base + "/healthz", timeout=5)) == {"ok": True}
     finally:
         server.shutdown()
+
+
+def test_rotation_setting():
+    assert [relay.parse_rotation(v) for v in ("auto", "", "0", "1", "3", "5")] == [-1, -1, 0, 1, 3, 1]

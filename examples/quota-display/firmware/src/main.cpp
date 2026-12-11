@@ -14,8 +14,10 @@
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <HTTPClient.h>
+#include <WebServer.h>
 #include <WiFi.h>
 
+#include "imu.h"
 #include "panel.h"
 
 #if __has_include("secrets.h")
@@ -32,6 +34,15 @@ constexpr uint32_t REDRAW_EVERY_MS = 30 * 1000;
 constexpr uint32_t STALE_AFTER_MS = 10 * 60 * 1000;
 constexpr uint16_t HTTP_TIMEOUT_MS = 6000;
 constexpr int MAX_ROWS = 12;
+constexpr uint32_t IMU_EVERY_MS = 250;
+constexpr uint32_t ROTATE_AFTER_MS = 1500;
+
+// Accelerometer axes, as measured on this board: reading per g along the panel's
+// top edge (native portrait top) and along its right edge. Axis 0..2 = x, y, z.
+constexpr int TOP_AXIS = 1;
+constexpr float TOP_SIGN = 1.0f;  // +y points to the top edge (right-handed with +z into the screen)
+constexpr int RIGHT_AXIS = 0;
+constexpr float RIGHT_SIGN = -1.0f;  // measured: +x points to the panel's left edge
 
 uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
@@ -70,7 +81,7 @@ struct Screen {
   String updated;
   String error;
   bool ok = false;
-  int rotation = 0;
+  int rotation = -1;  // -1 = follow the accelerometer
   int brightness = 200;
   Row rows[MAX_ROWS];
   int count = 0;
@@ -83,6 +94,23 @@ String lastProblem = "starting";
 String dataSource;
 String serialLine;
 int preferredUrl = 0;
+WebServer web(80);
+bool haveImu = false;
+float acc[3] = {0, 0, 0};
+int autoRotation = 0, candidate = 0;
+uint32_t candidateSince = 0, lastImuMs = 0;
+
+int rotationNow() { return screen.rotation >= 0 ? screen.rotation : autoRotation; }
+
+// Which edge points up, from the smoothed gravity reading (it reads +1 g upwards).
+// Lying flat or ambiguous keeps the current orientation.
+int orientationFrom(const float a[3], int current) {
+  float top = TOP_SIGN * a[TOP_AXIS], right = RIGHT_SIGN * a[RIGHT_AXIS];
+  float at = fabsf(top), ar = fabsf(right);
+  if (max(at, ar) < 0.5f || fabsf(at - ar) < 0.2f) return current;
+  if (at > ar) return top > 0 ? 0 : 2;
+  return right > 0 ? 1 : 3;  // right edge up: content rotated so that edge is its top
+}
 
 String ascii(const char *text) {
   // Adafruit GFX fonts cover printable ASCII only.
@@ -113,7 +141,7 @@ bool parse(const char *json, size_t len, const String &source) {
   screen.updated = ascii(doc["updated"] | "");
   screen.error = ascii(doc["error"] | "");
   screen.ok = doc["ok"] | false;
-  screen.rotation = (doc["rotation"] | 0) & 3;
+  screen.rotation = constrain(doc["rotation"] | -1, -1, 3);
   screen.brightness = constrain(doc["brightness"] | 200, 0, 255);
   JsonArray rows = doc["rows"].as<JsonArray>();
   screen.count = 0;
@@ -181,14 +209,20 @@ void drawWindow(const Row &r, int x, int y, int w, int h, bool stale) {
   const uint16_t main = stale ? C_DIM : r.color, pace = stale ? C_DIM : r.pc, blue = stale ? C_DIM : C_BLUE;
   const int left = x + 9, right = x + w - 9, inner = w - 18;
   box(x, y, w, h, main);
-  if (h < 150) {  // compact: landscape grids
-    text(fit(r.name, inner - 60, &FreeSansBold9pt7b), left, y + 22, &FreeSansBold9pt7b, C_TEXT);
-    textRight(r.big + "%", right, y + 24, &FreeSansBold12pt7b, main);
-    bar(left, y + 31, inner, 6, r.pct, main);
-    if (r.p5 >= 0) bar(left, y + 39, inner, 3, r.p5, blue);
-    text(r.reset, left, y + h - 10, &FreeSans9pt7b, C_TEXT);
-    textRight(fit(r.pace, inner - textWidth(r.reset, &FreeSans9pt7b) - 8, &FreeSans9pt7b), right, y + h - 10,
-              &FreeSans9pt7b, pace);
+  if (h < 150) {  // landscape grids: name / big + reset / bar / pace
+    const GFXfont *nf = textWidth(r.name, &FreeSansBold12pt7b) <= inner - 50 ? &FreeSansBold12pt7b : &FreeSansBold9pt7b;
+    text(fit(r.name, inner - 50, nf), left, y + 26, nf, C_TEXT);
+    if (r.flag.length()) textRight(r.flag, right, y + 25, &FreeSans9pt7b, C_AMBER);
+    text(r.big, left, y + 63, &FreeSansBold18pt7b, main);
+    if (r.pct >= 0) text("%", left + textWidth(r.big, &FreeSansBold18pt7b) + 2, y + 63, &FreeSans9pt7b, main);
+    textRight("resets in", right, y + 44, &FreeSans9pt7b, C_DIM);
+    textRight(r.reset, right, y + 64, &FreeSansBold9pt7b, C_TEXT);
+    bar(left, y + 72, inner, 8, r.pct, main);
+    if (r.p5 >= 0) bar(left, y + 83, inner, 3, r.p5, blue);
+    String five = r.p5 >= 0 ? "5h " + String(r.p5) + "%" : "";
+    int fw = five.length() ? textWidth(five, &FreeSans9pt7b) + 8 : 0;
+    if (r.pace.length()) text(fit(r.pace, inner - fw, &FreeSans9pt7b), left, y + h - 10, &FreeSans9pt7b, pace);
+    if (fw) textRight(five, right, y + h - 10, &FreeSans9pt7b, blue);
     return;
   }
   // name, then window + flag
@@ -221,6 +255,11 @@ void drawBalance(const Row &r, int x, int y, int w, int h, bool stale) {
   box(x, y, w, h, main);
   text(fit(r.name, inner, &FreeSansBold9pt7b), left, y + 24, &FreeSansBold9pt7b, C_TEXT);
   if (r.flag.length()) textRight(r.flag, right, y + 24, &FreeSans9pt7b, C_AMBER);
+  if (h >= 100) {
+    text(r.big, left, y + 72, &FreeSansBold24pt7b, main);
+    if (r.pace.length()) text(r.pace, left, y + h - 10, &FreeSans9pt7b, stale ? C_DIM : r.pc);
+    return;
+  }
   text(r.big, left, y + h - 12, &FreeSansBold18pt7b, main);
   if (r.pace.length() && textWidth(r.big, &FreeSansBold18pt7b) + textWidth(r.pace, &FreeSans9pt7b) + 8 < inner)
     textRight(r.pace, right, y + h - 12, &FreeSans9pt7b, stale ? C_DIM : r.pc);
@@ -234,7 +273,7 @@ String ago(uint32_t ms) {
 }
 
 void draw() {
-  canvas->setRotation(screen.rotation);
+  canvas->setRotation(rotationNow());
   canvas->fillScreen(C_BG);
   const int W = canvas->width(), H = canvas->height();
   const int headerH = 40, footerH = 26;
@@ -253,9 +292,10 @@ void draw() {
 #endif
     textRight(msg, W / 2 + textWidth(msg, &FreeSans9pt7b) / 2, H / 2, &FreeSans9pt7b, C_DIM);
   } else {
-    const int cols = W >= 600 ? 4 : 2, gap = 6;
+    const bool wide = W >= 600;
+    const int cols = wide ? 4 : 2, gap = 6;
     int nw = 0, nb = 0;
-    for (int i = 0; i < screen.count; ++i) (screen.rows[i].balance ? nb : nw)++;
+    for (int i = 0; i < screen.count; ++i) (screen.rows[i].balance && !wide ? nb : nw)++;
     const int wRows = (nw + cols - 1) / cols, bRows = (nb + cols - 1) / cols;
     const int bh = 64, top = headerH + gap, bottom = H - footerH - gap;
     const int cw = (W - gap * (cols + 1)) / cols;
@@ -264,14 +304,15 @@ void draw() {
     int wi = 0, bi = 0;
     for (int i = 0; i < screen.count; ++i) {
       const Row &r = screen.rows[i];
-      if (r.balance) {
+      if (r.balance && !wide) {
         int x = gap + (bi % cols) * (cw + gap);
         int y = top + wRows * (wh + gap) + (bi / cols) * (bh + gap);
         drawBalance(r, x, y, cw, bh, stale);
         ++bi;
       } else {
         int x = gap + (wi % cols) * (cw + gap), y = top + (wi / cols) * (wh + gap);
-        drawWindow(r, x, y, cw, wh, stale);
+        if (r.balance) drawBalance(r, x, y, cw, wh, stale);
+        else drawWindow(r, x, y, cw, wh, stale);
         ++wi;
       }
     }
@@ -357,6 +398,55 @@ void pollSerial() {
   }
 }
 
+void pollImu() {
+  if (!haveImu || millis() - lastImuMs < IMU_EVERY_MS) return;
+  lastImuMs = millis();
+  float x, y, z;
+  if (!imuRead(x, y, z)) return;
+  const float k = 0.3f;  // smoothing
+  acc[0] += k * (x - acc[0]);
+  acc[1] += k * (y - acc[1]);
+  acc[2] += k * (z - acc[2]);
+  int next = orientationFrom(acc, autoRotation);
+  if (next != candidate) {
+    candidate = next;
+    candidateSince = millis();
+  } else if (next != autoRotation && millis() - candidateSince >= ROTATE_AFTER_MS) {
+    autoRotation = next;
+    if (screen.rotation < 0) draw();
+  }
+}
+
+bool webAuthorized() {
+  if (!strlen(DISPLAY_TOKEN)) return true;
+  if (web.header("Authorization") == String("Bearer ") + DISPLAY_TOKEN) return true;
+  web.send(401, "application/json", "{\"error\":\"unauthorized\"}");
+  return false;
+}
+
+void startWeb() {
+  static const char *headers[] = {"Authorization"};
+  web.collectHeaders(headers, 1);
+  web.on("/imu", [] {
+    if (!webAuthorized()) return;
+    char body[200];
+    snprintf(body, sizeof body,
+             "{\"imu\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"auto\":%d,\"candidate\":%d,\"rotation\":%d}",
+             haveImu ? "true" : "false", acc[0], acc[1], acc[2], autoRotation, candidate, rotationNow());
+    web.send(200, "application/json", body);
+  });
+  web.on("/frame", [] {
+    if (!webAuthorized()) return;
+    // Raw RGB565 little-endian frame, 320x820, panel orientation.
+    const size_t n = PANEL_WIDTH * PANEL_HEIGHT * 2;
+    web.setContentLength(n);
+    web.send(200, "application/octet-stream", "");
+    const uint8_t *buf = (const uint8_t *)canvas->getBuffer();
+    for (size_t off = 0; off < n; off += 4096) web.client().write(buf + off, min((size_t)4096, n - off));
+  });
+  web.begin();
+}
+
 }  // namespace
 
 void setup() {
@@ -368,6 +458,8 @@ void setup() {
     Serial.println("no memory for frame buffer");
     return;
   }
+  haveImu = imuBegin();
+  Serial.println(haveImu ? "imu ok" : "imu missing");
   draw();
 
 #ifndef NO_SECRETS
@@ -400,10 +492,17 @@ void loop() {
         otaStarted = true;
       }
       lastFetchMs = millis() - FETCH_EVERY_MS;  // fetch now
+      static bool webStarted = false;
+      if (!webStarted) {
+        startWeb();
+        webStarted = true;
+      }
     }
   }
   if (otaStarted) ArduinoOTA.handle();
+  web.handleClient();
   pollSerial();
+  pollImu();
   if (millis() - lastFetchMs >= FETCH_EVERY_MS) {
     fetch();
     draw();

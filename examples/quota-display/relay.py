@@ -178,6 +178,14 @@ def parse_map(text: str) -> dict[str, str]:
     return result
 
 
+def parse_rotation(value: str) -> int:
+    """'auto' (or anything unparsable) -> -1, so the screen follows its accelerometer; else 0-3."""
+    try:
+        return int(value) % 4
+    except ValueError:
+        return -1
+
+
 def brightness_for(hour: int, day: int, night: int, night_hours: str) -> int:
     start, sep, end = night_hours.partition("-")
     try:
@@ -197,7 +205,7 @@ class Relay:
         self.display_token = env.get("QUOTA_DISPLAY_TOKEN", "")
         self.order = [p.strip() for p in env.get("QUOTA_DISPLAY_POOLS", "").split(",") if p.strip()]
         self.labels = parse_map(env.get("QUOTA_DISPLAY_LABELS", ""))
-        self.rotation = int(env.get("QUOTA_DISPLAY_ROTATION", "0")) % 4
+        self.rotation = parse_rotation(env.get("QUOTA_DISPLAY_ROTATION", "auto"))
         self.day = int(env.get("QUOTA_DISPLAY_BRIGHTNESS", "200"))
         self.night = int(env.get("QUOTA_DISPLAY_NIGHT_BRIGHTNESS", "40"))
         self.night_hours = env.get("QUOTA_DISPLAY_NIGHT_HOURS", "23-7")

@@ -186,16 +186,43 @@ def parse_rotation(value: str) -> int:
         return -1
 
 
-def brightness_for(hour: int, day: int, night: int, night_hours: str) -> int:
+def _minutes(text: str) -> int:
+    hours, _, minutes = text.strip().partition(":")
+    return int(hours) * 60 + (int(minutes) if minutes else 0)
+
+
+def brightness_for(minute_of_day: int, day: int, night: int, night_hours: str) -> int:
+    """Night brightness inside NIGHT_HOURS ("23-7" or "00:00-07:30", may wrap midnight)."""
     start, sep, end = night_hours.partition("-")
     try:
-        first, last = int(start), int(end)
+        first, last = _minutes(start), _minutes(end)
     except ValueError:
         return day
-    if not sep:
+    if not sep or first == last:
         return day
-    is_night = (first <= hour < last) if first <= last else (hour >= first or hour < last)
-    return night if is_night else day
+    inside = first <= minute_of_day < last if first < last else (minute_of_day >= first or minute_of_day < last)
+    return night if inside else day
+
+
+def screens_awake() -> bool | None:
+    """True if any display of this Mac is awake, False if all sleep, None if unknown."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+        cg.CGGetOnlineDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                                              ctypes.POINTER(ctypes.c_uint32)]
+        cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayIsAsleep.restype = ctypes.c_bool
+        ids, count = (ctypes.c_uint32 * 16)(), ctypes.c_uint32()
+        if cg.CGGetOnlineDisplayList(16, ids, ctypes.byref(count)) != 0:
+            return None
+        return any(not cg.CGDisplayIsAsleep(ids[i]) for i in range(count.value))
+    except (OSError, AttributeError):
+        return None
 
 
 class Relay:
@@ -209,6 +236,8 @@ class Relay:
         self.day = int(env.get("QUOTA_DISPLAY_BRIGHTNESS", "200"))
         self.night = int(env.get("QUOTA_DISPLAY_NIGHT_BRIGHTNESS", "40"))
         self.night_hours = env.get("QUOTA_DISPLAY_NIGHT_HOURS", "23-7")
+        self.follow_screens = env.get("QUOTA_DISPLAY_FOLLOW_SCREENS", "0") == "1"
+        self.screens = screens_awake
         self.title = env.get("QUOTA_DISPLAY_TITLE", "AI quota")
         self._lock = threading.Lock()
         self._cached: tuple[float, dict] | None = None
@@ -237,7 +266,7 @@ class Relay:
             "title": self.title,
             "updated": local.strftime("%H:%M"),
             "rotation": self.rotation,
-            "brightness": max(0, min(255, brightness_for(local.hour, self.day, self.night, self.night_hours))),
+            "brightness": self.brightness(local),
             "ok": True,
             "error": "",
             "rows": [],
@@ -252,6 +281,15 @@ class Relay:
             payload["updated"] = as_of.astimezone().strftime("%H:%M")
         payload["rows"] = build_rows(snapshot, now, self.order, self.labels)
         return payload
+
+    def brightness(self, local: datetime) -> int:
+        """Follow this host's screens when asked and known; otherwise the night schedule."""
+        awake = self.screens() if self.follow_screens else None
+        if awake is not None:
+            value = self.day if awake else 0
+        else:
+            value = brightness_for(local.hour * 60 + local.minute, self.day, self.night, self.night_hours)
+        return max(0, min(255, value))
 
     def authorized(self, header: str | None) -> bool:
         if not self.display_token:

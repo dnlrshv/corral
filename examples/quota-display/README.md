@@ -6,7 +6,7 @@ runs on its own from any USB charger and polls a read-only relay over Wi-Fi.
 
 ```
 corral aggregator ──(read token, tailnet)──> relay.py ──(LAN, display token)──> ESP32 screen
-GET /v1/quota/snapshot                       GET /display.json                  polls every 60 s
+GET /v1/quota/snapshot                       GET /display.json                  polls every 15 s
 ```
 
 - `relay.py` turns the snapshot into display rows. All quota logic lives here,
@@ -50,9 +50,13 @@ These rules are implemented in `relay.py` and checked by
   and a short error class name. The screen then greys out the boxes it has and
   shows the problem in its footer. The screen also greys out its data when it
   has heard nothing for 10 minutes.
-- `brightness` follows `QUOTA_DISPLAY_BRIGHTNESS` by day and
-  `QUOTA_DISPLAY_NIGHT_BRIGHTNESS` during `QUOTA_DISPLAY_NIGHT_HOURS`, in the
-  relay host's local time.
+- `brightness`: with `QUOTA_DISPLAY_FOLLOW_SCREENS=1` on macOS, it is
+  `QUOTA_DISPLAY_BRIGHTNESS` while any display of the relay host is awake and
+  0 (backlight off) while they all sleep. Without that setting, or when the
+  display state is unknown, it is `QUOTA_DISPLAY_BRIGHTNESS` by day and
+  `QUOTA_DISPLAY_NIGHT_BRIGHTNESS` during `QUOTA_DISPLAY_NIGHT_HOURS`
+  (`23-7` or `00:00-07:30`, local time, may wrap midnight). The screen polls
+  every 15 s, so it follows within about that long.
 - `rotation` is `-1` by default (`QUOTA_DISPLAY_ROTATION=auto`): the screen
   follows its accelerometer, like a phone. `0`–`3` fixes the orientation. In
   landscape, all boxes share a four-column grid.
@@ -74,6 +78,7 @@ python3 relay.py                           # serve GET /display.json and /health
 ```
 
 Other optional settings: `QUOTA_DISPLAY_TITLE`, `QUOTA_DISPLAY_ROTATION`,
+`QUOTA_DISPLAY_FOLLOW_SCREENS`,
 `QUOTA_DISPLAY_BRIGHTNESS` (default 200), `QUOTA_DISPLAY_NIGHT_BRIGHTNESS`
 (default 40) and `QUOTA_DISPLAY_NIGHT_HOURS` (default `23-7`).
 

@@ -29,7 +29,7 @@
 
 namespace {
 
-constexpr uint32_t FETCH_EVERY_MS = 60 * 1000;
+constexpr uint32_t FETCH_EVERY_MS = 15 * 1000;
 constexpr uint32_t REDRAW_EVERY_MS = 30 * 1000;
 constexpr uint32_t STALE_AFTER_MS = 10 * 60 * 1000;
 constexpr uint16_t HTTP_TIMEOUT_MS = 6000;

@@ -122,10 +122,32 @@ def test_duration_format():
 
 
 def test_night_brightness_wraps_midnight():
-    assert relay.brightness_for(23, 200, 40, "23-7") == 40
-    assert relay.brightness_for(3, 200, 40, "23-7") == 40
-    assert relay.brightness_for(7, 200, 40, "23-7") == 200
-    assert relay.brightness_for(12, 200, 40, "bad") == 200
+    assert relay.brightness_for(23 * 60, 200, 40, "23-7") == 40
+    assert relay.brightness_for(3 * 60, 200, 40, "23-7") == 40
+    assert relay.brightness_for(7 * 60, 200, 40, "23-7") == 200
+    assert relay.brightness_for(12 * 60, 200, 40, "bad") == 200
+
+
+def test_night_hours_with_minutes():
+    assert relay.brightness_for(0, 200, 0, "00:00-07:30") == 0
+    assert relay.brightness_for(7 * 60 + 29, 200, 0, "00:00-07:30") == 0
+    assert relay.brightness_for(7 * 60 + 30, 200, 0, "00:00-07:30") == 200
+    assert relay.brightness_for(23 * 60 + 59, 200, 0, "00:00-07:30") == 200
+
+
+def test_brightness_follows_screens_then_falls_back_to_schedule():
+    r = relay.Relay({"CORRAL_QUOTA_SNAPSHOT_URL": "http://x", "QUOTA_DISPLAY_FOLLOW_SCREENS": "1",
+                     "QUOTA_DISPLAY_NIGHT_HOURS": "00:00-07:30", "QUOTA_DISPLAY_NIGHT_BRIGHTNESS": "0"})
+    night, noon = datetime(2026, 12, 11, 3, 0), datetime(2026, 12, 11, 12, 0)
+    r.screens = lambda: True
+    assert r.brightness(night) == 200
+    r.screens = lambda: False
+    assert r.brightness(noon) == 0
+    r.screens = lambda: None
+    assert (r.brightness(night), r.brightness(noon)) == (0, 200)
+    r.follow_screens = False
+    r.screens = lambda: False
+    assert r.brightness(noon) == 200
 
 
 def _serve(env):

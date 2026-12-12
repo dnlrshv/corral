@@ -1,0 +1,294 @@
+# Corral menu-bar app — design spec (draft 2)
+
+Status: design draft. Nothing in this document is implemented yet.
+Requirement IDs (`APP-…`) are stable: tests and reviews cite them. IDs that
+draft 1 had and draft 2 dropped are listed in §12 and are not reused.
+
+## 1. Problem
+
+Quota collection depends on several logins that expire or break without
+anyone noticing:
+
+- Claude Code renews its OAuth access token (about 8 h) only while that login
+  is in use.
+  - An account that sits idle loses its readings with `auth_expired`. That
+    includes an account that has already hit its weekly limit.
+  - The collector only reads the token. It cannot renew it.
+  - After a rejected token, the collector holds off for an hour, so a fixed
+    login can still look broken for up to an hour.
+- The Codex and Antigravity CLIs keep their own logins. When those break, the
+  collectors fall back to older readings and report no auth error at all.
+- Metered API keys live in an environment file that launchd scripts source.
+
+The owner finds out late, usually from a screen that says `auth_expired`. Then
+they need a terminal session to fix it.
+
+## 2. Goals and non-goals
+
+Goals for v1:
+
+1. Show the quota state at a glance in the macOS menu bar. Show the full
+   per-pool view in a popover.
+2. Show every local credential that quota collection depends on, with its
+   state.
+3. Fix credential problems from the app: sign in, renew, or enter an API key.
+   No hand-typed terminal commands.
+4. Keep Claude logins fresh, so that an idle account never drops its readings.
+5. Reuse corral's existing collectors, aggregator and display logic. The app
+   is a native shell around them. It is not a second implementation.
+
+Non-goals for v1:
+
+- Running the aggregator or the collectors. The existing LaunchAgents keep
+  doing that; the app is a viewer and login manager on top of them.
+- Routing, advice tuning and `corral quota run`. These stay in the CLI.
+- Bundling Python. The app uses an installed `corral` (`uv tool install`).
+- Distribution outside the owner's machines. Builds are local.
+- Implementing any provider's OAuth flow or client ID. Sign-in and renewal
+  always go through the provider's own CLI.
+- Signing in on another host. Remote pools show their state only.
+- Windows and Linux.
+
+## 3. Architecture
+
+```
+                ┌────────────── Corral.app (Swift, MenuBarExtra) ──────────────┐
+ menu bar / popover ← aggregator GET /v1/quota/display (read token)             │
+ Logins panel ────── corral quota check --json   (local, credential-free output)│
+              ────── provider CLIs in Terminal (claude auth login | codex login │
+                     | agy login)                                               │
+              ────── corral quota collect --only <collector> --force            │
+ Keychain ────────── API keys (SecItemAdd) → collectors (keychain_service)      │
+                └───────────────────────────────────────────────────────────────┘
+ LaunchAgents (unchanged): corral quota serve, corral quota collect [--push]
+```
+
+- **corral (Python)** keeps all quota logic: collectors, Store, engine and
+  aggregator. v1 adds:
+  - a display route on the aggregator (§5);
+  - `corral quota check --json`, a local credential report (§6);
+  - `--force` on `collect` and keychain keys for metered and command
+    collectors (§7).
+- **The aggregator stays credential-free.** It never reads login files or
+  keychains. Credential state is checked on the host that holds the
+  credentials, by the app running `check --json` there.
+- **Corral.app (Swift, macOS 14+)** has a menu bar item and popover, a Logins
+  panel and Settings.
+- **The quota display relay** (`examples/quota-display`) becomes a thin LAN
+  proxy of the display route. The ESP32 screen and the app then show the same
+  rows. Screen-only settings (rotation, brightness, following the relay host's
+  screens) stay in the relay.
+
+## 4. Requirements: menu bar and popover
+
+- **APP-1.** The menu-bar title shows the most urgent pool as `<label>
+  <used>%`, coloured like its box.
+  - Most urgent is the first match: red before amber before green, then
+    earliest `exhausts_at`, then highest percent used.
+  - Rows without a `pool` field (APP-13) are never chosen.
+  - If every pool is green, the title shows a neutral icon only.
+- **APP-2.** The popover shows one box per pool, in the order the display
+  route returns, with the same fields and colours.
+- **APP-3.** The app fetches the display route every 30 s, and once more each
+  time the popover opens.
+  - When the aggregator is unreachable, the boxes grey out and the footer says
+    so with the time of the last success. This matches the display firmware.
+- **APP-4.** A pool whose row carries a credential diagnostic
+  (`auth_expired`, `no_credential`), or whose local credential state
+  (APP-21) is not `ok`, shows a "Fix" action. It opens that credential in the
+  Logins panel.
+
+## 5. Requirements: display route (corral)
+
+- **APP-10.** `corral quota serve` adds `GET /v1/quota/display`.
+  - It returns the row schema that `examples/quota-display/relay.py` produces
+    today (schema v2), extended by APP-13.
+  - It reads the same Store as `/v1/quota/snapshot` and uses the same read
+    token.
+  - Pool order and labels come from an optional `display:` block in
+    `quota.yaml` (`order`, `labels`). Without it, the order is the pools'
+    order in `quota.yaml` and labels are the defaults `relay.py` uses today.
+- **APP-11.** The row logic moves from `relay.py` into the corral package.
+  - Output for existing fields is unchanged. The tests in
+    `tests/test_quota_display_relay.py` move with it.
+  - `relay.py` proxies the route for LAN screens. Its `QUOTA_DISPLAY_POOLS`
+    and `QUOTA_DISPLAY_LABELS` variables still override order and labels.
+- **APP-13.** Each row gains three optional fields. Older firmware ignores
+  unknown keys, so the schema version stays 2.
+  - `pool`: the pool id;
+  - `diagnostic`: the reading's diagnostic, untruncated (`auth_expired`,
+    `no_credential`, `unavailable`, …), or absent;
+  - `exhausts_at`: ISO 8601 time from the engine's `derived` block, or absent.
+
+  The display's short `flag` text is unchanged.
+
+## 6. Requirements: credentials
+
+Each local collector depends on one credential. corral reports its state on
+the host that holds it. The app shows the state and offers a fix.
+
+- **APP-20.** `corral quota check --json` prints one entry per configured
+  collector that runs on this host.
+  - Fields: `collector` (the name `--only` accepts), `pools`, `kind`, `state`,
+    `renewable`, `expires_at`, `account_hint`, `last_error`, `fix`.
+  - `kind` is one of `claude-oauth`, `codex-login`, `agy-login`, `api-key`,
+    `token-plan`, `command`.
+  - `account_hint` is a non-identifying label such as the subscription type
+    (`team`, `max`). It is never an email address or account id.
+  - `last_error` is the diagnostic code of the source's last failed poll, if
+    any.
+  - The output never contains a token, key, refresh token or file contents.
+  - The existing human-readable `check` output is unchanged.
+- **APP-21.** States, per kind:
+
+  | kind | how the state is found | states used |
+  |---|---|---|
+  | `claude-oauth` | the stored credential record: `expiresAt`, whether a refresh token exists, `subscriptionType` → `account_hint`; plus the last poll's diagnostic | `ok`, `expiring`, `expired`, `missing` |
+  | `codex-login` | binary and folder exist; last live poll; optionally `codex login status` exit code (output discarded) | `ok`, `unknown`, `missing` |
+  | `agy-login` | binary and folder exist; last live poll | `ok`, `unknown`, `missing` |
+  | `api-key`, `token-plan` | key present (environment or keychain); last poll's 401/403 | `ok`, `expired`, `missing` |
+  | `command` | binary exists; last poll | `ok`, `unknown`, `missing` |
+
+  - `ok`: usable, and not expiring within 2 h.
+  - `expiring`: usable, but `expires_at` is within 2 h.
+  - `expired`: past `expires_at`, or the provider rejected it on the last
+    poll.
+  - `missing`: no credential, binary or folder found.
+  - `unknown`: the last poll failed for a reason that may or may not be the
+    login (`unavailable`, `parse_error`, a reading that fell back to cached
+    data).
+  - `renewable` is `true` for `claude-oauth` when a refresh token exists. An
+    expired, renewable credential is fixed by renewal (APP-23); an expired one
+    without a refresh token needs sign-in (APP-22).
+- **APP-21a.** The app shows `remote` for pools that appear in the display
+  route but in no local `check` entry, with the age of their last reading.
+  It offers no fix for them, only the hint "sign in on the collecting host".
+- **APP-22.** **Sign in.** For `claude-oauth`, `codex-login` and `agy-login`
+  the Logins panel always offers "Sign in", whatever the state. The app opens
+  Terminal and runs the provider's own command:
+  - `claude auth login`, `codex login` or `agy login`;
+  - with the environment from the pool's `launch.env` in `quota.yaml`
+    (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, …), falling back to the collector's
+    `config_dir` or `home`;
+  - set inline (`env NAME=value … <cmd>`), because Terminal starts a login
+    shell and not the app's environment;
+  - built only from configured paths, each one shell-quoted, because
+    AppleScript `do script` runs a shell string.
+
+  The app never captures Terminal output. When the user returns to the app
+  it re-runs `check --json`, then APP-25.
+- **APP-23.** **Keep fresh.** For each `claude-oauth` credential that is
+  `renewable` and `expiring` or `expired`, and has been idle (its
+  `expires_at` has not moved since the previous check), the app renews it
+  through Claude Code itself, at most once per 30 min per credential.
+  - The command is the cheapest one that refreshes the stored token (Q1),
+    run with that pool's environment as in APP-22.
+  - It runs in a new empty temporary folder, with stdout and stderr
+    discarded, so no project context or hook output is read or kept.
+  - The app logs only the exit status and the new `expires_at`.
+- **APP-24.** **API keys.** For `api-key` and `token-plan` credentials the
+  Logins panel offers "Set key".
+  - The app writes the key with `SecItemAdd` into the login keychain under
+    service `corral:<collector>`. The key never appears on a command line, in
+    a file, a log or the clipboard.
+  - The item's access list trusts `/usr/bin/security`, so corral run from a
+    LaunchAgent can read it without a confirmation prompt.
+  - The user then sets `keychain_service: corral:<collector>` on that
+    collector (APP-30); the panel shows the exact line to add.
+- **APP-25.** After any fix (APP-22 to APP-24), the app runs
+  `corral quota collect --only <collector> --force` (APP-31) and re-reads
+  `check --json` and the display route. The new state is visible within 30 s
+  of the collect finishing.
+
+## 7. Requirements: collectors (corral)
+
+- **APP-30.** `metered-balance`, `alibaba-token-plan` and `command` collectors
+  accept `keychain_service` as an alternative to `auth_env`.
+  - corral reads the key with `security find-generic-password -s <service>
+    -w`, and passes it to `command` children only through the existing
+    `auth_env` environment path.
+  - Setting both is a configuration error.
+  - The source's cache key uses `keychain_service` in place of `auth_env`.
+- **APP-31.** `corral quota collect --only <collector> --force` clears the
+  `POLL_STATE` reservation for the selected sources, then polls as usual.
+  - This bypasses the failure hold-off whatever its length (5 min, 1 h after
+    401/403, 1 h for metered, or a `Retry-After`).
+  - The existing concurrency guard (`claim_poll`) still applies.
+  - Without `--force`, behaviour is unchanged.
+- **APP-32.** The `claude-oauth-usage` collector exposes, through `check
+  --json` only, `expires_at`, `renewable` and `account_hint` from the
+  credential record it already reads.
+
+## 8. Requirements: app settings
+
+- **APP-40.** Settings holds:
+  - the aggregator URL;
+  - the path to `corral` and to `quota.yaml` (defaults: `corral` on `PATH`
+    of a login shell, and corral's default config path);
+  - launch at login, through `SMAppService`.
+- **APP-41.** The app never starts, stops or edits the aggregator or
+  collector LaunchAgents.
+
+## 9. Security and privacy
+
+- **APP-50.** The aggregator read token lives in the keychain
+  (`corral:aggregator-read`).
+  - The app sends it only to the configured aggregator URL, and only if that
+    URL is HTTPS, or HTTP to loopback or a tailnet address (the same rule as
+    `endpoint.aggregator_url`).
+  - Redirects are refused, so the token cannot follow one.
+- **APP-51.** Provider credentials stay where their CLI keeps them. The app
+  stores only metered API keys and the aggregator token, and only in the
+  keychain.
+- **APP-52.** No credential, email address or account id appears in the
+  menu, popover, logs or crash reports. Only `account_hint` does.
+  - Child process output shown in the app is redacted first.
+  - URLs are never logged with their query string.
+- **APP-53.** The public repository holds no host names, addresses, tokens or
+  account aliases from any deployment. The app reads them from local
+  settings.
+- **APP-54.** Keychain items the app creates keep working across rebuilds.
+  Ad-hoc signing gives each build a new identity, so access is granted to
+  `/usr/bin/security` (APP-24), not to the app's own identity. Phase 3
+  verifies this from a LaunchAgent.
+
+## 10. Open questions
+
+- **Q1.** Which command refreshes an expired stored Claude token?
+  - Test `claude auth status` when the org token next expires. It may only
+    read the file.
+  - Fallback: `claude -p` with an empty prompt on the cheapest model, run as
+    in APP-23. On 2026-12-12 such a call refreshed the token even though the
+    account was at its weekly limit.
+  - The spec records whichever command worked.
+
+## 11. Delivery
+
+Each phase is its own PR, with tests derived from the requirements above.
+
+1. **corral pieces:** APP-10, APP-11, APP-13, APP-20, APP-21, APP-30 to
+   APP-32. Python, pytest.
+2. **App shell:** a Swift package under `apps/macos/`, covering APP-1 to
+   APP-4, APP-21a, APP-40, APP-41 and APP-50 to APP-53.
+   - XCTest covers urgency ordering, row decoding, state mapping, the token
+     origin rule and redaction.
+3. **Logins:** APP-22 to APP-25 and APP-54. Each provider gets a manual test
+   script for the interactive parts.
+
+## 12. Changes from draft 1
+
+Draft 2 follows a second-opinion review against the code.
+
+- The credential route on the aggregator (old APP-20) became a local
+  `corral quota check --json`, so the aggregator stays credential-free.
+- Codex and Antigravity get honest states (`ok`/`unknown`/`missing`), because
+  their collectors never report auth errors. "Sign in" is always offered.
+- `--force` clears the poll reservation; the hold-off can be an hour, not
+  5 minutes. `--only` takes a collector name.
+- Rows gain `pool`, `diagnostic` and `exhausts_at` (APP-13).
+- Dropped: the supervisor (old APP-40 to APP-42, phase 4) and moving screen
+  settings into `quota.yaml` (old APP-12). Old APP-43 became part of APP-40.
+- Security: keys written with `SecItemAdd`, isolated renewal, quoted
+  Terminal commands, token origin rule, no redirects.
+- Old Q2 to Q4 now have defaults, pending the owner's confirmation: viewer
+  only, most urgent pool in the title, remote pools show state only.

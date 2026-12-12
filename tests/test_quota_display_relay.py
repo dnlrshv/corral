@@ -1,4 +1,4 @@
-"""Display rules of examples/quota-display/relay.py, as stated in its README."""
+"""LAN relay proxy tests for examples/quota-display/relay.py (APP-11)."""
 
 from __future__ import annotations
 
@@ -7,118 +7,14 @@ import json
 import threading
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
-from http.server import ThreadingHTTPServer
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .conftest import REPO_ROOT
 
 _SPEC = importlib.util.spec_from_file_location("quota_display_relay", REPO_ROOT / "examples" / "quota-display" / "relay.py")
 relay = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(relay)
-
-NOW = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
-
-
-def iso(delta: timedelta | None) -> str | None:
-    return None if delta is None else (NOW + delta).isoformat().replace("+00:00", "Z")
-
-
-def constraint(cid, used, resets=timedelta(days=2), exhausts=None, projected=None, blocked=None):
-    return {"id": cid, "pct_used": used, "resets_at": iso(resets), "exhausts_at": iso(exhausts),
-            "projected_left_at_reset_pct": projected, "blocked_until": iso(blocked)}
-
-
-def window_pool(name, *constraints, binding=None, **extra):
-    return {"pool": name, "kind": "subscription", "effective_confidence": "live", "age_seconds": 60,
-            "derived": {"binding": binding or constraints[0]["id"], "constraints": list(constraints)}, **extra}
-
-
-def balance_pool(name, amount, **extra):
-    return {"pool": name, "kind": "metered", "effective_confidence": "live",
-            "balance": {"amount": amount, "currency": "USD", "mtd_spend": None}, **extra}
-
-
-def rows(*pools, order=(), labels=None):
-    return relay.build_rows({"pools": list(pools)}, NOW, list(order), labels or {})
-
-
-def one(pool):
-    (row,) = rows(pool)
-    return row
-
-
-def test_big_number_is_percent_used_of_binding_window():
-    row = one(window_pool("a", constraint("a:5h", 90), constraint("a:weekly", 76.4), binding="a:weekly"))
-    assert (row["kind"], row["win"], row["big"], row["pct"]) == ("w", "weekly", "76", 76)
-
-
-def test_binding_falls_back_to_most_used_constraint():
-    row = one(window_pool("a", constraint("a:5h", 10), constraint("a:weekly", 60), binding="a:missing"))
-    assert row["win"] == "weekly" and row["pct"] == 60
-
-
-def test_reset_countdown_and_idle_window():
-    assert one(window_pool("a", constraint("a:weekly", 5, resets=timedelta(days=2, hours=11))))["reset"] == "2d 11h"
-    assert one(window_pool("a", constraint("a:5h", 0, resets=None)))["reset"] == "not started"
-
-
-def test_pace_rule_order():
-    blocked = constraint("a:weekly", 100, blocked=timedelta(hours=2))
-    assert (one(window_pool("a", blocked))["color"], one(window_pool("a", blocked))["pace"]) == ("red", "blocked 2h")
-    full = one(window_pool("a", constraint("a:weekly", 100, exhausts=timedelta(0))))
-    assert (full["color"], full["pace"]) == ("red", "full until reset")
-    soon = one(window_pool("a", constraint("a:weekly", 76, exhausts=timedelta(hours=17), projected=-40)))
-    assert (soon["color"], soon["pace"], soon["pc"]) == ("red", "100% in 17h", "red")
-    later = one(window_pool("a", constraint("a:weekly", 50, resets=timedelta(days=5), exhausts=timedelta(days=3))))
-    assert (later["color"], later["pace"]) == ("amber", "100% in 3d")
-    fine = one(window_pool("a", constraint("a:weekly", 53, projected=33.3)))
-    assert (fine["color"], fine["pace"], fine["pc"]) == ("green", "~67% at reset", "grey")
-    tight = one(window_pool("a", constraint("a:weekly", 84, projected=11.5)))
-    assert (tight["color"], tight["pace"]) == ("amber", "~88% at reset")
-    plain = one(window_pool("a", constraint("a:weekly", 20)))
-    assert (plain["color"], plain["pace"]) == ("green", "")
-
-
-def test_exhaustion_after_reset_is_not_a_warning():
-    row = one(window_pool("a", constraint("a:weekly", 40, resets=timedelta(days=1), exhausts=timedelta(days=2), projected=30)))
-    assert row["color"] == "green" and row["pace"] == "~70% at reset"
-
-
-def test_five_hour_bar_only_for_active_non_binding_window():
-    active = window_pool("a", constraint("a:weekly", 70), constraint("a:5h", 83.2, resets=timedelta(hours=3)))
-    assert one(active)["p5"] == 83
-    idle = window_pool("a", constraint("a:weekly", 70), constraint("a:5h", 0, resets=None))
-    assert one(idle)["p5"] == -1
-    binding = window_pool("a", constraint("a:5h", 70, resets=timedelta(hours=3)))
-    assert one(binding)["p5"] == -1
-
-
-def test_balance_colours():
-    assert one(balance_pool("d", 43.38)) == {"kind": "b", "name": "D", "big": "$43.38", "color": "green",
-                                                    "pace": "", "pc": "grey", "flag": ""}
-    assert one(balance_pool("d", 2))["color"] == "amber"
-    empty = one(balance_pool("d", 0))
-    assert (empty["color"], empty["pace"]) == ("red", "empty")
-
-
-def test_flags():
-    assert one(window_pool("a", constraint("a:weekly", 1), diagnostic="timeout"))["flag"] == "timeout"
-    assert one(window_pool("a", constraint("a:weekly", 1), effective_confidence="estimated"))["flag"] == "est."
-    assert one(window_pool("a", constraint("a:weekly", 1), effective_confidence="cached"))["flag"] == ""
-    assert one(window_pool("a", constraint("a:weekly", 1), effective_confidence="stale"))["flag"] == "stale"
-    assert one(window_pool("a", constraint("a:weekly", 1), age_seconds=5 * 3600))["flag"] == "5h old"
-
-
-def test_order_labels_and_hidden_pools():
-    pools = [balance_pool("z", 1), window_pool("b", constraint("b:weekly", 1)), window_pool("a", constraint("a:weekly", 1))]
-    assert [r["name"] for r in rows(*pools)] == ["A", "B", "Z"]
-    assert [r["name"] for r in rows(*pools, order=["z", "a"], labels={"z": "Zed"})] == ["Zed", "A"]
-    assert [r["name"] for r in rows(*pools, order=["z", "*"])] == ["Z", "A", "B"]
-
-
-def test_duration_format():
-    assert [relay.duration(s) for s in (59, 45 * 60, 5 * 3600 + 600, 17 * 3600 + 240, 2 * 86400 + 11 * 3600, 3 * 86400)] == [
-        "0m", "45m", "5h 10m", "17h", "2d 11h", "3d"]
 
 
 def test_night_brightness_wraps_midnight():
@@ -136,8 +32,10 @@ def test_night_hours_with_minutes():
 
 
 def test_brightness_follows_screens_then_falls_back_to_schedule():
-    r = relay.Relay({"CORRAL_QUOTA_SNAPSHOT_URL": "http://x", "QUOTA_DISPLAY_FOLLOW_SCREENS": "1",
-                     "QUOTA_DISPLAY_NIGHT_HOURS": "00:00-07:30", "QUOTA_DISPLAY_NIGHT_BRIGHTNESS": "0"})
+    r = relay.Relay({
+        "CORRAL_QUOTA_DISPLAY_URL": "http://x", "QUOTA_DISPLAY_FOLLOW_SCREENS": "1",
+        "QUOTA_DISPLAY_NIGHT_HOURS": "00:00-07:30", "QUOTA_DISPLAY_NIGHT_BRIGHTNESS": "0",
+    })
     night, noon = datetime(2026, 12, 11, 3, 0), datetime(2026, 12, 11, 12, 0)
     r.screens = lambda: True
     assert r.brightness(night) == 200
@@ -172,6 +70,53 @@ def test_http_requires_display_token_and_reports_upstream_failure():
         assert json.load(urllib.request.urlopen(base + "/healthz", timeout=5)) == {"ok": True}
     finally:
         server.shutdown()
+
+
+def test_app11_relay_proxies_display_route_and_applies_env_overrides():
+    """APP-11: relay proxies /v1/quota/display while QUOTA_DISPLAY_POOLS and QUOTA_DISPLAY_LABELS still override."""
+    seen_paths = []
+    upstream_payload = {
+        "v": 2,
+        "as_of": "2026-12-11T12:00:00Z",
+        "rows": [
+            {"pool": "a", "kind": "w", "name": "A", "win": "weekly", "big": "20", "pct": 20, "color": "green",
+             "reset": "2d", "pace": "", "pc": "grey", "p5": -1, "flag": ""},
+            {"pool": "b", "kind": "w", "name": "B", "win": "weekly", "big": "50", "pct": 50, "color": "amber",
+             "reset": "1d", "pace": "", "pc": "amber", "p5": -1, "flag": ""},
+            {"pool": "z", "kind": "b", "name": "Z", "big": "$10.00", "color": "green",
+             "pace": "", "pc": "grey", "flag": ""},
+        ],
+    }
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            seen_paths.append((self.path, self.headers.get("Authorization")))
+            raw = json.dumps(upstream_payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    server = _serve({
+        "CORRAL_QUOTA_SNAPSHOT_URL": f"http://127.0.0.1:{upstream.server_address[1]}/v1/quota/snapshot",
+        "CORRAL_QUOTA_READ_TOKEN": "read-tok",
+        "QUOTA_DISPLAY_POOLS": "z,a",
+        "QUOTA_DISPLAY_LABELS": "z=Zed",
+    })
+    try:
+        body = json.load(urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/display.json", timeout=5))
+        assert seen_paths == [("/v1/quota/display", "Bearer read-tok")]
+        assert body["ok"] is True
+        assert [(row["pool"], row["name"]) for row in body["rows"]] == [("z", "Zed"), ("a", "A")]
+    finally:
+        server.shutdown()
+        upstream.shutdown()
 
 
 def test_rotation_setting():

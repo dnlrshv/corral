@@ -6,12 +6,14 @@ runs on its own from any USB charger and polls a read-only relay over Wi-Fi.
 
 ```
 corral aggregator ──(read token, tailnet)──> relay.py ──(LAN, display token)──> ESP32 screen
-GET /v1/quota/snapshot                       GET /display.json                  polls every 15 s
+GET /v1/quota/display                        GET /display.json                  polls every 15 s
 ```
 
-- `relay.py` turns the snapshot into display rows. All quota logic lives here,
-  so most layout and wording changes need no firmware flash. Standard library
-  only.
+- `corral.quota.display` turns the snapshot into display rows on the aggregator
+  (`GET /v1/quota/display`), while `relay.py` acts as a thin, standard-library-only
+  LAN proxy adding screen-only settings (`title`, `rotation`, `brightness`,
+  `QUOTA_DISPLAY_TOKEN`, and optional `QUOTA_DISPLAY_POOLS` /
+  `QUOTA_DISPLAY_LABELS` overrides).
 - `firmware/` draws the rows. It is written for the Waveshare
   **ESP32-S3-LCD-3.16** (ESP32-S3R8, 16 MB flash, 8 MB PSRAM, 320×820 ST7701
   RGB panel) and is built with PlatformIO (Arduino-ESP32 3.x via pioarduino).
@@ -21,8 +23,8 @@ own display token.
 
 ## What the screen shows
 
-These rules are implemented in `relay.py` and checked by
-`tests/test_quota_display_relay.py`.
+These rules are implemented in `corral.quota.display` and proxied by `relay.py`,
+checked by `tests/test_quota_display.py` and `tests/test_quota_display_relay.py`.
 
 - **Order** follows `QUOTA_DISPLAY_POOLS`. Pools not listed are hidden, unless
   the list contains `*`. With no list, every pool is shown, sorted by name.
@@ -66,7 +68,8 @@ These rules are implemented in `relay.py` and checked by
 Run it on a host that can reach the aggregator and the screen's network:
 
 ```sh
-export CORRAL_QUOTA_SNAPSHOT_URL=http://100.x.y.z:8787/v1/quota/snapshot
+export CORRAL_QUOTA_DISPLAY_URL=http://100.x.y.z:8787/v1/quota/display
+# (or CORRAL_QUOTA_SNAPSHOT_URL=http://100.x.y.z:8787/v1/quota/snapshot, rewritten to /display)
 export CORRAL_QUOTA_READ_TOKEN=...         # the aggregator's read token
 export QUOTA_DISPLAY_TOKEN=...             # shared with the screen
 export QUOTA_DISPLAY_BIND=0.0.0.0          # default 127.0.0.1

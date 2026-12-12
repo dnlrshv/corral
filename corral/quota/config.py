@@ -122,6 +122,12 @@ class AggregatorConfig:
 
 
 @dataclass(frozen=True)
+class DisplayConfig:
+    order: tuple[str, ...] = ()
+    labels: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class QuotaConfig:
     accounts: dict[str, tuple[str, ...]]
     pools: dict[str, Pool]
@@ -134,6 +140,7 @@ class QuotaConfig:
     aggregator: AggregatorConfig = field(default_factory=AggregatorConfig)
     mode: str = "separated"
     mode_by_repository: dict[str, str] = field(default_factory=dict)
+    display: DisplayConfig = field(default_factory=DisplayConfig)
 
 
 def _mapping(value: Any) -> dict:
@@ -256,10 +263,28 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
     return CollectorConfig(name, kind, options, windows, timeout)
 
 
+def _display(value: Any) -> DisplayConfig:
+    if value is None:
+        return DisplayConfig()
+    raw = fields(value, set(), {"order", "labels"})
+    order_raw = raw.get("order", [])
+    if not isinstance(order_raw, list) or len(order_raw) > MAX_ITEMS:
+        raise QuotaError("display.order must be a list of pool aliases")
+    order = tuple("*" if item == "*" else safe_alias(item) for item in order_raw)
+    if len(set(order)) != len(order):
+        raise QuotaError("duplicate entry in display.order")
+    labels = {}
+    for key, label in _mapping(raw.get("labels", {})).items():
+        if len(labels) >= MAX_ITEMS:
+            raise QuotaError("too many display.labels entries")
+        labels[safe_alias(key)] = _text(label).strip()
+    return DisplayConfig(order, labels)
+
+
 def _parse(raw: Any, root: Path) -> QuotaConfig:
     data = fields(raw, {"schema_version", "accounts", "pools"}, {
         "default_context", "contexts", "constraints", "engine", "role_preferences", "aggregator",
-        "mode",
+        "mode", "display",
     })
     if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
         raise QuotaError("unsupported quota config schema version")
@@ -344,7 +369,7 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     return QuotaConfig(
         accounts, pools, profile_pools, lengths, repositories, default_context,
         engine, preferences, _aggregator(data.get("aggregator", {}), pools),
-        mode, mode_by_repository,
+        mode, mode_by_repository, _display(data.get("display")),
     )
 
 

@@ -1,6 +1,6 @@
 # Corral menu-bar app — design spec (draft 3)
 
-Status: design draft. Nothing in this document is implemented yet.
+Status: phase 1 (corral pieces) implemented; Swift app phases pending.
 Requirement IDs (`APP-…`) are stable: tests and reviews cite them. IDs that
 draft 1 had and draft 2 dropped are listed in §12 and are not reused.
 
@@ -105,8 +105,10 @@ Non-goals for v1:
 ## 5. Requirements: display route (corral)
 
 - **APP-10.** `corral quota serve` adds `GET /v1/quota/display`.
-  - It returns the row schema that `examples/quota-display/relay.py` produces
-    today (schema v2), extended by APP-13.
+  - It returns `{"v": 2, "as_of": <ISO 8601 UTC>, "rows": [...]}` using the
+    row schema that `examples/quota-display/relay.py` produces (schema v2),
+    extended by APP-13 (without screen-only settings such as `title`,
+    `rotation`, or `brightness`).
   - It reads the same Store as `/v1/quota/snapshot` and uses the same read
     token.
   - Pool order and labels come from an optional `display:` block in
@@ -131,8 +133,9 @@ Non-goals for v1:
 Each local collector depends on one credential. corral reports its state on
 the host that holds it. The app shows the state and offers a fix.
 
-- **APP-20.** `corral quota check --json` prints one entry per configured
-  collector that runs on this host.
+- **APP-20.** `corral quota check --json` prints a JSON array with one entry
+  per configured collector that runs on this host (`manual` is omitted), and
+  exits `0` whenever valid JSON is produced.
   - Fields: `collector` (the name `--only` accepts), `pools`, `kind`, `state`,
     `renewable`, `expires_at`, `account_hint`, `last_error`, `login`.
   - `kind` is one of `claude-oauth`, `codex-login`, `agy-login`,
@@ -246,8 +249,8 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
 - **APP-30.** `metered-balance` and `command` collectors
   accept `keychain_service` as an alternative to `auth_env`.
   - corral reads the key with `security find-generic-password -s <service>
-    -w`, and passes it to `command` children only through the existing
-    `auth_env` environment path.
+    -w`, and passes it to `command` children only via the child environment
+    (`CORRAL_API_KEY` when `keychain_service` is used, never on argv or disk).
   - Setting both is a configuration error.
   - The source's cache key uses `keychain_service` in place of `auth_env`.
 - **APP-31.** `corral quota collect --only <collector> --force` clears the

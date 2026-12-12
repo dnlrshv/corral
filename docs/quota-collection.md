@@ -9,8 +9,9 @@ provider account IDs, organization IDs, or email addresses.
 
 ```sh
 corral quota check
+corral quota check --json
 corral quota collect
-corral quota collect --only pool-a
+corral quota collect --only pool-a --force
 corral quota record pool-a acct-a:5h 41 --resets-at 2026-12-05T23:10:00Z
 corral quota refusal pool-a --constraint acct-a:weekly --until 2026-12-11T08:00:00Z
 corral quota snapshot --json
@@ -19,10 +20,16 @@ corral quota snapshot --json
 `check` validates the registry and checks only local readiness, such as whether
 an executable, environment variable, or explicitly configured credential exists.
 It does not run quota commands or make provider requests. A ready probe does not
-prove the provider will accept the login. Use `collect --only NAME` to limit a
+prove the provider will accept the login. `check --json` prints one JSON entry
+per local non-manual collector with its credential state, non-secret metadata
+(such as Claude OAuth `expires_at`, `renewable`, and `account_hint`), any last
+poll diagnostic read read-only from the local Store, and the CLI `login` command
+when applicable. Use `collect --only NAME` to limit a
 poll to one collector name, or use a collector type when it is not a configured
 name. A collector's name defaults to its pool alias. Pools that explicitly share a
-collector name and source are read together.
+collector name and source are read together. Pass `--force` to `collect` to clear
+stored `POLL_STATE` cooldowns for the selected sources before polling while
+preserving the concurrency reservation guard.
 
 All quota commands honor `--config PATH`. Commands that use SQLite accept
 `--state DIR` and use Corral's `controller.sqlite` in that directory. The default
@@ -40,8 +47,11 @@ collector. It listens on `127.0.0.1:8787` by default. `--bind` and `--port`
 override the corresponding `aggregator` settings. Local collection still
 writes directly to the Store and does not need `--push`.
 
-`GET /v1/quota/snapshot` returns the same JSON as the CLI. If you set
-`read_token_env`, send that bearer token for snapshot and advice requests.
+`GET /v1/quota/snapshot` returns the same JSON as the CLI. `GET /v1/quota/display`
+returns schema-v2 display rows built from the same Store, using optional
+`display.order` and `display.labels` settings in `quota.yaml` (defaulting to the
+registry pool order and capitalized names). If you set
+`read_token_env`, send that bearer token for snapshot, display, and advice requests.
 `GET /v1/quota/advice` accepts `role`, `context`, `repo`, and `format` query
 parameters. It defaults to JSON, or use `format=text` for the readable brief.
 The route returns `advice_unavailable` (HTTP 501) until the advice module is
@@ -105,8 +115,8 @@ accept JSON, and cap request bodies at 256 KiB.
 | `codex-app-server` | Set `config_dir` for the login and optionally `binary` (default `codex`) and `sessions_dir` (default `sessions/` in that config directory). Use `bucket/primary`, `bucket/secondary`, or `bucket/5h` and `bucket/weekly` when the duration is available. `bucket` stands for the provider's local limit bucket key. |
 | `antigravity-agy` | Set `home` to the directory the CLI uses for its login. Optionally set `binary` (default `agy`). Select by bucket ID or `group-slug/window`. Disabled buckets do not supply a reading. |
 | `alibaba-token-plan` | Set `binary` to the official Bailian CLI and `home` to the directory the CLI uses for its login. The CLI handles its own OAuth session. Select by window such as `5h`, `weekly`, or `monthly`, or by response stem such as `per5Hour`. |
-| `metered-balance` | Set `adapter` to `deepseek` or `moonshot`, and set `auth_env` to the name of the balance API credential variable. A balance is read at most once per hour per configured source, including failed attempts. |
-| `command` | Set `argv` to a trusted local command and optionally name an `auth_env`. The command owns its provider destination. It emits one schema-v1 object or an array with at most one object per pool. Its `pool`, `collector`, `kind` and constraint IDs must match the registry for the pools selected in this run. |
+| `metered-balance` | Set `adapter` to `deepseek` or `moonshot`, and set one of `auth_env` (name of the balance API credential variable) or `keychain_service` (macOS Keychain service name; setting both is rejected). A balance is read at most once per hour per configured source, including failed attempts. |
+| `command` | Set `argv` to a trusted local command and optionally name an `auth_env` or `keychain_service` (setting both is rejected; `keychain_service` passes the key to the child in `CORRAL_API_KEY`). The command owns its provider destination. It emits one schema-v1 object or an array with at most one object per pool. Its `pool`, `collector`, `kind` and constraint IDs must match the registry for the pools selected in this run. |
 | `manual` | No source options. `record` writes one constraint observation, without copying or re-timestamping any earlier constraint. An operator may also record a manual reading on a pool with a collector. |
 
 Hyphenated collector types match the design spec. Underscored spellings are also

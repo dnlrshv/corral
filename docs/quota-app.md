@@ -1,4 +1,4 @@
-# Corral menu-bar app — design spec (draft 2)
+# Corral menu-bar app — design spec (draft 3)
 
 Status: design draft. Nothing in this document is implemented yet.
 Requirement IDs (`APP-…`) are stable: tests and reviews cite them. IDs that
@@ -18,6 +18,8 @@ anyone noticing:
     login can still look broken for up to an hour.
 - The Codex and Antigravity CLIs keep their own logins. When those break, the
   collectors fall back to older readings and report no auth error at all.
+- Some pools are collected on another host, which pushes its readings to the
+  aggregator. Their logins can only be checked and fixed on that host.
 - Metered API keys live in an environment file that launchd scripts source.
 
 The owner finds out late, usually from a screen that says `auth_expired`. Then
@@ -29,8 +31,8 @@ Goals for v1:
 
 1. Show the quota state at a glance in the macOS menu bar. Show the full
    per-pool view in a popover.
-2. Show every local credential that quota collection depends on, with its
-   state.
+2. Show every credential that quota collection depends on, on this Mac and
+   on configured remote hosts, with its state.
 3. Fix credential problems from the app: sign in, renew, or enter an API key.
    No hand-typed terminal commands.
 4. Keep Claude logins fresh, so that an idle account never drops its readings.
@@ -46,7 +48,6 @@ Non-goals for v1:
 - Distribution outside the owner's machines. Builds are local.
 - Implementing any provider's OAuth flow or client ID. Sign-in and renewal
   always go through the provider's own CLI.
-- Signing in on another host. Remote pools show their state only.
 - Windows and Linux.
 
 ## 3. Architecture
@@ -59,6 +60,8 @@ Non-goals for v1:
                      | agy login)                                               │
               ────── corral quota collect --only <collector> --force            │
  Keychain ────────── API keys (SecItemAdd) → collectors (keychain_service)      │
+              ────── ssh <host> corral quota check --json | collect --force --push│
+              ────── Terminal: ssh -t <host> <provider login>                  │
                 └───────────────────────────────────────────────────────────────┘
  LaunchAgents (unchanged): corral quota serve, corral quota collect [--push]
 ```
@@ -71,7 +74,8 @@ Non-goals for v1:
     collectors (§7).
 - **The aggregator stays credential-free.** It never reads login files or
   keychains. Credential state is checked on the host that holds the
-  credentials, by the app running `check --json` there.
+  credentials: the app runs `check --json` locally, and over SSH on each
+  configured remote host (§6a).
 - **Corral.app (Swift, macOS 14+)** has a menu bar item and popover, a Logins
   panel and Settings.
 - **The quota display relay** (`examples/quota-display`) becomes a thin LAN
@@ -130,9 +134,12 @@ the host that holds it. The app shows the state and offers a fix.
 - **APP-20.** `corral quota check --json` prints one entry per configured
   collector that runs on this host.
   - Fields: `collector` (the name `--only` accepts), `pools`, `kind`, `state`,
-    `renewable`, `expires_at`, `account_hint`, `last_error`, `fix`.
-  - `kind` is one of `claude-oauth`, `codex-login`, `agy-login`, `api-key`,
-    `token-plan`, `command`.
+    `renewable`, `expires_at`, `account_hint`, `last_error`, `login`.
+  - `kind` is one of `claude-oauth`, `codex-login`, `agy-login`,
+    `bailian-login`, `api-key`, `command`.
+  - `login` is the sign-in command for that credential, as `{argv, env}`, or
+    absent when there is none (APP-22). It holds only binary paths and
+    environment variables whose values are folder paths.
   - `account_hint` is a non-identifying label such as the subscription type
     (`team`, `max`). It is never an email address or account id.
   - `last_error` is the diagnostic code of the source's last failed poll, if
@@ -146,7 +153,8 @@ the host that holds it. The app shows the state and offers a fix.
   | `claude-oauth` | the stored credential record: `expiresAt`, whether a refresh token exists, `subscriptionType` → `account_hint`; plus the last poll's diagnostic | `ok`, `expiring`, `expired`, `missing` |
   | `codex-login` | binary and folder exist; last live poll; optionally `codex login status` exit code (output discarded) | `ok`, `unknown`, `missing` |
   | `agy-login` | binary and folder exist; last live poll | `ok`, `unknown`, `missing` |
-  | `api-key`, `token-plan` | key present (environment or keychain); last poll's 401/403 | `ok`, `expired`, `missing` |
+  | `bailian-login` (`alibaba-token-plan`) | binary exists; `bl auth status` exit code (output discarded); last live poll | `ok`, `expired`, `unknown`, `missing` |
+  | `api-key` (`metered-balance`) | key present (environment or keychain); last poll's 401/403 | `ok`, `expired`, `missing` |
   | `command` | binary exists; last poll | `ok`, `unknown`, `missing` |
 
   - `ok`: usable, and not expiring within 2 h.
@@ -160,16 +168,20 @@ the host that holds it. The app shows the state and offers a fix.
   - `renewable` is `true` for `claude-oauth` when a refresh token exists. An
     expired, renewable credential is fixed by renewal (APP-23); an expired one
     without a refresh token needs sign-in (APP-22).
-- **APP-21a.** The app shows `remote` for pools that appear in the display
-  route but in no local `check` entry, with the age of their last reading.
-  It offers no fix for them, only the hint "sign in on the collecting host".
-- **APP-22.** **Sign in.** For `claude-oauth`, `codex-login` and `agy-login`
-  the Logins panel always offers "Sign in", whatever the state. The app opens
-  Terminal and runs the provider's own command:
-  - `claude auth login`, `codex login` or `agy login`;
-  - with the environment from the pool's `launch.env` in `quota.yaml`
+- **APP-21a.** The app shows `unmanaged` for pools that appear in the display
+  route but in no `check` entry, local or remote, with the age of their last
+  reading. It offers no fix for them, only the hint "add the collecting host
+  in Settings".
+- **APP-22.** **Sign in.** For every entry with a `login` field the Logins
+  panel always offers "Sign in", whatever the state. corral builds `login`
+  from:
+  - the provider's own command: `claude auth login`, `codex login`,
+    `agy login` or `bl auth login`;
+  - the environment from the pool's `launch.env` in `quota.yaml`
     (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, …), falling back to the collector's
-    `config_dir` or `home`;
+    `config_dir` or `home`.
+
+  The app opens Terminal and runs that command:
   - set inline (`env NAME=value … <cmd>`), because Terminal starts a login
     shell and not the app's environment;
   - built only from configured paths, each one shell-quoted, because
@@ -186,8 +198,8 @@ the host that holds it. The app shows the state and offers a fix.
   - It runs in a new empty temporary folder, with stdout and stderr
     discarded, so no project context or hook output is read or kept.
   - The app logs only the exit status and the new `expires_at`.
-- **APP-24.** **API keys.** For `api-key` and `token-plan` credentials the
-  Logins panel offers "Set key".
+- **APP-24.** **API keys.** For local `api-key` credentials the Logins panel
+  offers "Set key".
   - The app writes the key with `SecItemAdd` into the login keychain under
     service `corral:<collector>`. The key never appears on a command line, in
     a file, a log or the clipboard.
@@ -200,9 +212,38 @@ the host that holds it. The app shows the state and offers a fix.
   `check --json` and the display route. The new state is visible within 30 s
   of the collect finishing.
 
+## 6a. Requirements: remote hosts
+
+A remote host is a machine that collects some pools and pushes them to the
+aggregator (`collect --push`). The app manages its credentials over SSH.
+
+- **APP-26.** Settings holds a list of remote hosts. Each has:
+  - an SSH destination, normally an alias from `~/.ssh/config`;
+  - the corral command on that host, as a path (default `corral`). A host
+    that runs corral from a source checkout points this at a small wrapper
+    script that sets `--config` and `--state`.
+- **APP-27.** **Check.** Every 5 min, and when the Logins panel opens, the
+  app runs `ssh -o BatchMode=yes -o ConnectTimeout=10 <host> <corral> quota
+  check --json` for each host.
+  - Entries are shown grouped under the host's name.
+  - If SSH fails, the host's last known entries are shown as `unknown` with
+    "host unreachable" and the time of the last successful check.
+- **APP-28.** **Sign in.** "Sign in" on a remote entry opens Terminal with
+  `ssh -t <host> env NAME=value … <argv>`, built from the entry's `login`
+  field.
+  - Providers whose login opens a browser open it on the remote host. Where
+    the CLI offers a URL or device-code flow, the user can finish in a
+    browser on this Mac. The app does nothing special for either.
+- **APP-29.** **After a remote fix**, the app runs `ssh <host> <corral> quota
+  collect --only <collector> --force --push`, then re-checks that host and
+  re-reads the display route.
+- **APP-29a.** Renewal (APP-23) and "Set key" (APP-24) are local only in v1.
+  For a remote `claude-oauth` credential that is `expired`, the app offers
+  "Sign in".
+
 ## 7. Requirements: collectors (corral)
 
-- **APP-30.** `metered-balance`, `alibaba-token-plan` and `command` collectors
+- **APP-30.** `metered-balance` and `command` collectors
   accept `keychain_service` as an alternative to `auth_env`.
   - corral reads the key with `security find-generic-password -s <service>
     -w`, and passes it to `command` children only through the existing
@@ -251,6 +292,12 @@ the host that holds it. The app shows the state and offers a fix.
   Ad-hoc signing gives each build a new identity, so access is granted to
   `/usr/bin/security` (APP-24), not to the app's own identity. Phase 3
   verifies this from a LaunchAgent.
+- **APP-55.** Remote commands are built only from the host settings and the
+  `login` fields that host's own `check --json` returned.
+  - SSH joins its arguments into one remote shell string, so every argument
+    is shell-quoted before it is passed.
+  - Non-interactive calls use `BatchMode=yes`, so they never prompt.
+  - `check --json` output is parsed as JSON and never shown raw.
 
 ## 10. Open questions
 
@@ -274,6 +321,8 @@ Each phase is its own PR, with tests derived from the requirements above.
      origin rule and redaction.
 3. **Logins:** APP-22 to APP-25 and APP-54. Each provider gets a manual test
    script for the interactive parts.
+4. **Remote hosts:** APP-26 to APP-29a and APP-55, tested against one real
+   remote host.
 
 ## 12. Changes from draft 1
 
@@ -290,5 +339,9 @@ Draft 2 follows a second-opinion review against the code.
   settings into `quota.yaml` (old APP-12). Old APP-43 became part of APP-40.
 - Security: keys written with `SecItemAdd`, isolated renewal, quoted
   Terminal commands, token origin rule, no redirects.
-- Old Q2 to Q4 now have defaults, pending the owner's confirmation: viewer
-  only, most urgent pool in the title, remote pools show state only.
+- Old Q2 and Q3 were decided by the owner: viewer only, most urgent pool in
+  the title.
+
+Draft 3 (owner, 2026-12-13): remote hosts are managed over SSH (§6a), which
+answers old Q4. `check --json` now returns the sign-in command (`login`), and
+the Bailian CLI login (`bl`) is its own kind.

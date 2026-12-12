@@ -2,22 +2,42 @@
 
 import re
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from corral.quota.collectors.base import CollectorError, Window, WindowProvider, window
 from corral.quota.collectors.cached import CachedProvider
 from corral.quota.collectors.transport import (
-    MAX_RESPONSE_BYTES, binary_ready, environment, http_json, local_output, provider_reset,
-    usable_bearer,
+    MAX_RESPONSE_BYTES, http_json, keychain_bytes, provider_reset, usable_bearer,
 )
 from corral.quota.schema import (
-    WINDOW_MINUTES, Diagnostic, QuotaError, load_json, number, safe_alias, weekly_share,
+    _OPAQUE, _PRIVATE_ID, UTC, WINDOW_MINUTES, Diagnostic, QuotaError, iso, load_json, number,
+    safe_alias, weekly_share,
 )
+from corral.redaction import check_outbound_safe
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-_SECURITY = "/usr/bin/security"
 _WINDOWS = {"five_hour": "5h", "seven_day": "weekly"}
+_HINT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
+
+
+def _safe_account_hint(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    hint = value.strip()
+    if not hint or len(hint) > 64 or "@" in hint:
+        return None
+    if not _HINT_RE.fullmatch(hint) or _PRIVATE_ID.search(hint) or check_outbound_safe(hint):
+        return None
+    if any(
+        any(c.isupper() for c in word)
+        and any(c.islower() for c in word)
+        and any(c.isdigit() for c in word)
+        for word in _OPAQUE.findall(hint)
+    ):
+        return None
+    return hint
 
 
 def _weekly_shares(raw: object, size: int) -> dict[int, float]:
@@ -60,7 +80,7 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
     def source(self) -> tuple:
         return "claude-oauth-usage", self.options.get("config_dir"), self.options.get("keychain_service")
 
-    def _credential(self) -> str:
+    def _read_record(self) -> dict:
         try:
             if "config_dir" in self.options:
                 root = Path(self.options["config_dir"])
@@ -70,17 +90,7 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
                 with path.open("rb") as handle:
                     raw = handle.read(MAX_RESPONSE_BYTES + 1)
             else:
-                if not binary_ready(_SECURITY):
-                    raise CollectorError(Diagnostic.UNAVAILABLE)
-                try:
-                    raw = local_output(
-                        [_SECURITY, "find-generic-password", "-s", self.options["keychain_service"], "-w"],
-                        environment(), self.timeout,
-                    )
-                except CollectorError as exc:
-                    if exc.code != Diagnostic.UNAVAILABLE:
-                        raise
-                    raise CollectorError(Diagnostic.NO_CREDENTIAL) from None
+                raw = keychain_bytes(self.options["keychain_service"], self.timeout)
             data = load_json(raw, limit=MAX_RESPONSE_BYTES)
         except OSError:
             raise CollectorError(Diagnostic.NO_CREDENTIAL) from None
@@ -89,6 +99,10 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
         record = data.get("claudeAiOauth") if isinstance(data, dict) else None
         if not isinstance(record, dict) or not usable_bearer(record.get("accessToken")):
             raise CollectorError(Diagnostic.NO_CREDENTIAL)
+        return record
+
+    def _credential(self) -> str:
+        record = self._read_record()
         scopes = record.get("scopes")
         if scopes is not None and (not isinstance(scopes, list) or "user:profile" not in scopes):
             raise CollectorError(Diagnostic.AUTH_EXPIRED)
@@ -100,6 +114,31 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
             except QuotaError:
                 raise CollectorError(Diagnostic.PARSE_ERROR) from None
         return record["accessToken"]
+
+    def credential_info(self) -> tuple[Diagnostic | None, dict[str, Any]]:
+        """Non-secret credential metadata for ``corral quota check --json`` (APP-32)."""
+        meta: dict[str, Any] = {"expires_at": None, "renewable": False, "account_hint": None}
+        try:
+            record = self._read_record()
+        except CollectorError as exc:
+            return exc.code, meta
+        refresh = record.get("refreshToken")
+        meta["renewable"] = isinstance(refresh, str) and bool(refresh.strip())
+        meta["account_hint"] = _safe_account_hint(record.get("subscriptionType"))
+        expiry = record.get("expiresAt")
+        expires_dt = None
+        if expiry is not None:
+            try:
+                expires_dt = datetime.fromtimestamp(number(expiry) / 1000, tz=UTC)
+                meta["expires_at"] = iso(expires_dt)
+            except (QuotaError, ValueError, OSError, OverflowError):
+                return Diagnostic.PARSE_ERROR, meta
+        scopes = record.get("scopes")
+        if scopes is not None and (not isinstance(scopes, list) or "user:profile" not in scopes):
+            return Diagnostic.AUTH_EXPIRED, meta
+        if expires_dt is not None and expires_dt <= self.now:
+            return Diagnostic.AUTH_EXPIRED, meta
+        return None, meta
 
     def probe(self) -> Diagnostic | None:
         try:

@@ -5,7 +5,7 @@ from datetime import timedelta
 
 from corral.quota.collectors.base import CollectorError, observation
 from corral.quota.collectors.cached import CachedProvider
-from corral.quota.collectors.transport import http_json, usable_bearer
+from corral.quota.collectors.transport import http_json, keychain_secret, usable_bearer
 from corral.quota.schema import Diagnostic, QuotaError, number, validate_balance
 
 _ENDPOINTS = {
@@ -52,10 +52,14 @@ class MeteredBalance(CachedProvider):
     interval = timedelta(hours=1)
 
     def source(self) -> tuple:
-        return "metered-balance", self.options["adapter"], self.options["auth_env"]
+        credential = self.options.get("auth_env") or self.options["keychain_service"]
+        return "metered-balance", self.options["adapter"], credential
 
     def _credential(self) -> str:
-        value = os.environ.get(self.options["auth_env"], "").strip()
+        if "keychain_service" in self.options:
+            value = keychain_secret(self.options["keychain_service"], self.timeout)
+        else:
+            value = os.environ.get(self.options["auth_env"], "").strip()
         if not usable_bearer(value):
             raise CollectorError(Diagnostic.NO_CREDENTIAL)
         return value

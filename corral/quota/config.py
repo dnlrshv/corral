@@ -22,8 +22,8 @@ _OPTIONS = {
     "codex-app-server": {"binary", "config_dir", "sessions_dir"},
     "antigravity-agy": {"binary", "home"},
     "alibaba-token-plan": {"binary", "home"},
-    "metered-balance": {"adapter", "auth_env"},
-    "command": {"argv", "auth_env"},
+    "metered-balance": {"adapter", "auth_env", "keychain_service"},
+    "command": {"argv", "auth_env", "keychain_service"},
     "manual": set(),
 }
 _WINDOW_TYPES = {"claude-oauth-usage", "codex-app-server", "antigravity-agy", "alibaba-token-plan"}
@@ -230,13 +230,13 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
     if not set(windows.values()) <= set(constraints):
         raise QuotaError("collector windows must map to constraints declared by the pool")
 
+    if "keychain_service" in options:
+        options["keychain_service"] = _text(options["keychain_service"])
+        if options["keychain_service"].startswith("-"):
+            raise QuotaError("invalid keychain service")
     if kind == "claude-oauth-usage":
         if len({"config_dir", "keychain_service"} & options.keys()) != 1:
             raise QuotaError("Claude requires exactly one credential source")
-        if "keychain_service" in options:
-            options["keychain_service"] = _text(options["keychain_service"])
-            if options["keychain_service"].startswith("-"):
-                raise QuotaError("invalid keychain service")
     if kind == "codex-app-server" and "config_dir" not in options:
         raise QuotaError("Codex requires a config_dir")
     if kind in {"antigravity-agy", "alibaba-token-plan"} and "home" not in options:
@@ -246,8 +246,10 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
     if kind == "metered-balance":
         if options.get("adapter") not in ("deepseek", "moonshot"):
             raise QuotaError("unknown metered balance adapter")
-        if "auth_env" not in options:
-            raise QuotaError("metered balance requires auth_env")
+        if len({"auth_env", "keychain_service"} & options.keys()) != 1:
+            raise QuotaError("metered balance requires exactly one of auth_env or keychain_service")
+    if kind == "command" and len({"auth_env", "keychain_service"} & options.keys()) > 1:
+        raise QuotaError("command cannot set both auth_env and keychain_service")
     if "auth_env" in options and not _ENV_NAME.fullmatch(_text(options["auth_env"])):
         raise QuotaError("invalid credential environment variable name")
     if kind == "command":

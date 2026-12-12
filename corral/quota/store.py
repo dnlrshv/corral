@@ -284,6 +284,20 @@ class QuotaStore:
             self._save_poll(db, key, now, interval, None)
             return True, None
 
+    def poll_sample(self, source: tuple) -> dict | None:
+        key = digest(source)
+        with self.store.transaction() as db:
+            row = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (POLL_STATE, key)).fetchone()
+        if not row:
+            return None
+        return json.loads(row[0]).get("sample")
+
+    def clear_poll(self, source: tuple) -> None:
+        key = digest(source)
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind=? AND key=?", (POLL_STATE, key))
+
     def finish_poll(self, source: tuple, now: datetime, interval: timedelta, sample: dict) -> None:
         key = digest(source)
         with self.store.transaction() as db:

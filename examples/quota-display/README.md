@@ -88,7 +88,12 @@ Other optional settings: `QUOTA_DISPLAY_TITLE`, `QUOTA_DISPLAY_ROTATION`,
 The relay only serves GET. `/display.json` requires
 `Authorization: Bearer $QUOTA_DISPLAY_TOKEN` when that variable is set. Keep
 the relay on a trusted LAN: the display token travels in plain HTTP. It caches
-the snapshot for 20 seconds.
+the rows for 20 seconds.
+
+With `QUOTA_DISPLAY_POOLS` set, the relay asks the aggregator for every pool
+(`?all=1`) and applies its own order and labels; without it, the aggregator's
+`display:` order and labels apply. The relay needs an aggregator that serves
+`/v1/quota/display`: upgrade the aggregator before the relay.
 
 To keep it running on macOS, use a LaunchAgent with `KeepAlive`, as you would
 for `corral quota serve`. Have it run a small wrapper script that sources the

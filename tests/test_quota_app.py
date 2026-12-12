@@ -14,7 +14,7 @@ import pytest
 from corral.cli import main
 from corral.execution.store import Store
 from corral.quota import cli
-from corral.quota.collectors import groups, transport
+from corral.quota.collectors import codex_app_server, groups, transport
 from corral.quota.config import load_quota_config
 from corral.quota.schema import UTC, QuotaError, iso
 from corral.quota.server import create_server
@@ -62,6 +62,7 @@ def _fake_popen(monkeypatch, handler):
 
     class Process:
         def __init__(self, stdout_bytes: bytes, code: int):
+            self.stdin = io.BytesIO()
             self.stdout = io.BytesIO(stdout_bytes)
             self._code = code
             self.finished = False
@@ -75,6 +76,9 @@ def _fake_popen(monkeypatch, handler):
         def wait(self, *, timeout=None):
             self.finished = True
             return self._code
+
+        def terminate(self):
+            self.finished = True
 
         def kill(self):
             self.finished = True
@@ -91,7 +95,9 @@ def _fake_popen(monkeypatch, handler):
         return stdout.read(8192)
 
     monkeypatch.setattr(transport.subprocess, "Popen", popen)
+    monkeypatch.setattr(codex_app_server.subprocess, "Popen", popen)
     monkeypatch.setattr(transport, "read_chunk", read)
+    monkeypatch.setattr(codex_app_server, "read_chunk", read)
     return calls
 
 
@@ -764,7 +770,11 @@ def test_app30_keychain_service_for_metered_and_command(project, tmp_path, monke
         )
     )
     grps = {g.name: g.build(cfg, store, NOW) for g in groups(cfg)}
-    assert grps["p-metered"].source() == ("metered-balance", "deepseek", "corral:p-m")
+    assert grps["p-metered"].source() == (
+        "metered-balance",
+        "deepseek",
+        "keychain:corral:p-m",
+    )
     assert grps["p-metered"].probe() is None
     (metered_obs,) = grps["p-metered"].collect()
     assert metered_obs["balance"]["amount"] == 15.0
@@ -900,3 +910,384 @@ def test_app32_claude_exposes_metadata_in_check_json_only(
     snap = json.loads(capsys.readouterr().out)
     for forbidden_key in ("expires_at", "renewable", "account_hint"):
         assert forbidden_key not in json.dumps(snap)
+
+
+def test_app32_and_app52_account_hint_allowlist(project, tmp_path, monkeypatch, capsys):
+    """APP-32, APP-52: account_hint maps known subscription types and returns null for ids or secrets."""
+    _, _, write = project
+    claude_file_dir = tmp_path / "claude-file"
+    claude_file_dir.mkdir()
+    expiry = NOW + timedelta(hours=5)
+    keychain_payload = {}
+
+    def popen_handler(argv, _kw):
+        assert argv[:3] == ["/usr/bin/security", "find-generic-password", "-s"]
+        return json.dumps(keychain_payload).encode(), 0
+
+    _fake_popen(monkeypatch, popen_handler)
+    write(
+        {
+            "p-file": _pool(
+                {"type": "claude-oauth-usage", "config_dir": str(claude_file_dir)}
+            ),
+            "p-kc": _pool(
+                {"type": "claude-oauth-usage", "keychain_service": "corral:claude-kc"}
+            ),
+        }
+    )
+
+    for known, expected in (
+        ("team", "team"),
+        (" Max ", "max"),
+        ("PRO", "pro"),
+        ("enterprise", "enterprise"),
+        ("free", "free"),
+    ):
+        _write_claude_creds(claude_file_dir, expires_at=expiry, sub_type=known)
+        keychain_payload.clear()
+        keychain_payload["claudeAiOauth"] = {
+            "accessToken": FIXTURE_ACCESS,
+            "scopes": ["user:profile"],
+            "expiresAt": int(expiry.timestamp() * 1000),
+            "subscriptionType": known,
+        }
+        assert main(["quota", "check", "--json"]) == 0
+        by_name = {e["collector"]: e for e in json.loads(capsys.readouterr().out)}
+        assert by_name["p-file"]["account_hint"] == expected
+        assert by_name["p-kc"]["account_hint"] == expected
+
+    id_like = "acct-id-998877665544"
+    secret_like = "sk-ant-secret-token-value-1234"
+    for bad in (id_like, secret_like):
+        _write_claude_creds(claude_file_dir, expires_at=expiry, sub_type=bad)
+        keychain_payload["claudeAiOauth"]["subscriptionType"] = bad
+        assert main(["quota", "check", "--json"]) == 0
+        raw_out = capsys.readouterr().out
+        assert bad not in raw_out
+        by_name = {e["collector"]: e for e in json.loads(raw_out)}
+        assert by_name["p-file"]["account_hint"] is None
+        assert by_name["p-kc"]["account_hint"] is None
+
+
+def test_app22_and_app52_login_env_allowlist(project, tmp_path, monkeypatch, capsys):
+    """APP-22, APP-52: login.env emits only allowlisted folder vars and drops arbitrary slash values."""
+    _, _, write = project
+    claude_dir = tmp_path / "claude"
+    codex_dir = tmp_path / "codex"
+    agy_dir = tmp_path / "agy"
+    bl_dir = tmp_path / "bl"
+    for d in (claude_dir, codex_dir, agy_dir, bl_dir):
+        d.mkdir()
+    _fake_popen(monkeypatch, lambda *_a: (b"", 0))
+
+    write(
+        {
+            "p-claude": _pool(
+                {"type": "claude-oauth-usage", "config_dir": str(claude_dir)},
+                launch={
+                    "argv": ["claude", "-p"],
+                    "env": {
+                        "CLAUDE_CONFIG_DIR": "claude-rel",
+                        "SERVICE_AUTH": "/x/y",
+                        "HOME": str(claude_dir),
+                    },
+                },
+            ),
+            "p-codex": _pool(
+                {"type": "codex-app-server", "config_dir": str(codex_dir)},
+                launch={
+                    "argv": ["codex"],
+                    "env": {
+                        "CODEX_HOME": str(codex_dir),
+                        "SERVICE_AUTH": "/x/y",
+                        "CLAUDE_CONFIG_DIR": str(claude_dir),
+                    },
+                },
+            ),
+            "p-agy": _pool(
+                {"type": "antigravity-agy", "home": str(agy_dir)},
+                launch={
+                    "argv": ["agy"],
+                    "env": {"HOME": str(agy_dir), "SERVICE_AUTH": "/x/y"},
+                },
+            ),
+            "p-bl": _pool(
+                {"type": "alibaba-token-plan", "binary": "bl", "home": str(bl_dir)},
+                launch={
+                    "argv": ["bl"],
+                    "env": {"HOME": str(bl_dir), "SERVICE_AUTH": "/x/y"},
+                },
+            ),
+        }
+    )
+
+    assert main(["quota", "check", "--json"]) == 0
+    raw_out = capsys.readouterr().out
+    assert "SERVICE_AUTH" not in raw_out
+    assert "/x/y" not in raw_out
+    by_name = {e["collector"]: e for e in json.loads(raw_out)}
+    assert by_name["p-claude"]["login"]["env"] == {"CLAUDE_CONFIG_DIR": "claude-rel"}
+    assert by_name["p-codex"]["login"]["env"] == {"CODEX_HOME": str(codex_dir)}
+    assert by_name["p-agy"]["login"]["env"] == {"HOME": str(agy_dir)}
+    assert by_name["p-bl"]["login"]["env"] == {"HOME": str(bl_dir)}
+
+
+def test_app31_force_preserves_in_flight_claim(project, tmp_path, monkeypatch, capsys):
+    """APP-31: --force skips cooldowns atomically but refuses when an active claim is in flight."""
+    _, db, write = project
+    claude_dir = tmp_path / "claude"
+    claude_dir.mkdir()
+    _write_claude_creds(claude_dir, expires_at=NOW + timedelta(hours=5))
+    cfg = load_quota_config(
+        write(
+            {
+                "p-claude": _pool(
+                    {"type": "claude-oauth-usage", "config_dir": str(claude_dir)}
+                )
+            }
+        )
+    )
+
+    current = [NOW]
+    monkeypatch.setattr(cli, "utc_now", lambda: current[0])
+    monkeypatch.setattr(transport, "_tls_context", lambda: None)
+    calls = []
+    reentered = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            calls.append(current[0])
+            if len(calls) == 1:
+                current[0] = NOW + timedelta(seconds=5)
+                assert main(["quota", "collect", "--only", "p-claude", "--force"]) == 0
+                reentered.append(capsys.readouterr().out)
+                return io.BytesIO(
+                    json.dumps(
+                        {"five_hour": {"utilization": 33, "resets_at": RESET}}
+                    ).encode()
+                )
+            return io.BytesIO(
+                json.dumps(
+                    {"five_hour": {"utilization": 44, "resets_at": RESET}}
+                ).encode()
+            )
+
+    monkeypatch.setattr(transport, "build_opener", lambda *_h: Opener())
+
+    assert main(["quota", "collect", "--only", "p-claude"]) == 0
+    out1 = capsys.readouterr().out.strip()
+    assert out1 == "p-claude live ok"
+    assert reentered == [""]
+    assert len(calls) == 1
+
+    store = QuotaStore(Store(db))
+    source = groups(cfg)[0].build(cfg, store, NOW).source()
+    sample = store.poll_sample(source)
+    assert sample is not None
+    assert sample["data"]["windows"][0]["reading"]["pct_used"] == 33.0
+    assert store.history("p-claude")[0]["constraints"][0]["pct_used"] == 33.0
+
+    # Once the active claim finishes, --force within the 5m interval bypasses cooldown.
+    current[0] = NOW + timedelta(seconds=10)
+    assert main(["quota", "collect", "--only", "p-claude", "--force"]) == 0
+    assert capsys.readouterr().out.strip() == "p-claude live ok"
+    assert len(calls) == 2
+
+
+def test_app30_metered_keychain_and_auth_env_isolated_cache(
+    project, monkeypatch, capsys
+):
+    """APP-30: auth_env: X and keychain_service: X do not share a cache entry across collect runs."""
+    _, db, write = project
+    monkeypatch.setenv("BILLING_KEY", FIXTURE_KEY + "-env")
+    cfg = load_quota_config(
+        write(
+            {
+                "p-env": _pool(
+                    {
+                        "type": "metered-balance",
+                        "adapter": "deepseek",
+                        "auth_env": "BILLING_KEY",
+                    },
+                    kind="metered",
+                ),
+                "p-kc": _pool(
+                    {
+                        "type": "metered-balance",
+                        "adapter": "deepseek",
+                        "keychain_service": "BILLING_KEY",
+                    },
+                    kind="metered",
+                ),
+            }
+        )
+    )
+    store = QuotaStore(Store(db))
+    grps = {g.name: g.build(cfg, store, NOW) for g in groups(cfg)}
+    assert grps["p-env"].source() == ("metered-balance", "deepseek", "BILLING_KEY")
+
+    _fake_popen(monkeypatch, lambda *_a: ((FIXTURE_KEY + "-kc\n").encode(), 0))
+    calls = _fake_http(
+        monkeypatch,
+        [
+            HTTPError(
+                "https://api.deepseek.com/user/balance",
+                401,
+                "unauthorized",
+                {},
+                io.BytesIO(b""),
+            ),
+            {"balance_infos": [{"currency": "USD", "total_balance": "42.50"}]},
+        ],
+    )
+
+    assert main(["quota", "collect", "--only", "p-env"]) == 1
+    assert capsys.readouterr().out.strip() == "p-env unknown auth_expired"
+
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(seconds=10))
+    assert main(["quota", "collect", "--only", "p-kc"]) == 0
+    assert capsys.readouterr().out.strip() == "p-kc live ok"
+    assert len(calls) == 2
+    assert store.latest_per_pool()["p-kc"]["balance"]["amount"] == 42.5
+
+
+def test_app21_codex_fallback_after_live_poll_reports_unknown(
+    project, tmp_path, monkeypatch, capsys
+):
+    """APP-21: failed codex live poll after a newer live row still reports unknown."""
+    _, _, write = project
+    codex_dir = tmp_path / "codex"
+    sessions = codex_dir / "sessions"
+    sessions.mkdir(parents=True)
+    rollout_ts = iso(NOW - timedelta(minutes=10))
+    rollout_row = {
+        "type": "token_count",
+        "timestamp": rollout_ts,
+        "rate_limits": {
+            "primary": {
+                "used_percent": 12,
+                "resets_at": int((NOW + timedelta(hours=4)).timestamp()),
+                "window_minutes": 300,
+            }
+        },
+    }
+    (sessions / "rollout-1.jsonl").write_text(json.dumps(rollout_row) + "\n")
+
+    write(
+        {"p-codex": _pool({"type": "codex-app-server", "config_dir": str(codex_dir)})}
+    )
+
+    live_payload = (
+        json.dumps(
+            {
+                "id": 2,
+                "result": {
+                    "rateLimits": {
+                        "primary": {
+                            "usedPercent": 20,
+                            "resetsAt": int((NOW + timedelta(hours=4)).timestamp()),
+                            "windowDurationMins": 300,
+                        }
+                    }
+                },
+            }
+        ).encode()
+        + b"\n"
+    )
+    rpc_reply = [b'{"id":1,"result":{}}\n', live_payload]
+
+    def popen_handler(argv, _kw):
+        if argv[1:3] == ["login", "status"]:
+            return b"", 0
+        return b"".join(rpc_reply), 0
+
+    _fake_popen(monkeypatch, popen_handler)
+
+    # 1. Successful live poll
+    assert main(["quota", "collect"]) == 0
+    assert capsys.readouterr().out.strip() == "p-codex live ok"
+    assert main(["quota", "check", "--json"]) == 0
+    (entry,) = json.loads(capsys.readouterr().out)
+    assert entry["state"] == "ok" and entry["last_error"] is None
+
+    # 2. Failed live poll with older rollout fallback (skipped by OBSERVATION store)
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=5))
+    rpc_reply.clear()
+    assert main(["quota", "collect"]) == 0
+    assert "cached unavailable" in capsys.readouterr().out
+    assert main(["quota", "check", "--json"]) == 0
+    (entry,) = json.loads(capsys.readouterr().out)
+    assert entry["state"] == "unknown" and entry["last_error"] == "unavailable"
+
+    # 3. Recovery live poll clears the error
+    monkeypatch.setattr(cli, "utc_now", lambda: NOW + timedelta(minutes=10))
+    rpc_reply[:] = [b'{"id":1,"result":{}}\n', live_payload]
+    assert main(["quota", "collect"]) == 0
+    capsys.readouterr()
+    assert main(["quota", "check", "--json"]) == 0
+    (entry,) = json.loads(capsys.readouterr().out)
+    assert entry["state"] == "ok" and entry["last_error"] is None
+
+
+def test_app20_bad_claude_expiry_does_not_abort_check_json(project, tmp_path, capsys):
+    """APP-20: out-of-range expiresAt (e.g. 0, year 2250, overflow) does not abort check --json."""
+    _, _, write = project
+    dirs = {}
+    for name in ("zero", "far", "overflow", "healthy"):
+        d = tmp_path / f"claude-{name}"
+        d.mkdir()
+        dirs[name] = d
+
+    (dirs["zero"] / ".credentials.json").write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": FIXTURE_ACCESS,
+                    "scopes": ["user:profile"],
+                    "expiresAt": 0,
+                }
+            }
+        )
+    )
+    (dirs["far"] / ".credentials.json").write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": FIXTURE_ACCESS,
+                    "scopes": ["user:profile"],
+                    "expiresAt": int(
+                        datetime(2250, 1, 1, tzinfo=UTC).timestamp() * 1000
+                    ),
+                }
+            }
+        )
+    )
+    (dirs["overflow"] / ".credentials.json").write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": FIXTURE_ACCESS,
+                    "scopes": ["user:profile"],
+                    "expiresAt": 10**20,
+                }
+            }
+        )
+    )
+    _write_claude_creds(dirs["healthy"], expires_at=NOW + timedelta(hours=5))
+
+    write(
+        {
+            f"p-{name}": _pool(
+                {"type": "claude-oauth-usage", "config_dir": str(dirs[name])}
+            )
+            for name in ("zero", "far", "overflow", "healthy")
+        }
+    )
+
+    assert main(["quota", "check", "--json"]) == 0
+    by_name = {e["collector"]: e for e in json.loads(capsys.readouterr().out)}
+    assert by_name["p-zero"]["state"] == "expired"
+    assert by_name["p-far"]["state"] == "ok"
+    assert by_name["p-overflow"]["state"] == "missing"
+    assert by_name["p-overflow"]["expires_at"] is None
+    assert by_name["p-healthy"]["state"] == "ok"

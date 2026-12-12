@@ -27,9 +27,9 @@ poll diagnostic read read-only from the local Store, and the CLI `login` command
 when applicable. Use `collect --only NAME` to limit a
 poll to one collector name, or use a collector type when it is not a configured
 name. A collector's name defaults to its pool alias. Pools that explicitly share a
-collector name and source are read together. Pass `--force` to `collect` to clear
-stored `POLL_STATE` cooldowns for the selected sources before polling while
-preserving the concurrency reservation guard.
+collector name and source are read together. Pass `--force` to `collect` to bypass finished
+`POLL_STATE` cooldowns for the selected sources inside `claim_poll` while
+preserving active in-flight reservation guards.
 
 All quota commands honor `--config PATH`. Commands that use SQLite accept
 `--state DIR` and use Corral's `controller.sqlite` in that directory. The default

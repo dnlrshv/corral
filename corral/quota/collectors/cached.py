@@ -25,10 +25,10 @@ class CachedProvider(Provider):
     def render(self, data: dict, *, cached: bool, at) -> list[dict]:
         ...
 
-    def collect(self) -> list[dict]:
+    def collect(self, *, force: bool = False) -> list[dict]:
         assert self.store is not None
         source = self.source()
-        claimed, sample = self.store.claim_poll(source, self.now, self.interval)
+        claimed, sample = self.store.claim_poll(source, self.now, self.interval, force=force)
         if not claimed:
             # Another process may still be doing the network I/O. It owns the write.
             if sample is None:

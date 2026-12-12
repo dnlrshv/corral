@@ -21,7 +21,8 @@ import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit, urlunsplit
+from urllib.error import HTTPError
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 SCHEMA_VERSION = 2
@@ -99,12 +100,26 @@ def screens_awake() -> bool | None:
 
 def _upstream_url(env: dict[str, str]) -> str:
     if "CORRAL_QUOTA_DISPLAY_URL" in env:
-        return env["CORRAL_QUOTA_DISPLAY_URL"]
-    parts = urlsplit(env["CORRAL_QUOTA_SNAPSHOT_URL"])
-    path = parts.path
-    if path.endswith("/snapshot"):
-        path = path[: -len("/snapshot")] + "/display"
-    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+        url = env["CORRAL_QUOTA_DISPLAY_URL"]
+    else:
+        parts = urlsplit(env["CORRAL_QUOTA_SNAPSHOT_URL"])
+        path = parts.path
+        if path.endswith("/snapshot"):
+            path = path[: -len("/snapshot")] + "/display"
+        url = urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+    parts = urlsplit(url)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "all"]
+    params.append(("all", "1"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+
+
+def _snapshot_url(env: dict[str, str], display_url: str) -> str | None:
+    if "CORRAL_QUOTA_SNAPSHOT_URL" in env:
+        return env["CORRAL_QUOTA_SNAPSHOT_URL"]
+    parts = urlsplit(display_url)
+    if parts.path.endswith("/display"):
+        return urlunsplit((parts.scheme, parts.netloc, parts.path[: -len("/display")] + "/snapshot", "", ""))
+    return None
 
 
 def _override_rows(rows: list, order: list[str], labels: dict[str, str]) -> list[dict]:
@@ -128,6 +143,7 @@ def _override_rows(rows: list, order: list[str], labels: dict[str, str]) -> list
 class Relay:
     def __init__(self, env: dict[str, str]):
         self.url = _upstream_url(env)
+        self.snapshot_url = _snapshot_url(env, self.url)
         self.read_token = env.get("CORRAL_QUOTA_READ_TOKEN", "")
         self.display_token = env.get("QUOTA_DISPLAY_TOKEN", "")
         self.order = [p.strip() for p in env.get("QUOTA_DISPLAY_POOLS", "").split(",") if p.strip()]
@@ -143,21 +159,39 @@ class Relay:
         self._cached: tuple[float, dict] | None = None
         self._opener = build_opener(ProxyHandler({}))
 
+    def _fetch_json(self, url: str) -> dict:
+        headers = {"Authorization": f"Bearer {self.read_token}"} if self.read_token else {}
+        with self._opener.open(Request(url, headers=headers), timeout=UPSTREAM_TIMEOUT_S) as response:
+            body = response.read(MAX_UPSTREAM_BYTES + 1)
+        if len(body) > MAX_UPSTREAM_BYTES:
+            raise ValueError("display payload too large")
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected display schema")
+        return payload
+
     def upstream(self) -> dict:
         with self._lock:
             if self._cached and time.monotonic() - self._cached[0] < CACHE_S:
                 return self._cached[1]
-            headers = {"Authorization": f"Bearer {self.read_token}"} if self.read_token else {}
-            with self._opener.open(Request(self.url, headers=headers), timeout=UPSTREAM_TIMEOUT_S) as response:
-                body = response.read(MAX_UPSTREAM_BYTES + 1)
-            if len(body) > MAX_UPSTREAM_BYTES:
-                raise ValueError("display payload too large")
-            payload = json.loads(body)
-            if (
-                not isinstance(payload, dict)
-                or payload.get("v") != SCHEMA_VERSION
-                or not isinstance(payload.get("rows"), list)
-            ):
+            try:
+                payload = self._fetch_json(self.url)
+            except HTTPError as exc:
+                if exc.code != 404 or not self.snapshot_url:
+                    raise
+                try:
+                    from corral.quota.display import build_rows
+                except ImportError:
+                    raise exc from None
+                snap = self._fetch_json(self.snapshot_url)
+                if not isinstance(snap.get("pools"), list):
+                    raise ValueError("unexpected snapshot schema")
+                payload = {
+                    "v": SCHEMA_VERSION,
+                    "as_of": snap.get("as_of"),
+                    "rows": build_rows(snap, datetime.now(timezone.utc), (), {}),
+                }
+            if payload.get("v") != SCHEMA_VERSION or not isinstance(payload.get("rows"), list):
                 raise ValueError("unexpected display schema")
             self._cached = (time.monotonic(), payload)
             return payload

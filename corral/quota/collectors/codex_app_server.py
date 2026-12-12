@@ -187,6 +187,13 @@ def _latest_rollout(root: Path, now):
 
 
 class CodexAppServer(WindowProvider):
+    def source(self) -> tuple:
+        return (
+            "codex-app-server",
+            self.options["config_dir"],
+            self.options.get("sessions_dir"),
+        )
+
     def probe(self) -> Diagnostic | None:
         if not binary_ready(self.options["binary"]) or not Path(self.options["config_dir"]).is_dir():
             return Diagnostic.UNAVAILABLE
@@ -203,13 +210,22 @@ class CodexAppServer(WindowProvider):
             readings = _buckets(raw)
             if not readings:
                 raise CollectorError(Diagnostic.NO_QUOTA_DATA)
-            return self.readings(readings, reset_credits=_reset_credits(raw, self.now))
+            rows = self.readings(readings, reset_credits=_reset_credits(raw, self.now))
+            if self.store is not None:
+                self.store.record_poll(
+                    self.source(),
+                    self.now,
+                    next((r["diagnostic"] for r in rows if r["diagnostic"] is not None), None),
+                )
+            return rows
         except CollectorError as exc:
             code = exc.code
         except OSError:
             code = Diagnostic.UNAVAILABLE
         except QuotaError:
             code = Diagnostic.PARSE_ERROR
+        if self.store is not None:
+            self.store.record_poll(self.source(), self.now, code.value)
         config_dir = Path(self.options["config_dir"])
         configured = self.options.get("sessions_dir")
         try:

@@ -52,7 +52,10 @@ class MeteredBalance(CachedProvider):
     interval = timedelta(hours=1)
 
     def source(self) -> tuple:
-        credential = self.options.get("auth_env") or self.options["keychain_service"]
+        if "keychain_service" in self.options:
+            credential = f"keychain:{self.options['keychain_service']}"
+        else:
+            credential = self.options["auth_env"]
         return "metered-balance", self.options["adapter"], credential
 
     def _credential(self) -> str:

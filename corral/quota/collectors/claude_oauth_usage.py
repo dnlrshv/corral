@@ -12,32 +12,34 @@ from corral.quota.collectors.transport import (
     MAX_RESPONSE_BYTES, http_json, keychain_bytes, provider_reset, usable_bearer,
 )
 from corral.quota.schema import (
-    _OPAQUE, _PRIVATE_ID, UTC, WINDOW_MINUTES, Diagnostic, QuotaError, iso, load_json, number,
+    UTC, WINDOW_MINUTES, Diagnostic, QuotaError, iso, load_json, number,
     safe_alias, weekly_share,
 )
-from corral.redaction import check_outbound_safe
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _WINDOWS = {"five_hour": "5h", "seven_day": "weekly"}
-_HINT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
+_ACCOUNT_HINTS = {
+    "free": "free",
+    "pro": "pro",
+    "max": "max",
+    "team": "team",
+    "enterprise": "enterprise",
+}
 
 
 def _safe_account_hint(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    hint = value.strip()
-    if not hint or len(hint) > 64 or "@" in hint:
+    return _ACCOUNT_HINTS.get(value.strip().casefold())
+
+
+def _parse_expiry(value: object) -> datetime | None:
+    if value is None:
         return None
-    if not _HINT_RE.fullmatch(hint) or _PRIVATE_ID.search(hint) or check_outbound_safe(hint):
-        return None
-    if any(
-        any(c.isupper() for c in word)
-        and any(c.islower() for c in word)
-        and any(c.isdigit() for c in word)
-        for word in _OPAQUE.findall(hint)
-    ):
-        return None
-    return hint
+    try:
+        return datetime.fromtimestamp(number(value) / 1000, tz=UTC)
+    except (QuotaError, ValueError, OSError, OverflowError):
+        raise CollectorError(Diagnostic.PARSE_ERROR) from None
 
 
 def _weekly_shares(raw: object, size: int) -> dict[int, float]:
@@ -106,13 +108,9 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
         scopes = record.get("scopes")
         if scopes is not None and (not isinstance(scopes, list) or "user:profile" not in scopes):
             raise CollectorError(Diagnostic.AUTH_EXPIRED)
-        expiry = record.get("expiresAt")
-        if expiry is not None:
-            try:
-                if number(expiry) / 1000 <= self.now.timestamp():
-                    raise CollectorError(Diagnostic.AUTH_EXPIRED)
-            except QuotaError:
-                raise CollectorError(Diagnostic.PARSE_ERROR) from None
+        expires_dt = _parse_expiry(record.get("expiresAt"))
+        if expires_dt is not None and expires_dt <= self.now:
+            raise CollectorError(Diagnostic.AUTH_EXPIRED)
         return record["accessToken"]
 
     def credential_info(self) -> tuple[Diagnostic | None, dict[str, Any]]:
@@ -125,14 +123,12 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
         refresh = record.get("refreshToken")
         meta["renewable"] = isinstance(refresh, str) and bool(refresh.strip())
         meta["account_hint"] = _safe_account_hint(record.get("subscriptionType"))
-        expiry = record.get("expiresAt")
-        expires_dt = None
-        if expiry is not None:
-            try:
-                expires_dt = datetime.fromtimestamp(number(expiry) / 1000, tz=UTC)
-                meta["expires_at"] = iso(expires_dt)
-            except (QuotaError, ValueError, OSError, OverflowError):
-                return Diagnostic.PARSE_ERROR, meta
+        try:
+            expires_dt = _parse_expiry(record.get("expiresAt"))
+        except CollectorError as exc:
+            return exc.code, meta
+        if expires_dt is not None:
+            meta["expires_at"] = iso(expires_dt)
         scopes = record.get("scopes")
         if scopes is not None and (not isinstance(scopes, list) or "user:profile" not in scopes):
             return Diagnostic.AUTH_EXPIRED, meta

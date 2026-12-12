@@ -469,3 +469,45 @@ def test_app10_display_config_validation(tmp_path):
         cfg.write_text(json.dumps({**base, "display": bad_display}))
         with pytest.raises(QuotaError):
             load_quota_config(cfg)
+
+
+def test_app10_and_app11_display_all_query_bypasses_order_filter(tmp_path, monkeypatch):
+    """APP-10, APP-11: GET /v1/quota/display?all=1 returns all pools ignoring display.order filter."""
+    config, store, token = _make_server(
+        tmp_path,
+        monkeypatch,
+        {"order": ["pool-a"], "labels": {"pool-a": "Alpha"}},
+    )
+    with create_server(config, store, now=lambda: NOW) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            conn.request(
+                "GET", PREFIX + "/display", headers={"Authorization": f"Bearer {token}"}
+            )
+            filtered = json.loads(conn.getresponse().read().decode())
+            conn.close()
+            assert [row["pool"] for row in filtered["rows"]] == ["pool-a"]
+
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            conn.request(
+                "GET",
+                PREFIX + "/display?all=1",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            all_rows = json.loads(conn.getresponse().read().decode())
+            conn.close()
+            assert [row["pool"] for row in all_rows["rows"]] == ["pool-z", "pool-a"]
+
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            conn.request(
+                "GET",
+                PREFIX + "/display?bad=1",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert conn.getresponse().status == 400
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

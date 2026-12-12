@@ -3,22 +3,19 @@
 from __future__ import annotations
 
 import os
-import re
 from datetime import datetime, timedelta
 from typing import Any
 
 from corral.quota.collectors import CollectorGroup, groups
-from corral.quota.collectors.cached import CachedProvider
 from corral.quota.collectors.claude_oauth_usage import ClaudeOAuthUsage
 from corral.quota.collectors.transport import environment, local_status
 from corral.quota.config import Pool, QuotaConfig
 from corral.quota.schema import Diagnostic, timestamp
 from corral.quota.store import QuotaStore
-from corral.redaction import _CREDENTIAL_KEY, check_outbound_safe
+from corral.redaction import check_outbound_safe
 
 _STATUS_TIMEOUT_S = 5.0
 _EXPIRING_WINDOW = timedelta(hours=2)
-_CREDENTIAL_KEY_RE = re.compile(rf"(?i)^(?:{_CREDENTIAL_KEY})$")
 
 _KINDS = {
     "claude-oauth-usage": "claude-oauth",
@@ -31,23 +28,16 @@ _KINDS = {
 
 
 def _folder_env(
-    pools: list[Pool], fallback_key: str | None, fallback_value: str | None
+    pools: list[Pool], folder_key: str, fallback_value: str | None
 ) -> dict[str, str]:
-    env: dict[str, str] = {}
     for pool in pools:
-        if pool.launch and pool.launch.env:
-            for key, value in pool.launch.env.items():
-                if (
-                    key in env
-                    or _CREDENTIAL_KEY_RE.fullmatch(key)
-                    or check_outbound_safe(value)
-                ):
-                    continue
-                if "/" in value or value.startswith("~"):
-                    env[key] = os.path.expanduser(value)
-    if fallback_key and fallback_key not in env and fallback_value:
-        env[fallback_key] = fallback_value
-    return env
+        if pool.launch and pool.launch.env and folder_key in pool.launch.env:
+            value = pool.launch.env[folder_key].strip()
+            if value and not check_outbound_safe(value):
+                return {folder_key: os.path.expanduser(value)}
+    if fallback_value:
+        return {folder_key: fallback_value}
+    return {}
 
 
 def _login_command(
@@ -96,7 +86,7 @@ def _last_poll(
     )
     sample = (
         store.poll_sample(collector.source())
-        if store is not None and isinstance(collector, CachedProvider)
+        if store is not None and hasattr(collector, "source")
         else None
     )
     if sample is not None and (
@@ -104,7 +94,10 @@ def _last_poll(
         or timestamp(sample["observed_at"]) >= timestamp(latest_obs["observed_at"])
     ):
         last_error = sample.get("diagnostic")
-        return last_error, last_error is not None
+        poll_failed = (
+            last_error is not None or sample.get("confidence", "live") != "live"
+        )
+        return last_error, poll_failed
     if latest_obs is None:
         return None, False
     last_error = latest_obs.get("diagnostic")
@@ -125,8 +118,13 @@ def _state_claude(
     if diag == Diagnostic.AUTH_EXPIRED or last_error == Diagnostic.AUTH_EXPIRED.value:
         return "expired", meta
     expires_at = meta["expires_at"]
-    if expires_at is not None and timestamp(expires_at) <= now + _EXPIRING_WINDOW:
-        return "expiring", meta
+    if expires_at is not None:
+        try:
+            expires_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return "expired", {**meta, "expires_at": None}
+        if expires_dt <= now + _EXPIRING_WINDOW:
+            return "expiring", meta
     return "ok", meta
 
 

@@ -200,10 +200,16 @@ def build_rows(
     return rows
 
 
-def display(config: QuotaConfig, store: QuotaStore, now: datetime) -> dict:
+def display(
+    config: QuotaConfig, store: QuotaStore, now: datetime, *, all_pools: bool = False
+) -> dict:
     """Return the schema-v2 display payload for HTTP serving."""
     snap = quota_snapshot(config, store, now)
-    order = list(config.display.order) if config.display.order else list(config.pools)
+    order = (
+        list(config.pools)
+        if all_pools or not config.display.order
+        else list(config.display.order)
+    )
     return {
         "v": SCHEMA_VERSION,
         "as_of": snap["as_of"],

@@ -269,9 +269,11 @@ def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -
     pending = []
     for group in groups(config, args.only):
         collector = group.build(config, store, utc_now())
-        if args.force and isinstance(collector, CachedProvider):
-            store.clear_poll(collector.source())
-        rows = collector.collect()
+        rows = (
+            collector.collect(force=args.force)
+            if isinstance(collector, CachedProvider)
+            else collector.collect()
+        )
         kind = group.pools[0].collector.type
         for row in rows:
             try:

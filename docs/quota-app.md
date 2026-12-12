@@ -252,12 +252,15 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
     -w`, and passes it to `command` children only via the child environment
     (`CORRAL_API_KEY` when `keychain_service` is used, never on argv or disk).
   - Setting both is a configuration error.
-  - The source's cache key uses `keychain_service` in place of `auth_env`.
-- **APP-31.** `corral quota collect --only <collector> --force` clears the
-  `POLL_STATE` reservation for the selected sources, then polls as usual.
+  - The source's cache key tags `keychain_service` (`keychain:<service>`) separately
+    from `auth_env`.
+- **APP-31.** `corral quota collect --only <collector> --force` bypasses finished
+  `POLL_STATE` cooldowns for the selected sources inside `claim_poll`, then
+  polls as usual.
   - This bypasses the failure hold-off whatever its length (5 min, 1 h after
     401/403, 1 h for metered, or a `Retry-After`).
-  - The existing concurrency guard (`claim_poll`) still applies.
+  - The existing concurrency guard (`claim_poll`) still applies, so active
+    in-flight claims are never cleared or bypassed.
   - Without `--force`, behaviour is unchanged.
 - **APP-32.** The `claude-oauth-usage` collector exposes, through `check
   --json` only, `expires_at`, `renewable` and `account_hint` from the

@@ -111,7 +111,77 @@ def test_app11_relay_proxies_display_route_and_applies_env_overrides():
     })
     try:
         body = json.load(urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/display.json", timeout=5))
-        assert seen_paths == [("/v1/quota/display", "Bearer read-tok")]
+        assert seen_paths == [("/v1/quota/display?all=1", "Bearer read-tok")]
+        assert body["ok"] is True
+        assert [(row["pool"], row["name"]) for row in body["rows"]] == [("z", "Zed"), ("a", "A")]
+    finally:
+        server.shutdown()
+        upstream.shutdown()
+
+
+def test_app11_relay_falls_back_to_snapshot_on_404():
+    """APP-11: when upstream returns 404 for /v1/quota/display, relay builds rows from /v1/quota/snapshot."""
+    seen_paths = []
+    snapshot_payload = {
+        "schema_version": 1,
+        "as_of": "2026-12-11T12:00:00Z",
+        "pools": [
+            {
+                "pool": "a",
+                "kind": "subscription",
+                "effective_confidence": "live",
+                "age_seconds": 30,
+                "derived": {
+                    "binding": "a:weekly",
+                    "constraints": [
+                        {
+                            "id": "a:weekly",
+                            "pct_used": 25,
+                            "resets_at": "2026-12-13T12:00:00Z",
+                            "exhausts_at": None,
+                            "projected_left_at_reset_pct": 60,
+                            "blocked_until": None,
+                        }
+                    ],
+                },
+            },
+            {
+                "pool": "z",
+                "kind": "metered",
+                "effective_confidence": "live",
+                "age_seconds": 30,
+                "balance": {"amount": 12.0, "currency": "USD", "mtd_spend": None},
+            },
+        ],
+    }
+
+    class LegacyUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            seen_paths.append(self.path)
+            if self.path.startswith("/v1/quota/display"):
+                raw = json.dumps({"error": "not_found"}).encode()
+                self.send_response(404)
+            else:
+                raw = json.dumps(snapshot_payload).encode()
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), LegacyUpstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    server = _serve({
+        "CORRAL_QUOTA_SNAPSHOT_URL": f"http://127.0.0.1:{upstream.server_address[1]}/v1/quota/snapshot",
+        "QUOTA_DISPLAY_POOLS": "z,a",
+        "QUOTA_DISPLAY_LABELS": "z=Zed",
+    })
+    try:
+        body = json.load(urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/display.json", timeout=5))
+        assert seen_paths == ["/v1/quota/display?all=1", "/v1/quota/snapshot"]
         assert body["ok"] is True
         assert [(row["pool"], row["name"]) for row in body["rows"]] == [("z", "Zed"), ("a", "A")]
     finally:

@@ -267,12 +267,16 @@ class QuotaStore:
             ).fetchall()
         return [json.loads(raw) for (raw,) in rows]
 
-    def claim_poll(self, source: tuple, now: datetime, interval: timedelta) -> tuple[bool, dict | None]:
+    def claim_poll(
+        self, source: tuple, now: datetime, interval: timedelta, *, force: bool = False
+    ) -> tuple[bool, dict | None]:
         """Reserve a poll interval across CLI processes, even if the request fails.
 
         The source is non-secret configuration, hashed to avoid storing local paths
         or credential variable names. A crash leaves a reservation until the next
-        interval. No SQLite write lock is held during provider I/O.
+        interval. No SQLite write lock is held during provider I/O. With ``force=True``,
+        finished cooldowns are bypassed atomically, while active in-flight claims
+        (``sample is None``) remain guarded until their crash-recovery bound.
         """
         key = digest(source)
         with self.store.transaction() as db:
@@ -280,9 +284,23 @@ class QuotaStore:
                              (POLL_STATE, key)).fetchone()
             state = json.loads(old[0]) if old else None
             if state is not None and now < timestamp(state["next_at"]):
-                return False, state["sample"]
+                if not force or state.get("sample") is None:
+                    return False, None if force else state["sample"]
             self._save_poll(db, key, now, interval, None)
             return True, None
+
+    def record_poll(self, source: tuple, now: datetime, diagnostic: str | None) -> None:
+        """Record the latest live poll outcome for a non-cached collector."""
+        key = digest(source)
+        sample = {"observed_at": iso(now), "diagnostic": diagnostic, "data": None}
+        with self.store.transaction() as db:
+            old = db.execute("SELECT value FROM records WHERE kind=? AND key=?",
+                             (POLL_STATE, key)).fetchone()
+            if old is not None:
+                prev = json.loads(old[0]).get("sample")
+                if prev is not None and timestamp(prev["observed_at"]) > now:
+                    return
+            self._save_poll(db, key, now, timedelta(0), sample)
 
     def poll_sample(self, source: tuple) -> dict | None:
         key = digest(source)

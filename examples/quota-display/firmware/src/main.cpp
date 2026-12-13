@@ -36,7 +36,7 @@ constexpr uint32_t STALE_AFTER_MS = 10 * 60 * 1000;
 // hiccup, so rejoin by hand and, as a last resort, reboot.
 constexpr uint32_t WIFI_RETRY_MS = 30 * 1000;
 constexpr uint32_t REBOOT_WITHOUT_DATA_MS = 15 * 60 * 1000;
-constexpr uint16_t HTTP_TIMEOUT_MS = 6000;
+constexpr uint16_t HTTP_TIMEOUT_MS = 3000;  // short: the loop also serves USB input
 constexpr int MAX_ROWS = 12;
 constexpr uint32_t IMU_EVERY_MS = 250;
 constexpr uint32_t ROTATE_AFTER_MS = 1500;
@@ -454,8 +454,8 @@ void startWeb() {
 }  // namespace
 
 void setup() {
+  Serial.setRxBufferSize(16384);  // must precede begin() on the USB-Serial-JTAG port
   Serial.begin(115200);
-  Serial.setRxBufferSize(16384);
   if (!panelBegin()) Serial.println("panel init failed");
   canvas = new GFXcanvas16(PANEL_WIDTH, PANEL_HEIGHT);
   if (!canvas || !canvas->getBuffer()) {
@@ -471,10 +471,6 @@ void setup() {
   WiFi.setHostname(DEVICE_HOSTNAME);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);  // modem sleep makes the link drop more often
-  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
-    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
-      Serial.printf("wifi lost, reason %d\n", info.wifi_sta_disconnected.reason);
-  });
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   if (strlen(OTA_PASSWORD)) {
     ArduinoOTA.setHostname(DEVICE_HOSTNAME);

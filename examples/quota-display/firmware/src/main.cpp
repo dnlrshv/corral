@@ -471,6 +471,10 @@ void setup() {
   WiFi.setHostname(DEVICE_HOSTNAME);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);  // modem sleep makes the link drop more often
+  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+      Serial.printf("wifi lost, reason %d\n", info.wifi_sta_disconnected.reason);
+  });
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   if (strlen(OTA_PASSWORD)) {
     ArduinoOTA.setHostname(DEVICE_HOSTNAME);
@@ -491,7 +495,8 @@ void loop() {
   if (wifi != lastWifi) {
     lastWifi = wifi;
     if (wifi == WL_CONNECTED) {
-      Serial.printf("wifi connected, ip %s\n", WiFi.localIP().toString().c_str());
+      Serial.printf("wifi connected, ip %s, rssi %d dBm, channel %d\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
       if (!otaStarted && strlen(OTA_PASSWORD)) {
         ArduinoOTA.begin();
         otaStarted = true;

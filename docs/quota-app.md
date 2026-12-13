@@ -307,13 +307,11 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
 
 ## 10. Open questions
 
-- **Q1.** Which command refreshes an expired stored Claude token?
-  - Test `claude auth status` when the org token next expires. It may only
-    read the file.
-  - Fallback: `claude -p` with an empty prompt on the cheapest model, run as
-    in APP-23. On 2026-12-12 such a call refreshed the token even though the
-    account was at its weekly limit.
-  - The spec records whichever command worked.
+- **Q1 (answered 2026-12-13).** `claude auth status` only reads the stored
+  token; it does not renew an expired one. `claude -p ok` on the cheapest model,
+  run as in APP-23, renews it, even when the account is at its weekly limit (the
+  command then exits non-zero, which APP-23 treats as success if `expires_at`
+  moved). APP-23 uses that command.
 
 ## 11. Delivery
 

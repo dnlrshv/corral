@@ -32,6 +32,10 @@ namespace {
 constexpr uint32_t FETCH_EVERY_MS = 15 * 1000;
 constexpr uint32_t REDRAW_EVERY_MS = 30 * 1000;
 constexpr uint32_t STALE_AFTER_MS = 10 * 60 * 1000;
+// Self-healing: the ESP32's own auto-reconnect can stay stuck after a router
+// hiccup, so rejoin by hand and, as a last resort, reboot.
+constexpr uint32_t WIFI_RETRY_MS = 30 * 1000;
+constexpr uint32_t REBOOT_WITHOUT_DATA_MS = 15 * 60 * 1000;
 constexpr uint16_t HTTP_TIMEOUT_MS = 6000;
 constexpr int MAX_ROWS = 12;
 constexpr uint32_t IMU_EVERY_MS = 250;
@@ -466,6 +470,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(DEVICE_HOSTNAME);
   WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);  // modem sleep makes the link drop more often
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   if (strlen(OTA_PASSWORD)) {
     ArduinoOTA.setHostname(DEVICE_HOSTNAME);
@@ -499,6 +504,20 @@ void loop() {
       }
     }
   }
+#ifndef NO_SECRETS
+  static uint32_t lastRejoinMs = 0;
+  if (wifi != WL_CONNECTED && millis() - lastRejoinMs >= WIFI_RETRY_MS) {
+    lastRejoinMs = millis();
+    Serial.println("wifi down, rejoining");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+  if (millis() - lastDataMs >= REBOOT_WITHOUT_DATA_MS) {
+    Serial.println("no data for 15 min, rebooting");
+    delay(100);
+    ESP.restart();
+  }
+#endif
   if (otaStarted) ArduinoOTA.handle();
   web.handleClient();
   pollSerial();

@@ -24,6 +24,24 @@ def read_output(output_format: str, raw: bytes | bytearray) -> RunOutput | None:
         return None
 
 
+def read_errors(output_format: str, raw: bytes | bytearray) -> list[str]:
+    """The tool's own error messages. These tools report some only on stdout in JSON mode."""
+    try:
+        if output_format == "claude-json-v1":
+            row = _object(load_json(raw, limit=len(raw)))
+            messages = [row.get("result")] if row.get("is_error") is True else []
+        elif output_format == "codex-jsonl-v1":
+            events = [_object(load_json(line, limit=len(line))) for line in raw.splitlines()]
+            messages = [event.get("message") for event in events if event.get("type") == "error"]
+            messages += [_object(event.get("error")).get("message")
+                         for event in events if event.get("type") == "turn.failed"]
+        else:
+            messages = []
+    except QuotaError:
+        return []
+    return [text for text in messages if isinstance(text, str)]
+
+
 def _claude(raw: bytes | bytearray) -> RunOutput:
     row = _object(load_json(raw, limit=len(raw)))
     _require(row.get("type") == "result" and row.get("subtype") == "success" and row.get("is_error") is False)

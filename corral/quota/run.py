@@ -30,7 +30,7 @@ from corral.quota.aging import Aging
 from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
-from corral.quota.run_output import RunOutput, read_output
+from corral.quota.run_output import RunOutput, read_errors, read_output
 from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, select_rules
 from corral.quota.schema import QuotaError, iso, number, safe_alias
 from corral.quota.store import QuotaStore, open_store, pick_pool
@@ -331,8 +331,8 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
 
 def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                 env: dict[str, str], timeout: float | None,
-                lock_fd: int | None) -> tuple[int, float, bytes, RunOutput | None]:
-    """Run one attempt and report its status, duration, early stderr and measured output."""
+                lock_fd: int | None) -> tuple[int, float, bytes, list[str], RunOutput | None]:
+    """Run one attempt and report its status, duration, early stderr, reported errors and measured output."""
     argv = [executable, *launch.argv[1:]]
     prompt_file = None
     output = bytearray() if launch.output_format is not None else None
@@ -373,18 +373,20 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                 _write_stdout(answer.encode())
             elif output:
                 _write_stdout(output)
-            return code, seconds, stderr, measured
+            errors = read_errors(launch.output_format, output) if output and measured is None else []
+            return code, seconds, stderr, errors, measured
     finally:
         if prompt_file:
             Path(prompt_file).unlink(missing_ok=True)
 
 
-def early_refusal(launch: LaunchConfig, code: int, seconds: float, stderr: bytes) -> bool:
-    """A refusal before work began: quick non-zero exit with a refusal pattern on stderr."""
-    if code <= 0 or seconds > launch.early_exit_seconds:
+def early_refusal(launch: LaunchConfig, code: int, seconds: float, stderr: bytes, errors: list[str]) -> bool:
+    """A refusal before work began: a quick exit with a refusal pattern in the tool's errors."""
+    if code < 0 or seconds > launch.early_exit_seconds:
         return False
-    text = stderr.decode("utf-8", "replace")
-    return any(re.search(pattern, text, re.IGNORECASE) for pattern in launch.refusal_patterns)
+    # Stderr of a successful run proves nothing, but a reported error does, even with exit 0.
+    texts = [*errors, stderr.decode("utf-8", "replace")] if code else errors
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in launch.refusal_patterns for text in texts)
 
 
 # ----------------------------------------------------------------------------- command
@@ -500,7 +502,7 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             return 0
         prompt = render_prompt(render_rules(selected), task)
         try:
-            code, seconds, stderr, measured = launch_once(
+            code, seconds, stderr, errors, measured = launch_once(
                 launch, executables[pool_id], prompt, top, child_env(launch, top), args.timeout, lock_fd)
         except RunError as exc:
             if exc.code == EXIT_SPAWN:
@@ -517,7 +519,7 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             finish(attempt, "failed", "failed")
             _status(pool_id, attempt, job_id, "could not finish reading the launch result")
             return EXIT_SPAWN
-        if early_refusal(launch, code, seconds, stderr):
+        if early_refusal(launch, code, seconds, stderr, errors):
             if not finish(attempt, "refused", "refused", code, cooldown=launch.cooldown_minutes, measured=measured):
                 # The Store is unusable, so neither a retry nor a next pick is possible.
                 _status(pool_id, attempt, job_id, "quota refusal, not retried")

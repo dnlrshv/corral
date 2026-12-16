@@ -644,8 +644,10 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
      count towards shares) or `refused`.
 6. **Refusal and retry.**
    - **Early refusal:** a non-zero exit within `early_exit_seconds` (default 30) whose stderr
-     matches one of the pool's `refusal_patterns`. Only that counts as a refusal before work
-     began. stdout is never matched, because model output can contain any text.
+     matches one of the pool's `refusal_patterns`. With `claude-json-v1` or `codex-jsonl-v1`, a
+     match in the error field of the JSON output also counts, even with exit 0 (13.10). Only
+     these count as a refusal before work began. Other stdout is never matched, because model
+     output can contain any text.
    - On an early refusal, `run` writes a **pool-local cooldown**, a new record kind that blocks
      only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
      engine treats it like a refusal for that pool alone; the next collection supplies the
@@ -790,6 +792,10 @@ model if the output identifies one. On overflow it passes stdout through as it a
 Unexpected output, timeouts and interrupts pass through the raw bytes with usage left
 unknown. If Corral itself is terminated, buffered output is lost. Stderr still streams and
 the run's exit status is preserved.
+
+The tools behind `claude-json-v1` and `codex-jsonl-v1` report some errors only on stdout. So
+that quota refusals are still recognised, `refusal_patterns` are also matched against each
+error message in that output, even if the tool exits 0, and never against the answer.
 
 ## 14. Reset-aware planning
 

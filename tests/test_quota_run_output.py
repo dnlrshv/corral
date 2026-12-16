@@ -127,13 +127,33 @@ def test_unknown_format_is_rejected(env, name):  # noqa: F811
 def test_refusal_still_uses_stderr(env, name):  # noqa: F811
     """USE-02: capturing stdout preserves stderr and the classification of a quick exit."""
     raw = b"unstructured stdout\n" * 8192
-    fake_output(env, raw, name, refusal_patterns=["usage limit"], early_exit_seconds=10, after=(
+    fake_output(env, raw, name, refusal_patterns=["^usage limit$"], early_exit_seconds=10, after=(
         "print('usage limit', file=sys.stderr)\nsys.exit(2)\n"))
     result = run(env, capture_output=True)
     assert result.returncode == 77 and result.stdout == raw
     assert result.stderr.splitlines()[0] == b"usage limit"
     (row,) = store(env).runs()
     assert (row["exit_status"], row["end_reason"], row["usage"]) == (2, "refused", None)
+
+
+LIMIT = "You have reached your usage limit."
+
+
+@pytest.mark.parametrize("name, sample, child, code", [
+    (CLAUDE, claude(is_error=True, result=LIMIT), 1, 77),
+    (CLAUDE, claude(is_error=True, result=LIMIT), 0, 77),
+    (CODEX, codex({"type": "error", "message": LIMIT}), 1, 77),
+    (CODEX, codex({"type": "turn.failed", "error": {"message": LIMIT}}), 1, 77),
+    (CODEX, codex(message(LIMIT, "commentary"), {"type": "error", "message": "Model not found."}), 1, 1),
+    (CLAUDE, claude(result=LIMIT), 1, 1),
+])
+def test_refusal_inside_json_output(env, name, sample, child, code):  # noqa: F811
+    """USE-05: a refusal in the tool's error field counts, the same words in its answer do not."""
+    fake_output(env, encode(sample), name, refusal_patterns=["^You have reached your usage limit.$"],
+                early_exit_seconds=10, after=f"sys.exit({child})\n")
+    assert run(env, capture_output=True).returncode == code
+    assert store(env).runs()[0]["end_reason"] == ("refused" if code == 77 else "failed")
+    assert bool(store(env).cooldowns("alpha")) == (code == 77)
 
 
 @pytest.mark.parametrize("name, raw, after, args, code, reason", [

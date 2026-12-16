@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from sqlite3 import Connection
 
 from corral.execution.store import Store, canonical, digest
@@ -22,7 +24,10 @@ COOLDOWN = "quota.cooldown.v1"
 ADVICE = "quota.advice.v1"
 BANK = "quota.bank.v1"
 EXPECTED_RESET = "quota.expected-reset.v1"
+RUN = "quota.run.v1"
 MAX_ASSIGNMENTS = 5000
+MAX_RUNS = 5000
+OUTCOMES = ("accepted", "rejected", "partial")
 _POOL_RANGE = "kind=? AND key>? AND key<?"
 
 
@@ -44,6 +49,14 @@ def pick_pool(targets: dict[str, float], shares: dict[str, float]) -> str | None
     return min((pid for pid in targets if targets[pid] > 0),
                key=lambda pid: (shares.get(pid, 0.0) - targets[pid], -targets[pid], pid),
                default=None)
+
+
+def open_store(path: Path, *, read_only: bool = False) -> Store:
+    """The local Store; a state file created here is private to the user."""
+    if not read_only:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    return Store(path, read_only=read_only)
 
 
 class QuotaStore:
@@ -169,11 +182,12 @@ class QuotaStore:
     def reserve(self, targets: dict[str, float] | Callable[[list[dict], Connection], dict[str, float]],
                 *, job_id: str, attempt: int, size: float,
                 role: str | None, context: str | None, at: datetime, params,
-                write: bool = True) -> str | None:
+                write: bool = True, run: Callable[[str], dict] | None = None) -> str | None:
         """Atomically pick the pool with the largest target deficit and reserve it (13.3).
 
         Runs in one IMMEDIATE transaction, so concurrent callers on this host see each other's
-        reservations. With ``write=False`` it only computes the pick (``--dry-run``)."""
+        reservations. With ``write=False`` it only computes the pick (``--dry-run``).
+        ``run`` builds the attempt record of the picked pool, stored with the reservation."""
         from corral.quota.engine import routed_shares
 
         size = self.assignment_size(size)
@@ -194,19 +208,51 @@ class QuotaStore:
                        "context": context, "job_id": job_id, "attempt": attempt, "status": "running"}
                 db.execute("INSERT INTO records VALUES(?,?,?)",
                            (ASSIGNMENT, f"{iso(at)}!{job_id}!{attempt}", canonical(row)))
+                if run is not None:
+                    db.execute("INSERT INTO records VALUES(?,?,?)",
+                               (RUN, f"{iso(at)}!{job_id}!{attempt}", canonical(run(pool))))
+                    db.execute("""DELETE FROM records WHERE kind=? AND key NOT IN (
+                                    SELECT key FROM records WHERE kind=? ORDER BY key DESC LIMIT ?)""",
+                               (RUN, RUN, MAX_RUNS))
         return pool
 
     def set_reservation_status(self, job_id: str, attempt: int, status: str,
-                               *, cooldown: tuple[datetime, datetime] | None = None) -> None:
+                               *, cooldown: tuple[datetime, datetime] | None = None,
+                               run: dict | None = None) -> None:
+        """Finish a reservation and, with ``run``, the end fields of its attempt record."""
         with self.store.transaction() as db:
-            for key, raw in db.execute("SELECT key, value FROM records WHERE kind=? AND key LIKE ?",
-                                       (ASSIGNMENT, f"%!{job_id}!{attempt}")).fetchall():
-                row = json.loads(raw)
-                row["status"] = status
-                db.execute("UPDATE records SET value=? WHERE kind=? AND key=?",
-                           (canonical(row), ASSIGNMENT, key))
+            for row in self._update_attempt(db, ASSIGNMENT, job_id, attempt, {"status": status}):
                 if cooldown is not None:
                     self.append_cooldown(row["pool"], *cooldown, db=db)
+            if run is not None:
+                self._update_attempt(db, RUN, job_id, attempt, run)
+
+    @staticmethod
+    def _update_attempt(db, kind: str, job_id: str, attempt: int, changes: dict) -> list[dict]:
+        updated = []
+        for key, raw in db.execute(
+                """SELECT key, value FROM records WHERE kind=?
+                   AND json_extract(value,'$.job_id')=? AND json_extract(value,'$.attempt')=?""",
+                (kind, job_id, attempt)).fetchall():
+            row = json.loads(raw) | changes
+            db.execute("UPDATE records SET value=? WHERE kind=? AND key=?", (canonical(row), kind, key))
+            updated.append(row)
+        return updated
+
+    def append_outcome(self, job_id: str, attempt: int, outcome: str, at: datetime) -> None:
+        """Record the caller's verdict on one attempt. Earlier verdicts stay; the last one counts."""
+        if outcome not in OUTCOMES:
+            raise QuotaError("unknown outcome")
+        with self.store.transaction() as db:
+            rows = self._update_attempt(db, RUN, job_id, attempt, {})
+            if not rows:
+                raise QuotaError("no recorded run with this job and attempt")
+            outcomes = rows[0]["outcomes"] + [{"at": iso(at), "outcome": outcome}]
+            self._update_attempt(db, RUN, job_id, attempt, {"outcomes": outcomes})
+
+    def runs(self) -> list[dict]:
+        """Attempt records, oldest first."""
+        return list(self.store.records(RUN).values())
 
     def assignments(self) -> list[dict]:
         """The newest assignments, oldest first."""

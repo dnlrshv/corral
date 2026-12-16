@@ -310,6 +310,8 @@ other hysteresis.
 | `corral quota expect-reset <pool> --at <t>` | Record or replace an expected reset. Also supports `<pool> --clear` and `--list`. |
 | `corral quota snapshot [--json]` | Derived state. |
 | `corral quota advise [--role R] [--repo P] [--context C] [--format text\|json]` | Ranked advice. |
+| `corral quota outcome <job> <attempt> accepted\|rejected\|partial` | Record whether one run's work was any good (13.8). |
+| `corral quota runs [--by G,...] [--since T] [--task-key K] [--format text\|json]` | Summarise recorded runs (13.8). |
 | `corral quota serve` | Aggregator. |
 | `corral quota check` | Validate config and probe collectors (no model calls). |
 
@@ -590,6 +592,9 @@ pools:
   - any extra names in `strip_env`.
 
   No credential value is ever written to configuration, the Store or output.
+- **Labels.** The optional keys `harness`, `tier`, `requested_model` and `requested_effort` are
+  your own names for what the command runs. They are copied to the run record (13.8) and never
+  change the command.
 - **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
   templates or environment.
 
@@ -597,7 +602,7 @@ pools:
 
 ```
 corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
-                 [--timeout DURATION] [--replay-safe] [--dry-run]
+                 [--task-key K] [--timeout DURATION] [--replay-safe] [--dry-run]
                  (--prompt-file F | -- PROMPT...)
 ```
 
@@ -712,6 +717,46 @@ user and must not be group- or world-writable.
    - Advice output contains no argv or environment values.
 6. **Exit codes** `75`–`78` for `run`'s own failures; otherwise the child's status passes
    through.
+
+### 13.8 Run records and outcomes
+
+`run` keeps one local record per attempt, and the caller can add whether the work was any good:
+
+```sh
+corral quota run --role review --task-key change-42 --prompt-file task.txt
+corral quota outcome a1b2c3d4e5f6 1 accepted
+corral quota runs --since 14d --by pool,role
+```
+
+- **When.** The record is written with the reservation and finished with it. Dry runs and
+  failures before a reservation write none. If the final write fails, `run` prints a warning and
+  returns the same status as without the failure.
+- **What.** Only these fields are stored:
+
+  | Group | Fields |
+  |---|---|
+  | Identity | `job_id`, `attempt`, `pool`, `role`, `context`, `task_key`, `harness`, `tier` |
+  | Timing | `started_at`, `ended_at`, `end_reason`, `exit_status` |
+  | Prompt | `prompt_bytes`, `prompt_sha256`, `rules_digest` |
+  | Settings | `requested_model`, `requested_effort`, `observed_model` |
+  | Usage | `usage` |
+  | Outcomes | `outcomes`, a list of `{at, outcome}` |
+
+  `end_reason` is `completed`, `failed`, `timeout`, `interrupted`, `refused` or `spawn_failure`.
+  It stays null if `run` itself was killed; the summary shows that as `unfinished`.
+  `exit_status` is null when the child returned no status of its own. `rules_digest`,
+  `observed_model` and `usage` are always null for now.
+- **Never stored:** prompt or answer text, argv, environment, paths, session IDs or provider error
+  text. Records stay in the local Store and never enter advice, the hook, the aggregator or the
+  HTTP API. A newly created state file has mode `0600`.
+- **Outcome.** `job` and `attempt` are in the status line that `run` prints. A later outcome counts
+  instead of an earlier one, which is kept. Without one the outcome is unknown, even after exit 0.
+- **Summary.** `--by` takes any of `pool`, `harness`, `model` (the requested model), `role` and
+  `tier`; `--since` takes `14d`, `12h`, `90m` or an ISO timestamp. Each group shows the number of
+  runs, end reasons, outcomes, the shares with unknown usage and unknown outcome, and usage sums
+  with the number of runs behind each.
+- **Retention.** The newest 5,000 records are kept. Reservations are separate, so this never
+  changes routing.
 
 ## 14. Reset-aware planning
 

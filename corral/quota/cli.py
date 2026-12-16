@@ -8,20 +8,24 @@ import os
 import re
 import sqlite3
 import sys
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
 
 from corral.config import load_config
-from corral.execution.store import Store, StoreSchemaError
+from corral.execution.store import StoreSchemaError
 from corral.quota.aging import snapshot as quota_snapshot
 from corral.quota.collectors import groups
 from corral.quota.collectors.base import observation
 from corral.quota.config import QuotaConfig, load_quota_config
 from corral.quota.push import push_observations
 from corral.quota.schema import SCHEMA_VERSION, UTC, Diagnostic, QuotaError, iso, safe_alias, timestamp
-from corral.quota.store import QuotaStore
+from corral.quota.store import OUTCOMES, QuotaStore, open_store
+
+RUN_GROUPS = {"pool": "pool", "harness": "harness", "model": "requested_model", "role": "role", "tier": "tier"}
+USAGE_COUNTS = ("fresh_input", "cached_input", "cache_writes", "output", "reasoning", "turns")
 
 
 def utc_now() -> datetime:
@@ -88,13 +92,23 @@ def add_quota_parser(sub) -> None:
     assign.add_argument("--size", type=float, default=1.0, help="Estimated job size (default 1)")
     assign.add_argument("--role")
     assign.add_argument("--context")
+    outcome = commands.add_parser("outcome", help="Record whether the work of one run was any good")
+    outcome.add_argument("job", help="Job ID from the status line of `quota run`")
+    outcome.add_argument("attempt", type=int)
+    outcome.add_argument("outcome", choices=OUTCOMES)
+    runs = commands.add_parser("runs", help="Summarise recorded runs")
+    runs.add_argument("--by", default="pool", help=f"Comma-separated groups: {', '.join(RUN_GROUPS)} (default: pool)")
+    runs.add_argument("--since", help="Only runs started since: 14d, 12h, 90m or an ISO timestamp")
+    runs.add_argument("--task-key", help="Only runs with this task key")
+    runs.add_argument("--format", choices=("text", "json"), default="text")
     serve = commands.add_parser("serve", help="Serve the private quota HTTP API")
     serve.add_argument("--bind", help="Listen on this host (default: 127.0.0.1)")
     serve.add_argument("--port", type=int, help="Listen on this port (default: 8787)")
     from corral.quota.run import add_run_parser
 
     run_parser = add_run_parser(commands)
-    for parser in (collect, record, refusal, bank, expect, snapshot, check, advise, assign, serve, run_parser):
+    for parser in (collect, record, refusal, bank, expect, snapshot, check, advise, assign,
+                   outcome, runs, serve, run_parser):
         _options(parser, argparse.SUPPRESS)
         parser.set_defaults(handler=_run)
 
@@ -109,6 +123,10 @@ def _registry(path: Path | None) -> QuotaConfig:
         raise QuotaError("could not load corral configuration") from None
 
 
+def _store(args: argparse.Namespace) -> QuotaStore:
+    return QuotaStore(open_store((args.state or _local_state()).expanduser() / "controller.sqlite"))
+
+
 def _run(args: argparse.Namespace) -> int:
     command = args.quota_command
     if command == "run":
@@ -117,6 +135,13 @@ def _run(args: argparse.Namespace) -> int:
 
         return run_command(args, (args.state or _local_state()).expanduser() / "controller.sqlite", utc_now)
     try:
+        if command in {"outcome", "runs"}:  # These read only the Store, so they need no configuration.
+            store = _store(args)
+            if command == "outcome":
+                store.append_outcome(args.job, args.attempt, args.outcome, utc_now())
+            else:
+                _runs(args, store, utc_now())
+            return 0
         config = _registry(args.config)
         if command == "collect" and args.push and config.aggregator.url is None:
             raise QuotaError("push_url_not_configured")
@@ -130,7 +155,7 @@ def _run(args: argparse.Namespace) -> int:
             if not config.pools:
                 print("No quota collectors configured.")
             return 0 if ready else 1
-        store = QuotaStore(Store((args.state or _local_state()).expanduser() / "controller.sqlite"))
+        store = _store(args)
         if command == "collect":
             return _collect(args, config, store)
         if command == "snapshot":
@@ -187,14 +212,77 @@ def _reset_time(value: str) -> datetime:
     raise QuotaError("expected a timezone-qualified ISO timestamp")
 
 
+def _duration(value: str) -> timedelta | None:
+    if match := re.fullmatch(r"([0-9]{1,9})([dhm])", value):
+        return timedelta(minutes=int(match[1]) * {"d": 1440, "h": 60, "m": 1}[match[2]])
+    return None
+
+
 def _expected_time(value: str, now: datetime) -> datetime:
-    if match := re.fullmatch(r"\+([0-9]{1,9})([dhm])", value):
-        amount = int(match[1])
+    if value.startswith("+") and (ahead := _duration(value[1:])) is not None:
         try:
-            return now + timedelta(minutes=amount * {"d": 1440, "h": 60, "m": 1}[match[2]])
+            return now + ahead
         except OverflowError:
             raise QuotaError("expected reset time out of range") from None
     return _reset_time(value)
+
+
+def _since(value: str, now: datetime) -> datetime:
+    if (back := _duration(value)) is None:
+        return _reset_time(value)
+    try:
+        return now - back
+    except OverflowError:
+        raise QuotaError("--since is out of range") from None
+
+
+def _summarise(rows: list[dict], by: list[str]) -> list[dict]:
+    """One entry per group of attempt records (REC-04)."""
+    grouped: dict[tuple, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(tuple(row[RUN_GROUPS[name]] for name in by), []).append(row)
+    result = []
+    for labels, members in sorted(grouped.items(), key=lambda item: [label or "" for label in item[0]]):
+        # An attempt without a recorded verdict is unknown, whatever its exit status (REC-03).
+        outcomes = Counter(row["outcomes"][-1]["outcome"] if row["outcomes"] else "unknown" for row in members)
+        measured = [row["usage"] for row in members if row["usage"] is not None]
+        sums = {}
+        for name in USAGE_COUNTS:
+            counts = [usage[name] for usage in measured if usage[name] is not None]
+            if counts:
+                sums[name] = {"sum": sum(counts), "runs": len(counts)}
+        result.append({
+            "group": dict(zip(by, labels)), "n": len(members),
+            "end_reasons": dict(Counter(row["end_reason"] or "unfinished" for row in members)),
+            "outcomes": dict(outcomes),
+            "unknown_usage_share": 1 - len(measured) / len(members),
+            "unknown_outcome_share": outcomes["unknown"] / len(members),
+            "sums": sums,
+        })
+    return result
+
+
+def _runs(args: argparse.Namespace, store: QuotaStore, now: datetime) -> None:
+    by = args.by.split(",")
+    if not set(by) <= RUN_GROUPS.keys():
+        raise QuotaError(f"--by takes any of {', '.join(RUN_GROUPS)}")
+    since = _since(args.since, now) if args.since is not None else None
+    groups_ = _summarise([row for row in store.runs()
+                          if (since is None or timestamp(row["started_at"]) >= since)
+                          and args.task_key in (None, row["task_key"])], by)
+    if args.format == "json":
+        print(json.dumps({"by": by, "groups": groups_}, sort_keys=True))
+        return
+    if not groups_:
+        print("No recorded runs.")
+    for item in groups_:
+        def counts(name):
+            return ", ".join(f"{key} {value}" for key, value in sorted(item[name].items()))
+        print(" ".join(f"{key}={value or '-'}" for key, value in item["group"].items()),
+              f"n={item['n']}", f"ended: {counts('end_reasons')}", f"outcomes: {counts('outcomes')}",
+              f"unknown usage {item['unknown_usage_share']:.0%}",
+              f"unknown outcome {item['unknown_outcome_share']:.0%}",
+              *(f"{key} {value['sum']} ({value['runs']} runs)" for key, value in item["sums"].items()), sep="  ")
 
 
 def _reset_plan(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore, now: datetime) -> None:

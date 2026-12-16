@@ -59,6 +59,7 @@ DEFAULT_STRIP_ENV = (
 )
 _PROMPT = "{prompt}"
 _PROMPT_FILE = "{prompt_file}"
+_LAUNCH_LABELS = ("harness", "tier", "requested_model", "requested_effort")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -73,6 +74,11 @@ class LaunchConfig:
     strip_env: tuple[str, ...] = DEFAULT_STRIP_ENV
     early_exit_seconds: float = 30.0
     cooldown_minutes: float = 15.0
+    # Labels for attempt records only; they never change what is launched.
+    harness: str | None = None
+    tier: str | None = None
+    requested_model: str | None = None
+    requested_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -359,7 +365,8 @@ def _env_names(value: Any, what: str) -> tuple[str, ...]:
 
 def _launch(value: Any) -> LaunchConfig:
     raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
-                                   "strip_env", "early_exit_seconds", "cooldown_minutes"})
+                                   "strip_env", "early_exit_seconds", "cooldown_minutes",
+                                   *_LAUNCH_LABELS})
     argv = raw["argv"]
     if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
@@ -397,7 +404,8 @@ def _launch(value: Any) -> LaunchConfig:
         raise QuotaError("invalid launch timing")
     strip = DEFAULT_STRIP_ENV + _env_names(raw.get("strip_env", []), "strip_env")
     return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
-                        _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown)
+                        _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
+                        **{key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw})
 
 
 def _repository_policy(value: Any) -> RepositoryPolicy:

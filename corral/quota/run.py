@@ -8,6 +8,7 @@ user, in the current git worktree, holding a per-worktree lock.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import re
 import selectors
@@ -24,14 +25,13 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from corral.execution.store import Store
 from corral.quota.advice import HISTORY_LIMIT
 from corral.quota.aging import Aging
 from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
-from corral.quota.schema import QuotaError, number, safe_alias
-from corral.quota.store import QuotaStore, pick_pool
+from corral.quota.schema import QuotaError, iso, number, safe_alias
+from corral.quota.store import QuotaStore, open_store, pick_pool
 
 EXIT_NO_POOL = 75
 EXIT_SPAWN = 76
@@ -331,8 +331,23 @@ def _status(pool: str, attempt: int, job_id: str, outcome: str) -> None:
     print(f"corral: ran on {pool} (attempt {attempt}, job {job_id}), {outcome}", file=sys.stderr)
 
 
+def _run_row(launch: LaunchConfig, pool: str, job_id: str, attempt: int, prompt: str,
+             started_at: str, **labels: str | None) -> dict:
+    """A new attempt record: labels, sizes and digests, never content (REC-02)."""
+    data = prompt.encode()
+    return {
+        "job_id": job_id, "attempt": attempt, "pool": pool, **labels,
+        "harness": launch.harness, "tier": launch.tier,
+        "started_at": started_at, "ended_at": None, "end_reason": None, "exit_status": None,
+        "prompt_bytes": len(data), "prompt_sha256": hashlib.sha256(data).hexdigest(), "rules_digest": None,
+        "requested_model": launch.requested_model, "requested_effort": launch.requested_effort,
+        "observed_model": None, "usage": None, "outcomes": [],
+    }
+
+
 def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str, str],
-              store: QuotaStore | None, prompt: str, top: Path, lock_fd: int | None, now_fn) -> int:
+              store: QuotaStore | None, prompt: str, task_key: str | None, top: Path,
+              lock_fd: int | None, now_fn) -> int:
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     context = resolve_context(config, request)
@@ -361,8 +376,27 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
 
         if store is None:
             return pick_pool(targets([], None), {})
+
+        def run_row(pid):
+            return _run_row(config.pools[pid].launch, pid, job_id, attempt, prompt, iso(now),
+                            role=request.role, context=context, task_key=task_key)
+
         return store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
-                             role=request.role, context=context, at=now, params=params, write=write)
+                             role=request.role, context=context, at=now, params=params, write=write,
+                             run=run_row)
+
+    def finish(attempt: int, status: str, reason: str, exit_status: int | None = None, *,
+               cooldown: float | None = None) -> bool:
+        now = now_fn()
+        try:
+            store.set_reservation_status(
+                job_id, attempt, status,
+                cooldown=None if cooldown is None else (now + timedelta(minutes=cooldown), now),
+                run={"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status})
+        except (OSError, sqlite3.Error):
+            print("corral: warning: could not record the end of this run", file=sys.stderr)
+            return False
+        return True
 
     for attempt in (1, 2):
         pool_id = pick(attempt, request.pin, write=not args.dry_run)
@@ -379,22 +413,25 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             code, seconds, stderr = launch_once(launch, executables[pool_id], prompt, top,
                                                 child_env(launch, top), args.timeout, lock_fd)
         except RunError as exc:
-            store.set_reservation_status(job_id, attempt, "cancelled" if exc.code == EXIT_SPAWN
-                                         else "failed")
+            if exc.code == EXIT_SPAWN:
+                finish(attempt, "cancelled", "spawn_failure")
+            else:
+                finish(attempt, "failed", "timeout")
             _status(pool_id, attempt, job_id, str(exc))
             return exc.code
         except KeyboardInterrupt:
-            store.set_reservation_status(job_id, attempt, "failed")
+            finish(attempt, "failed", "interrupted")
             _status(pool_id, attempt, job_id, "interrupted")
             return 130
         except (OSError, ValueError):
-            store.set_reservation_status(job_id, attempt, "failed")
+            finish(attempt, "failed", "failed")
             _status(pool_id, attempt, job_id, "could not finish reading the launch result")
             return EXIT_SPAWN
         if early_refusal(launch, code, seconds, stderr):
-            now = now_fn()
-            until = now + timedelta(minutes=launch.cooldown_minutes)
-            store.set_reservation_status(job_id, attempt, "refused", cooldown=(until, now))
+            if not finish(attempt, "refused", "refused", code, cooldown=launch.cooldown_minutes):
+                # The Store is unusable, so neither a retry nor a next pick is possible.
+                _status(pool_id, attempt, job_id, "quota refusal, not retried")
+                return EXIT_REFUSED
             excluded.add(pool_id)
             if args.replay_safe and not request.pin and attempt == 1:
                 _status(pool_id, attempt, job_id, "quota refusal, retrying if another pool is available")
@@ -402,8 +439,9 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             next_pool = pick(attempt + 1, None, write=False)
             _status(pool_id, attempt, job_id, f"quota refusal, not retried (next pick: {next_pool or 'none'})")
             return EXIT_REFUSED
-        store.set_reservation_status(job_id, attempt, "completed" if code == 0 else "failed")
         status = code if code >= 0 else 128 - code
+        ending = "completed" if code == 0 else "failed"
+        finish(attempt, ending, ending, status)
         _status(pool_id, attempt, job_id, f"exit {status}")
         return status
     return EXIT_REFUSED
@@ -427,6 +465,7 @@ def run(args, db_path: Path, now_fn) -> int:
             raise RunError(EXIT_NO_POOL, "--timeout must be positive")
         role = safe_alias(args.role) if args.role is not None else None
         context = safe_alias(args.context) if args.context is not None else None
+        task_key = safe_alias(args.task_key) if args.task_key is not None else None
         request = Request(role=role, context=context, repo=repo, pin=args.pin)
         lock = nullcontext() if args.dry_run or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
         # Do not reserve against stale state while waiting for another job in this worktree.
@@ -447,9 +486,9 @@ def run(args, db_path: Path, now_fn) -> int:
                 raise RunError(EXIT_NO_POOL, "no launchable pool is allowed for this request")
             store = None
             if not args.dry_run or db_path.exists():
-                store = QuotaStore(Store(db_path, read_only=args.dry_run))
+                store = QuotaStore(open_store(db_path, read_only=args.dry_run))
             lock_fd = None if acquired is None else acquired.handle.fileno()
-            return _delegate(args, config, request, executables, store, prompt, top, lock_fd, now_fn)
+            return _delegate(args, config, request, executables, store, prompt, task_key, top, lock_fd, now_fn)
     except RunError as exc:
         print(f"corral: {exc}", file=sys.stderr)
         return exc.code
@@ -472,6 +511,7 @@ def add_run_parser(commands):
     scope.add_argument("--context")
     parser.add_argument("--pin", help="Run on this pool (must be launchable and allowed)")
     parser.add_argument("--size", type=float, default=1.0, help="Relative job size (default 1)")
+    parser.add_argument("--task-key", help="Your own label for the task, kept in the run record")
     parser.add_argument("--timeout", type=float, help="Seconds before the task is stopped")
     parser.add_argument("--replay-safe", action="store_true",
                         help="The task may run twice: retry once on a quota refusal")

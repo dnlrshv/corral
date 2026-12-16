@@ -594,7 +594,7 @@ pools:
   No credential value is ever written to configuration, the Store or output.
 - **Labels.** The optional keys `harness`, `tier`, `requested_model` and `requested_effort` are
   your own names for what the command runs. They are copied to the run record (13.8) and never
-  change the command.
+  change the command. With rules on, `harness` and `tier` also select the rules to send (13.9).
 - **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
   templates or environment.
 
@@ -602,7 +602,8 @@ pools:
 
 ```
 corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
-                 [--task-key K] [--timeout DURATION] [--replay-safe] [--dry-run]
+                 [--task-key K] [--timeout DURATION] [--replay-safe] [--no-rules]
+                 [--dry-run | --preview-prompt]
                  (--prompt-file F | -- PROMPT...)
 ```
 
@@ -744,8 +745,9 @@ corral quota runs --since 14d --by pool,role
 
   `end_reason` is `completed`, `failed`, `timeout`, `interrupted`, `refused` or `spawn_failure`.
   It stays null if `run` itself was killed; the summary shows that as `unfinished`.
-  `exit_status` is null when the child returned no status of its own. `rules_digest`,
-  `observed_model` and `usage` are always null for now.
+  `exit_status` is null when the child returned no status of its own. The prompt size
+  and SHA-256 describe the delivered prompt. `rules_digest` is the SHA-256 of the rendered
+  rules sections, or null when none were sent. `observed_model` and `usage` are null for now.
 - **Never stored:** prompt or answer text, argv, environment, paths, session IDs or provider error
   text. Records stay in the local Store and never enter advice, the hook, the aggregator or the
   HTTP API. A newly created state file has mode `0600`.
@@ -757,6 +759,25 @@ corral quota runs --since 14d --by pool,role
   with the number of runs behind each.
 - **Retention.** The newest 5,000 records are kept. Reservations are separate, so this never
   changes routing.
+
+### 13.9 Rules with each job
+
+Set `run: {rules: personal}` in the user's quota config to include the personal overlay.
+Use `all` to also include the file named by the repository's `executor_brief.rules_file`.
+The default `off` leaves the task unchanged and reads neither source. Repository configuration
+supplies only rule text. Launch settings come from the user's configuration.
+
+Rules match the role as their phase, `launch.harness` and `launch.tier` (default `standard`).
+With rules enabled, launchable pools need a harness and accept `small`, `standard` or `frontier`
+as the tier. Personal rules take precedence. Each attempt sends the selected personal and
+repository sections before the original task. A missing declared file, malformed rules, a rule
+line starting with `#` or more than 16 KiB of rendered rules causes exit 75 before reservation.
+
+Tasks starting with `/` skip rules and report it on stderr. Prompts passed as argv also skip
+rules unless the pool sets `launch.rules_in_argv: true`. Other processes can see command-line
+arguments. Use `--no-rules` to opt out for one call, `--dry-run` to see the pick, harness,
+tier and rule IDs, or `--preview-prompt` to print the exact prompt bytes. Dry runs and previews
+launch nothing and write no reservation or run record.
 
 ## 14. Reset-aware planning
 

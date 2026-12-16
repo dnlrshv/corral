@@ -30,8 +30,10 @@ from corral.quota.aging import Aging
 from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
+from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, select_rules
 from corral.quota.schema import QuotaError, iso, number, safe_alias
 from corral.quota.store import QuotaStore, open_store, pick_pool
+from corral.rules import RuleRecord
 
 EXIT_NO_POOL = 75
 EXIT_SPAWN = 76
@@ -332,21 +334,23 @@ def _status(pool: str, attempt: int, job_id: str, outcome: str) -> None:
 
 
 def _run_row(launch: LaunchConfig, pool: str, job_id: str, attempt: int, prompt: str,
-             started_at: str, **labels: str | None) -> dict:
+             started_at: str, rules: str, **labels: str | None) -> dict:
     """A new attempt record: labels, sizes and digests, never content (REC-02)."""
     data = prompt.encode()
     return {
         "job_id": job_id, "attempt": attempt, "pool": pool, **labels,
-        "harness": launch.harness, "tier": launch.tier,
+        "harness": launch.harness,
         "started_at": started_at, "ended_at": None, "end_reason": None, "exit_status": None,
-        "prompt_bytes": len(data), "prompt_sha256": hashlib.sha256(data).hexdigest(), "rules_digest": None,
+        "prompt_bytes": len(data), "prompt_sha256": hashlib.sha256(data).hexdigest(),
+        "rules_digest": hashlib.sha256(rules.encode()).hexdigest() if rules else None,
         "requested_model": launch.requested_model, "requested_effort": launch.requested_effort,
         "observed_model": None, "usage": None, "outcomes": [],
     }
 
 
 def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str, str],
-              store: QuotaStore | None, prompt: str, task_key: str | None, top: Path,
+              rules: dict[str, tuple[RuleRecord, ...]], store: QuotaStore | None,
+              task: str, task_key: str | None, top: Path,
               lock_fd: int | None, now_fn) -> int:
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
@@ -355,6 +359,16 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         safe_alias(context)
     job_id = uuid.uuid4().hex[:12]
     excluded: set[str] = set()
+    read_only = args.dry_run or args.preview_prompt
+
+    def skip_rules(pid: str) -> str | None:
+        if rules.get(pid):
+            if task.startswith("/"):
+                return "task starts with /"
+            launch = config.pools[pid].launch
+            if "{prompt}" in launch.argv and not launch.rules_in_argv:
+                return "launch.rules_in_argv is required to send rules on the command line"
+        return None
 
     def pick(attempt: int, pin: str | None, *, write: bool) -> str | None:
         now = now_fn()
@@ -378,8 +392,11 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             return pick_pool(targets([], None), {})
 
         def run_row(pid):
-            return _run_row(config.pools[pid].launch, pid, job_id, attempt, prompt, iso(now),
-                            role=request.role, context=context, task_key=task_key)
+            launch = config.pools[pid].launch
+            prefix = "" if skip_rules(pid) else render_rules(rules.get(pid, ()))
+            return _run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
+                            role=request.role, context=context, task_key=task_key,
+                            tier=launch.tier or ("standard" if pid in rules else None))
 
         return store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
                              role=request.role, context=context, at=now, params=params, write=write,
@@ -399,16 +416,26 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         return True
 
     for attempt in (1, 2):
-        pool_id = pick(attempt, request.pin, write=not args.dry_run)
+        pool_id = pick(attempt, request.pin, write=not read_only)
         if pool_id is None:
             if attempt == 2:
                 return EXIT_REFUSED
             raise RunError(EXIT_NO_POOL, "no launchable pool is available")
+        launch = config.pools[pool_id].launch
+        skip = skip_rules(pool_id)
+        selected = () if skip else rules.get(pool_id, ())
+        if skip:
+            print(f"corral: skipping rules on {pool_id}: {skip}", file=sys.stderr)
+        if args.preview_prompt:
+            sys.stdout.buffer.write(render_prompt(render_rules(selected), task).encode())
+            return 0
         if args.dry_run:
-            print(f"corral: would run on {pool_id} ({effective_mode(config, request)} mode)",
+            ids = ", ".join(rule.id for rule in selected) or "none"
+            print(f"corral: would run on {pool_id} ({effective_mode(config, request)} mode), "
+                  f"harness {launch.harness or 'none'}, tier {launch.tier or 'standard'}, rules {ids}",
                   file=sys.stderr)
             return 0
-        launch = config.pools[pool_id].launch
+        prompt = render_prompt(render_rules(selected), task)
         try:
             code, seconds, stderr = launch_once(launch, executables[pool_id], prompt, top,
                                                 child_env(launch, top), args.timeout, lock_fd)
@@ -467,7 +494,8 @@ def run(args, db_path: Path, now_fn) -> int:
         context = safe_alias(args.context) if args.context is not None else None
         task_key = safe_alias(args.task_key) if args.task_key is not None else None
         request = Request(role=role, context=context, repo=repo, pin=args.pin)
-        lock = nullcontext() if args.dry_run or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
+        read_only = args.dry_run or args.preview_prompt
+        lock = nullcontext() if read_only or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
         # Do not reserve against stale state while waiting for another job in this worktree.
         with lock as acquired:
             trusted = trusted_path_entries(os.environ.get("PATH", ""), top)
@@ -484,11 +512,19 @@ def run(args, db_path: Path, now_fn) -> int:
                 raise RunError(EXIT_NO_POOL, "the pinned pool is not launchable or not allowed here")
             if not executables:
                 raise RunError(EXIT_NO_POOL, "no launchable pool is allowed for this request")
+            layers = load_run_rules("off" if args.no_rules else config.rules, top)
+            rules = {}
+            if layers is not None:
+                for pid in executables:
+                    launch = config.pools[pid].launch
+                    rules[pid] = select_rules(layers, repo=repo, worktree=top, role=role,
+                                              harness=launch.harness, tier=launch.tier or "standard")
             store = None
-            if not args.dry_run or db_path.exists():
-                store = QuotaStore(open_store(db_path, read_only=args.dry_run))
+            if not read_only or db_path.exists():
+                store = QuotaStore(open_store(db_path, read_only=read_only))
             lock_fd = None if acquired is None else acquired.handle.fileno()
-            return _delegate(args, config, request, executables, store, prompt, task_key, top, lock_fd, now_fn)
+            return _delegate(args, config, request, executables, rules, store, prompt, task_key,
+                             top, lock_fd, now_fn)
     except RunError as exc:
         print(f"corral: {exc}", file=sys.stderr)
         return exc.code
@@ -515,7 +551,10 @@ def add_run_parser(commands):
     parser.add_argument("--timeout", type=float, help="Seconds before the task is stopped")
     parser.add_argument("--replay-safe", action="store_true",
                         help="The task may run twice: retry once on a quota refusal")
-    parser.add_argument("--dry-run", action="store_true", help="Show the pick; launch nothing")
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument("--dry-run", action="store_true", help="Show the pick and rules; launch nothing")
+    preview.add_argument("--preview-prompt", action="store_true", help="Print the prompt; launch nothing")
+    parser.add_argument("--no-rules", action="store_true", help="Skip rules for this job")
     parser.add_argument("--no-wait", action="store_true",
                         help="Fail instead of waiting for another run in this worktree")
     parser.add_argument("--shared-worktree", action="store_true",

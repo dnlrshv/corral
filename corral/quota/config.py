@@ -53,6 +53,7 @@ class CollectorConfig:
 
 
 MODES = ("separated", "pooled")
+RULES_MODES = ("off", "personal", "all")
 DEFAULT_STRIP_ENV = (
     "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
     "GEMINI_API_KEY", "GOOGLE_API_KEY", "DASHSCOPE_API_KEY",
@@ -74,7 +75,8 @@ class LaunchConfig:
     strip_env: tuple[str, ...] = DEFAULT_STRIP_ENV
     early_exit_seconds: float = 30.0
     cooldown_minutes: float = 15.0
-    # Labels for attempt records only; they never change what is launched.
+    rules_in_argv: bool = False
+    # Labels for attempt records. They never change the command; harness and tier also select rules.
     harness: str | None = None
     tier: str | None = None
     requested_model: str | None = None
@@ -140,6 +142,7 @@ class QuotaConfig:
     aggregator: AggregatorConfig = field(default_factory=AggregatorConfig)
     mode: str = "separated"
     mode_by_repository: dict[str, str] = field(default_factory=dict)
+    rules: str = "off"
 
 
 def _mapping(value: Any) -> dict:
@@ -265,7 +268,7 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
 def _parse(raw: Any, root: Path) -> QuotaConfig:
     data = fields(raw, {"schema_version", "accounts", "pools"}, {
         "default_context", "contexts", "constraints", "engine", "role_preferences", "aggregator",
-        "mode",
+        "mode", "run",
     })
     if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
         raise QuotaError("unsupported quota config schema version")
@@ -277,6 +280,11 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     mode = data.get("mode", "separated")
     if mode not in MODES:
         raise QuotaError("mode must be separated or pooled")
+    rules = fields(data.get("run", {}), set(), {"rules"}).get("rules", "off")
+    if rules is False:  # YAML reads a bare ``off`` as false.
+        rules = "off"
+    if rules not in RULES_MODES:
+        raise QuotaError("run.rules must be off, personal or all")
     mode_by_repository = {}
     for repo, value in _mapping(contexts.get("mode_by_repository", {})).items():
         repo = safe_alias(repo).casefold()
@@ -350,7 +358,7 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     return QuotaConfig(
         accounts, pools, profile_pools, lengths, repositories, default_context,
         engine, preferences, _aggregator(data.get("aggregator", {}), pools),
-        mode, mode_by_repository,
+        mode, mode_by_repository, rules,
     )
 
 
@@ -366,7 +374,7 @@ def _env_names(value: Any, what: str) -> tuple[str, ...]:
 def _launch(value: Any) -> LaunchConfig:
     raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
                                    "strip_env", "early_exit_seconds", "cooldown_minutes",
-                                   *_LAUNCH_LABELS})
+                                   "rules_in_argv", *_LAUNCH_LABELS})
     argv = raw["argv"]
     if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
@@ -376,6 +384,9 @@ def _launch(value: Any) -> LaunchConfig:
     prompt_in_argv = raw.get("prompt_in_argv", False)
     if type(prompt_in_argv) is not bool:
         raise QuotaError("prompt_in_argv must be true or false")
+    rules_in_argv = raw.get("rules_in_argv", False)
+    if type(rules_in_argv) is not bool:
+        raise QuotaError("rules_in_argv must be true or false")
     for item in argv:
         if (_PROMPT in item and item != _PROMPT) or (_PROMPT_FILE in item and item != _PROMPT_FILE):
             raise QuotaError("prompt placeholders must be whole arguments")
@@ -405,6 +416,7 @@ def _launch(value: Any) -> LaunchConfig:
     strip = DEFAULT_STRIP_ENV + _env_names(raw.get("strip_env", []), "strip_env")
     return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
                         _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
+                        rules_in_argv,
                         **{key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw})
 
 

@@ -246,6 +246,7 @@ def test_result_assessment_is_recorded_on_the_result_and_in_status(env):
 
 @requires_sandbox
 def test_equal_specs_have_equal_prompt_and_rules_digests(env):
+    """RUL-02: native execution keeps stable prompt and rules digests."""
     _, first = run(env, brief=True, request="first")
     _, second = run(env, brief=True, request="second")
     one, two = [
@@ -254,6 +255,7 @@ def test_equal_specs_have_equal_prompt_and_rules_digests(env):
     ]
     assert one["render"] == two["render"]
     assert one["brief_digest"] == two["brief_digest"]
+    assert one["rules_digest"] == two["rules_digest"]
     assert one["rules_applied"] == two["rules_applied"]
 
 

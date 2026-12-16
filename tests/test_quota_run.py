@@ -32,7 +32,7 @@ log = os.environ["FAKE_LOG"]
 mode = os.environ.get("FAKE_{upper}", "ok")
 if mode == "stall":
     time.sleep(60)
-data = sys.stdin.read() if not sys.stdin.isatty() else ""
+data = sys.stdin.buffer.read().decode() if not sys.stdin.isatty() else ""
 prompt_file = Path(sys.argv[1]) if mode == "file" else None
 with open(log, "a") as out:
     out.write(json.dumps({{"pool": "{pool}", "argv": sys.argv[1:], "stdin": data,

@@ -15,6 +15,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Opt-in pooled mode (`mode: pooled`, per-repository exceptions) and `corral quota run`, which delegates one task to the pool the engine picks: launch commands from trusted user configuration only, atomic per-host reservations, a per-worktree lock, pool-local cooldowns after early quota refusals, and retries only with `--replay-safe`.
 - Local run records for `corral quota run`: one content-free record per attempt, `corral quota outcome` to record whether the work was any good, and `corral quota runs` to summarise them. Optional `launch` labels `harness`, `tier`, `requested_model` and `requested_effort`, and `run --task-key`, describe the runs.
 - Opt-in personal and repository rules for `corral quota run`, with `--no-rules`, `--preview-prompt` and rule IDs in `--dry-run`.
+- Opt-in `launch.output_format` records measured usage for fresh sessions. Add the tool's JSON flag to `argv` to replace streaming stdout with the final answer.
 - `preflight.effort` config key and `corral preflight --effort`. `null` omits the parameter for models that reject it.
 - Seat status `incomplete` for refusals and output-limit stops; per-seat `options.max_tokens`.
 - Optional structured outputs for `anthropic-sdk` seats (`options.structured_output`), plus `options.effort`; replies are rendered back into the existing text contracts.

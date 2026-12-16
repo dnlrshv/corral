@@ -747,7 +747,8 @@ corral quota runs --since 14d --by pool,role
   It stays null if `run` itself was killed; the summary shows that as `unfinished`.
   `exit_status` is null when the child returned no status of its own. The prompt size
   and SHA-256 describe the delivered prompt. `rules_digest` is the SHA-256 of the rendered
-  rules sections, or null when none were sent. `observed_model` and `usage` are null for now.
+  rules sections, or null when none were sent. `observed_model` and `usage` default to null
+  and may be filled from the tool's output (13.10).
 - **Never stored:** prompt or answer text, argv, environment, paths, session IDs or provider error
   text. Records stay in the local Store and never enter advice, the hook, the aggregator or the
   HTTP API. A newly created state file has mode `0600`.
@@ -778,6 +779,16 @@ rules unless the pool sets `launch.rules_in_argv: true`. Other processes can see
 arguments. Use `--no-rules` to opt out for one call, `--dry-run` to see the pick, harness,
 tier and rule IDs, or `--preview-prompt` to print the exact prompt bytes. Dry runs and previews
 launch nothing and write no reservation or run record.
+
+### 13.10 Measured usage
+
+For a launch that starts a fresh session, set `launch.output_format` to
+`claude-json-v1`, `codex-jsonl-v1` or `agy-json-v1`. Add the tool's JSON flag to
+`launch.argv` yourself. Streaming stdout is disabled for that launch. Corral buffers
+up to 8 MiB and prints the final answer, recording available token counts and an observed
+model if the output identifies one. On overflow it passes stdout through as it arrives.
+Unexpected output, timeouts and interrupts pass through the raw bytes with usage left
+unknown. Stderr still streams and the run's exit status is preserved.
 
 ## 14. Reset-aware planning
 

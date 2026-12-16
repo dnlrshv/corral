@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from corral.quota.endpoint import aggregator_url, bind_host, bind_port
+from corral.quota.run_output import FORMATS
 from corral.quota.schema import KINDS, MAX_ITEMS, SCHEMA_VERSION, WINDOW_MINUTES, QuotaError
 from corral.quota.schema import fields, number, safe_alias
 from corral.redaction import check_outbound_safe
@@ -81,6 +82,7 @@ class LaunchConfig:
     tier: str | None = None
     requested_model: str | None = None
     requested_effort: str | None = None
+    output_format: str | None = None
 
 
 @dataclass(frozen=True)
@@ -374,7 +376,10 @@ def _env_names(value: Any, what: str) -> tuple[str, ...]:
 def _launch(value: Any) -> LaunchConfig:
     raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
                                    "strip_env", "early_exit_seconds", "cooldown_minutes",
-                                   "rules_in_argv", *_LAUNCH_LABELS})
+                                   "rules_in_argv", "output_format", *_LAUNCH_LABELS})
+    output_format = raw.get("output_format")
+    if "output_format" in raw and (not isinstance(output_format, str) or output_format not in FORMATS):
+        raise QuotaError("invalid launch output_format")
     argv = raw["argv"]
     if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
@@ -416,7 +421,7 @@ def _launch(value: Any) -> LaunchConfig:
     strip = DEFAULT_STRIP_ENV + _env_names(raw.get("strip_env", []), "strip_env")
     return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
                         _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
-                        rules_in_argv,
+                        rules_in_argv, output_format=output_format,
                         **{key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw})
 
 

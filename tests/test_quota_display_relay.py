@@ -10,6 +10,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 
+import pytest
+
 from .conftest import REPO_ROOT
 
 _SPEC = importlib.util.spec_from_file_location("quota_display_relay", REPO_ROOT / "examples" / "quota-display" / "relay.py")
@@ -176,3 +178,59 @@ def test_http_requires_display_token_and_reports_upstream_failure():
 
 def test_rotation_setting():
     assert [relay.parse_rotation(v) for v in ("auto", "", "0", "1", "3", "5")] == [-1, -1, 0, 1, 3, 1]
+
+
+def test_dead_client_connections_are_closed(monkeypatch):
+    """A screen whose Wi-Fi drops mid-request must not hold a relay connection forever.
+
+    Half-open connections once used up the process's file descriptors (launchd allows
+    256), after which the relay could no longer reach the aggregator.
+    """
+    import socket  # noqa: PLC0415
+
+    monkeypatch.setattr(relay, "CLIENT_TIMEOUT_S", 0.3)
+    server = _serve({"CORRAL_QUOTA_SNAPSHOT_URL": "http://127.0.0.1:1/v1/quota/snapshot"})
+    silent = [socket.create_connection(server.server_address, timeout=5) for _ in range(3)]
+    try:
+        silent[1].sendall(b"GET /display.json HT")  # cut off mid-request
+        for client in silent:
+            assert client.recv(1) == b""  # closed by the relay, not by this test
+    finally:
+        for client in silent:
+            client.close()
+        server.shutdown()
+
+
+def test_watchdog_exits_only_after_five_failures_in_a_row():
+    """The relay gives up (so launchd restarts it) after 5 failures in a row, not before."""
+    results = [False] * 4 + [True] + [False] * 5
+    pending = iter(results)
+    waits = []
+
+    class Exited(Exception):
+        pass
+
+    def check():
+        if not next(pending):
+            raise OSError("down")
+
+    def leave(code):
+        raise Exited(code)
+
+    with pytest.raises(Exited):
+        relay.watchdog(check, sleep=waits.append, leave=leave)
+    assert len(waits) == len(results)
+
+
+def test_self_check_fails_when_upstream_or_the_relay_itself_is_stuck(monkeypatch):
+    """The check covers what the screen sees: bad rows, and a relay that stops answering."""
+    server = _serve({"CORRAL_QUOTA_SNAPSHOT_URL": "http://127.0.0.1:1/v1/quota/snapshot", "QUOTA_DISPLAY_TOKEN": "t0k"})
+    port = server.server_address[1]
+    try:
+        with pytest.raises(RuntimeError):
+            relay.self_check("0.0.0.0", port, "t0k")
+    finally:
+        server.shutdown()
+    monkeypatch.setattr(relay, "CLIENT_TIMEOUT_S", 0.3)
+    with pytest.raises(OSError):  # still listening, no longer answering
+        relay.self_check("0.0.0.0", port, "t0k")

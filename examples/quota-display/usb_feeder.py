@@ -75,8 +75,7 @@ def main() -> int:
                 elif not confirmed and "\nok" in "\n" + reply:
                     print("board accepted the USB feed", flush=True)
                     confirmed = True
-                port.write(body + b"\n")
-                port.flush()
+                port.write(body + b"\n")  # no flush(): it can block forever, write() times out
                 failures = 0
             except (serial.SerialException, serial.SerialTimeoutException, OSError):
                 port.close()
@@ -84,7 +83,7 @@ def main() -> int:
         else:
             failures += 1
             if failures in (1, 30):  # once at the start of an outage, then after ~10 min
-                print(f"feed failed: port={'ok' if port else 'missing'} relay={'ok' if body else 'unreachable'}",
+                print(f"{time.strftime('%F %T')} feed failed: port={'ok' if port else 'missing'} relay={'ok' if body else 'unreachable'}",
                       flush=True)
         time.sleep(every)
 

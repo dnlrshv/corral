@@ -87,6 +87,10 @@ The relay only serves GET. `/display.json` requires
 the relay on a trusted LAN: the display token travels in plain HTTP. It caches
 the snapshot for 20 seconds.
 
+Connections from a screen that has gone silent are closed after 10 seconds. Once
+a minute the relay also fetches its own `/display.json`; after 5 failures in a row
+it logs the reason and exits, so run it under a service manager that restarts it.
+
 To keep it running on macOS, use a LaunchAgent with `KeepAlive`, as you would
 for `corral quota serve`. Have it run a small wrapper script that sources the
 two token files and then runs `exec python3 relay.py`.

@@ -99,11 +99,13 @@ def test_retry_gives_a_row_per_attempt_and_dry_runs_and_early_failures_none(env,
 
 
 def test_no_content_reaches_the_store_and_new_state_is_private(env, monkeypatch):  # noqa: F811
-    """REC-02: no prompt, argv, environment, path or provider error text; a new state file is 0600."""
+    """REC-02: no prompt, answer, argv, environment, path or provider error text; a new state file is 0600."""
     env["configure"](alpha_launch=LABELLED)
-    monkeypatch.setenv("FAKE_ALPHA", "refuse")
     monkeypatch.setenv("EXTRA_LOGIN", "env-secret")
-    assert run_cli(env, "--pin", "alpha", "--", "prompt-secret") == 77
+    for mode, code in (("stdout", 2), ("refuse", 77)):  # "usage limit" on stdout, then on stderr
+        monkeypatch.setenv("FAKE_ALPHA", mode)
+        assert run_cli(env, "--pin", "alpha", "--", "prompt-secret") == code
+    assert len(store(env).runs()) == 2
     path = env["state"] / "controller.sqlite"
     assert path.stat().st_mode & 0o777 == 0o600
     raw = path.read_bytes()

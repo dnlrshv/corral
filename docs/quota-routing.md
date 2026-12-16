@@ -730,7 +730,7 @@ corral quota runs --since 14d --by pool,role
 
 - **When.** The record is written with the reservation and finished with it. Dry runs and
   failures before a reservation write none. If the final write fails, `run` prints a warning and
-  still returns the child's status.
+  returns the same status as without the failure.
 - **What.** Only these fields are stored:
 
   | Group | Fields |
@@ -743,6 +743,7 @@ corral quota runs --since 14d --by pool,role
   | Outcomes | `outcomes`, a list of `{at, outcome}` |
 
   `end_reason` is `completed`, `failed`, `timeout`, `interrupted`, `refused` or `spawn_failure`.
+  It stays null if `run` itself was killed; the summary shows that as `unfinished`.
   `exit_status` is null when the child returned no status of its own. `rules_digest`,
   `observed_model` and `usage` are always null for now.
 - **Never stored:** prompt or answer text, argv, environment, paths, session IDs or provider error

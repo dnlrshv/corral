@@ -95,9 +95,31 @@ With `QUOTA_DISPLAY_POOLS` set, the relay asks the aggregator for every pool
 `display:` order and labels apply. The relay needs an aggregator that serves
 `/v1/quota/display`: upgrade the aggregator before the relay.
 
+Connections from a screen that has gone silent are closed after 10 seconds. Once
+a minute the relay also fetches its own `/display.json`; after 5 failures in a row
+it logs the reason and exits, so run it under a service manager that restarts it.
+
 To keep it running on macOS, use a LaunchAgent with `KeepAlive`, as you would
 for `corral quota serve`. Have it run a small wrapper script that sources the
 two token files and then runs `exec python3 relay.py`.
+
+
+## USB feed (optional)
+
+If the screen stays plugged into a computer by USB, `usb_feeder.py` on that
+computer can feed it too: every 20 s it fetches `/display.json` from the relay
+and writes it to the board's USB port as one JSON line. The board keeps polling
+over Wi-Fi as well and shows whichever arrived last, so a Wi-Fi outage no longer
+leaves the screen stale.
+
+```sh
+export QUOTA_DISPLAY_URLS="http://relay-host:8788/display.json"
+export QUOTA_DISPLAY_TOKEN=...      # the same display token
+python3 usb_feeder.py               # needs pyserial; keep it running with a LaunchAgent
+```
+
+It opens the port once and keeps it open, and logs the board's first "ok" and
+any error it reports.
 
 ## Firmware
 

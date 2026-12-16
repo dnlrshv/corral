@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -28,6 +29,11 @@ SCHEMA_VERSION = 2
 MAX_UPSTREAM_BYTES = 1024 * 1024
 UPSTREAM_TIMEOUT_S = 5.0
 CACHE_S = 20.0
+# A screen that drops off Wi-Fi mid-request leaves a half-open connection. Without a
+# timeout each one holds a file descriptor for good, until the relay runs out.
+CLIENT_TIMEOUT_S = 10.0
+WATCHDOG_EVERY_S = 60.0
+WATCHDOG_FAILURES = 5
 
 
 def _ts(value: object) -> datetime | None:
@@ -216,6 +222,7 @@ def make_handler(relay: Relay):
     class Handler(BaseHTTPRequestHandler):
         server_version = "quota-display-relay"
         sys_version = ""
+        timeout = CLIENT_TIMEOUT_S
 
         def log_message(self, format, *args):  # quiet: no per-request logs
             pass
@@ -244,6 +251,34 @@ def make_handler(relay: Relay):
     return Handler
 
 
+def self_check(bind: str, port: int, token: str) -> None:
+    """Fetch the relay's own rows the way the screen does; raise unless they are good."""
+    host = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    request = Request(f"http://{host}:{port}/display.json", headers=headers)
+    with build_opener(ProxyHandler({})).open(request, timeout=CLIENT_TIMEOUT_S) as response:
+        payload = json.loads(response.read())
+    if not payload["ok"]:
+        raise RuntimeError(payload["error"])
+
+
+def watchdog(check, sleep=time.sleep, leave=os._exit) -> None:
+    """Exit after repeated failed checks, so the service manager starts a clean process."""
+    failures = 0
+    while True:
+        sleep(WATCHDOG_EVERY_S)
+        try:
+            check()
+            failures = 0
+        except Exception as exc:  # noqa: BLE001 - any cause counts; never log the URL or token
+            failures += 1
+            reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            print(f"{datetime.now(timezone.utc):%FT%TZ} self-check failed ({failures}): {reason}",
+                  file=sys.stderr, flush=True)
+            if failures >= WATCHDOG_FAILURES:
+                leave(1)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     env = dict(os.environ)
@@ -258,6 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     port = int(env.get("QUOTA_DISPLAY_PORT", "8788"))
     server = ThreadingHTTPServer((bind, port), make_handler(relay))
     print(f"quota display relay listening on {bind}:{port}", file=sys.stderr, flush=True)
+    check = partial(self_check, bind, port, relay.display_token)
+    threading.Thread(target=watchdog, args=(check,), daemon=True).start()
     server.serve_forever()
     return 0
 

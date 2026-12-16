@@ -30,6 +30,7 @@ from corral.quota.aging import Aging
 from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
+from corral.quota.run_output import RunOutput, read_output
 from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, select_rules
 from corral.quota.schema import QuotaError, iso, number, safe_alias
 from corral.quota.store import QuotaStore, open_store, pick_pool
@@ -39,6 +40,7 @@ EXIT_NO_POOL = 75
 EXIT_SPAWN = 76
 EXIT_REFUSED = 77
 EXIT_TIMEOUT = 78
+MAX_STDOUT = 8 * 1024 * 1024
 
 
 class RunError(Exception):
@@ -221,14 +223,55 @@ def _kill_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def _write_stdout(data: bytes | bytearray) -> None:
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        # The caller stopped reading: keep draining, and keep Python's own final flush from
+        # replacing the exit status.
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), sys.stdout.fileno())
+    except (OSError, AttributeError):
+        pass
+
+
+def _leftover(pipe):
+    """What a finished child left in its pipe, without waiting for a descendant that holds it."""
+    if pipe is None or pipe.closed:
+        return
+    os.set_blocking(pipe.fileno(), False)
+    try:
+        for _ in range(128):  # 1 MiB, more than a pipe holds
+            if not (chunk := os.read(pipe.fileno(), 8192)):
+                return
+            yield chunk
+    except BlockingIOError:
+        pass
+
+
 def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout: float | None,
-            early: float) -> tuple[int, float, bytes]:
-    """Feed stdin and stream stderr without letting either pipe delay the deadline."""
+            early: float, output: bytearray | None) -> tuple[int, float, bytes]:
+    """Feed stdin and drain the output pipes while monitoring the deadline."""
     pending = memoryview(data or b"")
     captured = bytearray()
     ended = None
+
+    def take(chunk: bytes) -> None:
+        nonlocal output
+        if output is not None and len(output) + len(chunk) <= MAX_STDOUT:
+            output.extend(chunk)
+            return
+        if output is not None:
+            chunk = bytes(output) + chunk
+            output.clear()  # Before writing, so that an interrupt cannot print it again.
+            output = None
+        _write_stdout(chunk)
+
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stderr, selectors.EVENT_READ)
+        if proc.stdout is not None:
+            selector.register(proc.stdout, selectors.EVENT_READ)
         if proc.stdin is not None:
             os.set_blocking(proc.stdin.fileno(), False)
             selector.register(proc.stdin, selectors.EVENT_WRITE)
@@ -240,7 +283,7 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                     ended = now
                 # A background descendant may still hold the pipe. Drain output already
                 # in flight without waiting indefinitely for a descendant's EOF.
-                if proc.stderr.closed or now >= ended + 0.2:
+                if (proc.stderr.closed and (proc.stdout is None or proc.stdout.closed)) or now >= ended + 0.2:
                     break
             elif timeout is not None and now - started >= timeout:
                 raise RunError(EXIT_TIMEOUT, "the task exceeded --timeout")
@@ -271,6 +314,9 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
                         continue
+                    if key.fileobj is proc.stdout:
+                        take(chunk)
+                        continue
                     if (ended or now) - started <= early:
                         captured.extend(chunk)
                     try:
@@ -278,14 +324,18 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         sys.stderr.buffer.flush()
                     except (OSError, AttributeError):
                         pass  # Keep draining even if the caller closed stderr.
+    for chunk in _leftover(proc.stdout):  # A slow caller may have used up the drain time above.
+        take(chunk)
     return code, ended - started, bytes(captured)
 
 
 def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
-                env: dict[str, str], timeout: float | None, lock_fd: int | None) -> tuple[int, float, bytes]:
-    """Run one attempt, returning its wait status, duration, and early stderr."""
+                env: dict[str, str], timeout: float | None,
+                lock_fd: int | None) -> tuple[int, float, bytes, RunOutput | None]:
+    """Run one attempt and report its status, duration, early stderr and measured output."""
     argv = [executable, *launch.argv[1:]]
     prompt_file = None
+    output = bytearray() if launch.output_format is not None else None
     stdin_data: bytes | None = prompt.encode()
     try:
         try:
@@ -303,16 +353,27 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                                     # A live worker keeps the lock even if Corral dies.
                                     pass_fds=() if lock_fd is None else (lock_fd,),
                                     stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-                                    stdout=None, stderr=subprocess.PIPE)
+                                    stdout=subprocess.PIPE if output is not None else None, stderr=subprocess.PIPE)
         except (OSError, ValueError):
             raise RunError(EXIT_SPAWN, "the launch command could not be started") from None
         with proc:
             try:
-                return _stream(proc, stdin_data, started, timeout,
-                               launch.early_exit_seconds if launch.refusal_patterns else 0)
+                code, seconds, stderr = _stream(proc, stdin_data, started, timeout,
+                                               launch.early_exit_seconds if launch.refusal_patterns else 0, output)
+                measured = read_output(launch.output_format, output) if output and code != -signal.SIGINT else None
             except BaseException:
                 _kill_group(proc)
+                if output:
+                    _write_stdout(output)
+                for chunk in _leftover(proc.stdout):
+                    _write_stdout(chunk)
                 raise
+            if measured is not None:
+                answer = measured.answer if measured.answer.endswith("\n") else measured.answer + "\n"
+                _write_stdout(answer.encode())
+            elif output:
+                _write_stdout(output)
+            return code, seconds, stderr, measured
     finally:
         if prompt_file:
             Path(prompt_file).unlink(missing_ok=True)
@@ -403,13 +464,15 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
                              run=run_row)
 
     def finish(attempt: int, status: str, reason: str, exit_status: int | None = None, *,
-               cooldown: float | None = None) -> bool:
+               cooldown: float | None = None, measured: RunOutput | None = None) -> bool:
         now = now_fn()
         try:
             store.set_reservation_status(
                 job_id, attempt, status,
                 cooldown=None if cooldown is None else (now + timedelta(minutes=cooldown), now),
-                run={"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status})
+                run={"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status,
+                     "usage": measured.usage if measured else None,
+                     "observed_model": measured.observed_model if measured else None})
         except (OSError, sqlite3.Error):
             print("corral: warning: could not record the end of this run", file=sys.stderr)
             return False
@@ -437,8 +500,8 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             return 0
         prompt = render_prompt(render_rules(selected), task)
         try:
-            code, seconds, stderr = launch_once(launch, executables[pool_id], prompt, top,
-                                                child_env(launch, top), args.timeout, lock_fd)
+            code, seconds, stderr, measured = launch_once(
+                launch, executables[pool_id], prompt, top, child_env(launch, top), args.timeout, lock_fd)
         except RunError as exc:
             if exc.code == EXIT_SPAWN:
                 finish(attempt, "cancelled", "spawn_failure")
@@ -455,7 +518,7 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             _status(pool_id, attempt, job_id, "could not finish reading the launch result")
             return EXIT_SPAWN
         if early_refusal(launch, code, seconds, stderr):
-            if not finish(attempt, "refused", "refused", code, cooldown=launch.cooldown_minutes):
+            if not finish(attempt, "refused", "refused", code, cooldown=launch.cooldown_minutes, measured=measured):
                 # The Store is unusable, so neither a retry nor a next pick is possible.
                 _status(pool_id, attempt, job_id, "quota refusal, not retried")
                 return EXIT_REFUSED
@@ -468,7 +531,7 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             return EXIT_REFUSED
         status = code if code >= 0 else 128 - code
         ending = "completed" if code == 0 else "failed"
-        finish(attempt, ending, ending, status)
+        finish(attempt, ending, ending, status, measured=measured)
         _status(pool_id, attempt, job_id, f"exit {status}")
         return status
     return EXIT_REFUSED

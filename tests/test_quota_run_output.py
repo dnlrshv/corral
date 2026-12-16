@@ -1,0 +1,210 @@
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from corral.quota.run_output import read_output
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_quota_run import env, store, trusted_tmp_path  # noqa: E402, F401
+
+CLAUDE, CODEX, AGY = "claude-json-v1", "codex-jsonl-v1", "agy-json-v1"
+
+
+def claude(usage=None, **changes):
+    return {
+        "type": "result", "subtype": "success", "is_error": False, "num_turns": 3, "result": "Done.\n",
+        "session_id": "session-a",
+        "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 20880, "cache_read_input_tokens": 12581,
+            "output_tokens": 1137, "output_tokens_details": {"thinking_tokens": 1106}, **(usage or {}),
+        },
+        "modelUsage": {"model-a": {"inputTokens": 2}}, **changes,
+    }
+
+
+def message(text="Done.", phase="final_answer"):
+    return {"type": "item.completed",
+            "item": {"id": "item_0", "type": "agent_message", "text": text, "phase": phase}}
+
+
+def completed(**usage):
+    return {"type": "turn.completed", "usage": {
+        "input_tokens": 14432, "cached_input_tokens": 11392, "cache_write_input_tokens": 0,
+        "output_tokens": 46, "reasoning_output_tokens": 25, **usage,
+    }}
+
+
+def codex(*events):
+    return [{"type": "thread.started", "thread_id": "thread-a"}, {"type": "turn.started"}, *events]
+
+
+def agy(usage=None, **changes):
+    return {
+        "conversation_id": "conversation-a", "status": "SUCCESS", "response": "Done.",
+        "duration_seconds": 2.5, "num_turns": 1,
+        "usage": {"input_tokens": 10031, "output_tokens": 318, "thinking_tokens": 297,
+                  "cache_read_tokens": 0, "total_tokens": 10349, **(usage or {})}, **changes,
+    }
+
+
+def encode(value):
+    rows = value if isinstance(value, list) else [value]
+    return "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+
+def fake_output(env, raw, output_format, *, after="", argv=(), **launch):  # noqa: F811
+    sample = env["tmp"] / "sample"
+    sample.write_bytes(raw)
+    (env["bin"] / "fake-alpha").write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys, time\nfrom pathlib import Path\n"
+        f"assert sys.argv[1:] == {list(argv)!r}\n"
+        "sys.stdin.buffer.read()\n"
+        f"sys.stdout.buffer.write(Path({str(sample)!r}).read_bytes())\n"
+        "sys.stdout.buffer.flush()\n" + after)
+    launch["argv"] = ["fake-alpha", *argv]
+    if output_format is not None:
+        launch["output_format"] = output_format
+    env["configure"](alpha_launch=json.dumps(launch))
+
+
+def command(env, *args):  # noqa: F811
+    return [sys.executable, "-m", "corral.cli", "quota", "--state", str(env["state"]),
+            "run", "--pin", "alpha", *args, "--", "task"]
+
+
+def run(env, *args, **kwargs):  # noqa: F811
+    return subprocess.run(command(env, *args), timeout=15, **kwargs)
+
+
+@pytest.mark.parametrize("name, sample, expected, model, code", [
+    (CLAUDE, claude(), (2, 12581, 20880, 1137, 1106, 3), "model-a", 5),
+    (CODEX, codex(message(), completed()), (3040, 11392, 0, 46, 25, None), None, 0),
+    (AGY, agy(), (10031, 0, None, 318, 297, None), None, 0),
+    (AGY, agy({"input_tokens": 100, "cache_read_tokens": 900}), (100, 900, None, 318, 297, None), None, 0),
+])
+def test_measured_run(env, name, sample, expected, model, code):  # noqa: F811
+    """USE-01, USE-02, USE-03, USE-04: print the answer, record counts, and preserve exit status."""
+    fake_output(env, encode(sample), name, after=f"sys.exit({code})\n", argv=("--fake-json",))
+    result = run(env, capture_output=True)
+    assert result.returncode == code and result.stdout == b"Done.\n"
+    (row,) = store(env).runs()
+    assert row["exit_status"] == code and row["observed_model"] == model
+    assert row["usage"] == dict(zip(("fresh_input", "cached_input", "cache_writes", "output", "reasoning", "turns"),
+                                    expected, strict=True))
+
+
+@pytest.mark.parametrize("name, raw", [(None, encode(agy())), (AGY, b"x" * (8 * 1024 * 1024) + b"\x00tail")])
+def test_raw_output_is_visible_during_launch(env, name, raw):  # noqa: F811
+    """USE-01, USE-02: inherited stdout and overflow reach the caller before the child exits."""
+    visible = env["tmp"] / "stdout"
+    fake_output(env, raw, name, after=f"""
+deadline = time.monotonic() + 10
+while Path({str(visible)!r}).stat().st_size < {len(raw)} and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert Path({str(visible)!r}).stat().st_size == {len(raw)}
+""")
+    with visible.open("wb") as stdout:
+        result = run(env, stdout=stdout, stderr=subprocess.PIPE)
+    assert result.returncode == 0 and visible.read_bytes() == raw
+    assert store(env).runs()[0]["usage"] is None
+
+
+@pytest.mark.parametrize("name", ["fake-format", ["agy-json-v1"]])
+def test_unknown_format_is_rejected(env, name):  # noqa: F811
+    """USE-01: launch.output_format accepts only the named formats."""
+    fake_output(env, b"", name)
+    assert run(env, capture_output=True).returncode == 75
+    assert not env["state"].exists()
+
+
+@pytest.mark.parametrize("name", [None, AGY])
+def test_refusal_still_uses_stderr(env, name):  # noqa: F811
+    """USE-02: capturing stdout preserves stderr and the classification of a quick exit."""
+    raw = b"unstructured stdout\n" * 8192
+    fake_output(env, raw, name, refusal_patterns=["usage limit"], early_exit_seconds=10, after=(
+        "print('usage limit', file=sys.stderr)\nsys.exit(2)\n"))
+    result = run(env, capture_output=True)
+    assert result.returncode == 77 and result.stdout == raw
+    assert result.stderr.splitlines()[0] == b"usage limit"
+    (row,) = store(env).runs()
+    assert (row["exit_status"], row["end_reason"], row["usage"]) == (2, "refused", None)
+
+
+@pytest.mark.parametrize("name, raw, after, args, code, reason", [
+    (AGY, b'{"status":\xff', "", (), 0, "completed"),
+    (CODEX, encode(codex(message(), completed(), completed())), "", (), 0, "completed"),
+    (CLAUDE, encode(claude()), "time.sleep(30)\n", ("--timeout", "6"), 78, "timeout"),
+    (CLAUDE, encode(claude()), "os.kill(os.getppid(), signal.SIGINT)\n", (), 130, "interrupted"),
+])
+def test_raw_fallback(env, name, raw, after, args, code, reason):  # noqa: F811
+    """USE-04: unexpected or stopped output passes through once with unknown usage."""
+    fake_output(env, raw, name, after=after)
+    result = run(env, *args, capture_output=True)
+    assert result.returncode == code and result.stdout == raw
+    (row,) = store(env).runs()
+    assert row["end_reason"] == reason and row["usage"] is row["observed_model"] is None
+
+
+def test_slow_caller_gets_the_whole_answer(env):  # noqa: F811
+    """USE-02: output still in the pipe when the child exits is not lost."""
+    answer = "x" * 60_000
+    fake_output(env, b"", AGY, after=(
+        "sys.stderr.write('e' * 120_000)\nsys.stderr.flush()\n"
+        f"sys.stdout.write({json.dumps(agy(response=answer))!r})\n"))
+    visible = env["tmp"] / "stdout"
+    with visible.open("wb") as stdout, subprocess.Popen(command(env), stdout=stdout, stderr=subprocess.PIPE) as process:
+        while process.stderr.read1(8192):
+            time.sleep(0.05)
+    assert visible.read_text() == answer + "\n" and process.returncode == 0
+    assert store(env).runs()[0]["usage"]["output"] == 318
+
+
+def test_caller_that_stops_reading_keeps_the_status(env):  # noqa: F811
+    """USE-02: a closed stdout does not change the child's exit status."""
+    fake_output(env, encode(agy()), AGY, after="sys.exit(5)\n")
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        assert run(env, stdout=writer, stderr=subprocess.PIPE).returncode == 5
+    finally:
+        os.close(writer)
+
+
+def test_codex_prints_last_final_answer():
+    """USE-03: select the last final answer and skip commentary."""
+    sample = codex(message("First."), message("Last."), message("Working.", "commentary"), completed())
+    assert read_output(CODEX, encode(sample)).answer == "Last."
+
+
+@pytest.mark.parametrize("models", [{}, {"model-a": {}, "model-b": {}}])
+def test_claude_model_needs_exactly_one_entry(models):
+    """USE-03: report an observed model only when modelUsage identifies one."""
+    assert read_output(CLAUDE, encode(claude(modelUsage=models))).observed_model is None
+
+
+def test_missing_optional_counts_are_null():
+    """USE-04: missing optional counts are null."""
+    sample = agy() | {"usage": {"input_tokens": 2, "output_tokens": 5}}
+    assert read_output(AGY, encode(sample)).usage == {
+        "fresh_input": 2, "cached_input": None, "cache_writes": None,
+        "output": 5, "reasoning": None, "turns": None,
+    }
+
+
+@pytest.mark.parametrize("name, sample", [
+    (CLAUDE, claude(is_error=True)),
+    (AGY, agy(status="ERROR")),
+    (AGY, agy(response="")),
+    (AGY, agy({"cache_read_tokens": None})),
+    (AGY, agy({"input_tokens": True})),
+    (CODEX, codex(message(), completed(input_tokens=1, cached_input_tokens=2))),
+])
+def test_unexpected_values(name, sample):
+    """USE-03, USE-04: unexpected statuses, empty answers and bad counts are rejected."""
+    assert read_output(name, encode(sample)) is None

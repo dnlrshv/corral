@@ -788,7 +788,8 @@ For a launch that starts a fresh session, set `launch.output_format` to
 up to 8 MiB and prints the final answer, recording available token counts and an observed
 model if the output identifies one. On overflow it passes stdout through as it arrives.
 Unexpected output, timeouts and interrupts pass through the raw bytes with usage left
-unknown. Stderr still streams and the run's exit status is preserved.
+unknown. If Corral itself is terminated, buffered output is lost. Stderr still streams and
+the run's exit status is preserved.
 
 ## 14. Reset-aware planning
 

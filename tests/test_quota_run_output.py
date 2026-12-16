@@ -1,6 +1,8 @@
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -71,10 +73,13 @@ def fake_output(env, raw, output_format, *, after="", argv=(), **launch):  # noq
     env["configure"](alpha_launch=json.dumps(launch))
 
 
+def command(env, *args):  # noqa: F811
+    return [sys.executable, "-m", "corral.cli", "quota", "--state", str(env["state"]),
+            "run", "--pin", "alpha", *args, "--", "task"]
+
+
 def run(env, *args, **kwargs):  # noqa: F811
-    return subprocess.run([sys.executable, "-m", "corral.cli", "quota", "--state", str(env["state"]),
-                           "run", "--pin", "alpha", *args, "--", "task"],
-                          timeout=15, **kwargs)
+    return subprocess.run(command(env, *args), timeout=15, **kwargs)
 
 
 @pytest.mark.parametrize("name, sample, expected, model, code", [
@@ -134,7 +139,7 @@ def test_refusal_still_uses_stderr(env, name):  # noqa: F811
 @pytest.mark.parametrize("name, raw, after, args, code, reason", [
     (AGY, b'{"status":\xff', "", (), 0, "completed"),
     (CODEX, encode(codex(message(), completed(), completed())), "", (), 0, "completed"),
-    (CLAUDE, encode(claude()), "time.sleep(10)\n", ("--timeout", "3"), 78, "timeout"),
+    (CLAUDE, encode(claude()), "time.sleep(30)\n", ("--timeout", "6"), 78, "timeout"),
     (CLAUDE, encode(claude()), "os.kill(os.getppid(), signal.SIGINT)\n", (), 130, "interrupted"),
 ])
 def test_raw_fallback(env, name, raw, after, args, code, reason):  # noqa: F811
@@ -144,6 +149,31 @@ def test_raw_fallback(env, name, raw, after, args, code, reason):  # noqa: F811
     assert result.returncode == code and result.stdout == raw
     (row,) = store(env).runs()
     assert row["end_reason"] == reason and row["usage"] is row["observed_model"] is None
+
+
+def test_slow_caller_gets_the_whole_answer(env):  # noqa: F811
+    """USE-02: output still in the pipe when the child exits is not lost."""
+    answer = "x" * 60_000
+    fake_output(env, b"", AGY, after=(
+        "sys.stderr.write('e' * 120_000)\nsys.stderr.flush()\n"
+        f"sys.stdout.write({json.dumps(agy(response=answer))!r})\n"))
+    visible = env["tmp"] / "stdout"
+    with visible.open("wb") as stdout, subprocess.Popen(command(env), stdout=stdout, stderr=subprocess.PIPE) as process:
+        while process.stderr.read1(8192):
+            time.sleep(0.05)
+    assert visible.read_text() == answer + "\n" and process.returncode == 0
+    assert store(env).runs()[0]["usage"]["output"] == 318
+
+
+def test_caller_that_stops_reading_keeps_the_status(env):  # noqa: F811
+    """USE-02: a closed stdout does not change the child's exit status."""
+    fake_output(env, encode(agy()), AGY, after="sys.exit(5)\n")
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        assert run(env, stdout=writer, stderr=subprocess.PIPE).returncode == 5
+    finally:
+        os.close(writer)
 
 
 def test_codex_prints_last_final_answer():

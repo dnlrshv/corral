@@ -227,8 +227,27 @@ def _write_stdout(data: bytes | bytearray) -> None:
     try:
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        # The caller stopped reading: keep draining, and keep Python's own final flush from
+        # replacing the exit status.
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), sys.stdout.fileno())
     except (OSError, AttributeError):
-        pass  # Keep draining even if the caller closed stdout.
+        pass
+
+
+def _leftover(pipe):
+    """What a finished child left in its pipe, without waiting for a descendant that holds it."""
+    if pipe is None or pipe.closed:
+        return
+    os.set_blocking(pipe.fileno(), False)
+    try:
+        for _ in range(128):  # 1 MiB, more than a pipe holds
+            if not (chunk := os.read(pipe.fileno(), 8192)):
+                return
+            yield chunk
+    except BlockingIOError:
+        pass
 
 
 def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout: float | None,
@@ -237,6 +256,18 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
     pending = memoryview(data or b"")
     captured = bytearray()
     ended = None
+
+    def take(chunk: bytes) -> None:
+        nonlocal output
+        if output is not None and len(output) + len(chunk) <= MAX_STDOUT:
+            output.extend(chunk)
+            return
+        if output is not None:
+            chunk = bytes(output) + chunk
+            output.clear()  # Before writing, so that an interrupt cannot print it again.
+            output = None
+        _write_stdout(chunk)
+
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stderr, selectors.EVENT_READ)
         if proc.stdout is not None:
@@ -284,14 +315,7 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         key.fileobj.close()
                         continue
                     if key.fileobj is proc.stdout:
-                        if output is not None and len(output) + len(chunk) <= MAX_STDOUT:
-                            output.extend(chunk)
-                        else:
-                            if output is not None:
-                                _write_stdout(output)
-                                output.clear()
-                                output = None
-                            _write_stdout(chunk)
+                        take(chunk)
                         continue
                     if (ended or now) - started <= early:
                         captured.extend(chunk)
@@ -300,6 +324,8 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         sys.stderr.buffer.flush()
                     except (OSError, AttributeError):
                         pass  # Keep draining even if the caller closed stderr.
+    for chunk in _leftover(proc.stdout):  # A slow caller may have used up the drain time above.
+        take(chunk)
     return code, ended - started, bytes(captured)
 
 
@@ -339,13 +365,8 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                 _kill_group(proc)
                 if output:
                     _write_stdout(output)
-                if proc.stdout is not None and not proc.stdout.closed:
-                    os.set_blocking(proc.stdout.fileno(), False)
-                    try:
-                        while chunk := os.read(proc.stdout.fileno(), 8192):
-                            _write_stdout(chunk)
-                    except BlockingIOError:
-                        pass
+                for chunk in _leftover(proc.stdout):
+                    _write_stdout(chunk)
                 raise
             if measured is not None:
                 answer = measured.answer if measured.answer.endswith("\n") else measured.answer + "\n"

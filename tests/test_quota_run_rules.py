@@ -137,7 +137,7 @@ with open(os.environ["FAKE_LOG"], "a") as out:
 
 @pytest.mark.parametrize("bad, diagnostic", [
     ("missing", "rules.yaml"), ("malformed", "rules.yaml"), ("heading", "starting with #"),
-    ("indented", "starting with #"),
+    ("indented", "starting with #"), ("path", "check executor_brief.rules_file"),
     ("size", "16 KiB"), ("tier", "launch.tier"), ("harness", "launch.harness"),
 ])
 def test_refusal_precedes_reservation(env, rules_job, capsys, bad, diagnostic):
@@ -146,6 +146,8 @@ def test_refusal_precedes_reservation(env, rules_job, capsys, bad, diagnostic):
     write(repository, rule("repo.check", "Run checks."))
     if bad == "missing":
         repository.unlink()
+    elif bad == "path":
+        repository.with_name("corral.yaml").write_text('executor_brief: {rules_file: "../x\\e[31m\\ny"}\n')
     elif bad == "malformed":
         repository.write_text("[")
     elif bad in ("heading", "indented", "size"):
@@ -154,7 +156,8 @@ def test_refusal_precedes_reservation(env, rules_job, capsys, bad, diagnostic):
     else:
         configure(**({"tier": "high"} if bad == "tier" else {"harness": None}))
     assert run_cli(env, "--pin", "beta", "--", TASK) == 75
-    assert diagnostic in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert diagnostic in err and "\x1b" not in err and err.count("\n") == 1
     assert not launches(env) and not env["state"].exists()
 
 

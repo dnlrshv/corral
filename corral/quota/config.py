@@ -76,7 +76,7 @@ class LaunchConfig:
     early_exit_seconds: float = 30.0
     cooldown_minutes: float = 15.0
     rules_in_argv: bool = False
-    # Labels for attempt records only; they never change what is launched.
+    # Labels for attempt records. They never change the command; harness and tier also select rules.
     harness: str | None = None
     tier: str | None = None
     requested_model: str | None = None

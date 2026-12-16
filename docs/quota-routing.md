@@ -594,7 +594,7 @@ pools:
   No credential value is ever written to configuration, the Store or output.
 - **Labels.** The optional keys `harness`, `tier`, `requested_model` and `requested_effort` are
   your own names for what the command runs. They are copied to the run record (13.8) and never
-  change the command.
+  change the command. With rules on, `harness` and `tier` also select the rules to send (13.9).
 - **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
   templates or environment.
 

@@ -37,7 +37,10 @@ def load_run_rules(mode: str, worktree: Path) -> Layers | None:
     except yaml.YAMLError:
         raise QuotaError("rules refused: malformed corral.yaml") from None
     except (OSError, ValueError) as exc:
-        raise QuotaError(f"rules refused: {exc}") from None
+        # The message can quote a repository's text: keep it on one line, without escape codes.
+        detail = "".join(char if char.isprintable() else "?" for char in str(exc))
+        hint = "executor_brief.rules_file or your overlay" if mode == "all" else "your overlay"
+        raise QuotaError(f"rules refused, check {hint}: {detail}") from None
 
 
 def select_rules(layers: Layers | None, *, repo: str | None, worktree: Path, role: str | None,

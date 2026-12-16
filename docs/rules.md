@@ -47,3 +47,8 @@ configuration, prompt budgets and per-attempt records. A launch record includes
 the merged rules digest, applicable records and repository/overlay file hashes,
 so a repository rule change between generations is visible. A declared repository
 file must exist because silently omitting it would hide a misspelled policy path.
+
+Opt-in quota runs omit packaged rules, which assume a native controller.
+Existing repository rules for native phases also apply to quota roles of the
+same name. Use the `harnesses` filter to limit where a rule is sent, including
+when a tool already reads the same instructions. [Quota run rules](quota-routing.md#139-rules-with-each-job)

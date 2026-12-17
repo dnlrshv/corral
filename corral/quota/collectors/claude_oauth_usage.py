@@ -81,8 +81,7 @@ class ClaudeOAuthUsage(CachedProvider, WindowProvider):
 
     @property
     def spacing(self) -> timedelta:
-        minutes = self.options.get("poll_minutes")
-        return self.interval if minutes is None else timedelta(minutes=minutes)
+        return timedelta(minutes=self.options["poll_minutes"])
 
     def source(self) -> tuple:
         return "claude-oauth-usage", self.options.get("config_dir"), self.options.get("keychain_service")

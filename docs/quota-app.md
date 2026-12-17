@@ -270,7 +270,10 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
   - It applies after a successful read and after a 429. A longer
     `Retry-After` still wins.
   - Other failures keep their existing hold-off.
-  - Changing it keeps the cached reading, and `--force` still bypasses it.
+  - Changing it keeps the cached reading and takes effect after the next
+    read. `--force` still bypasses it.
+  - Collectors that read the same login must use the same value; otherwise
+    the shorter one decides how often the login is read.
 
 ## 8. Requirements: app settings
 

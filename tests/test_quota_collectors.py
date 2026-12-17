@@ -206,6 +206,12 @@ def test_app33_poll_minutes_after_failures(setup, tmp_path, monkeypatch, respons
     assert len(calls) == 1
 
 
+def test_app33_explicit_default_matches_the_implicit_one(setup):
+    build, _ = setup
+    assert (build("claude-oauth-usage", poll_minutes=5).options
+            == build("claude-oauth-usage").options)
+
+
 @pytest.mark.parametrize("value", [4.9, 241, "20", True, None])
 def test_app33_poll_minutes_is_validated(setup, value):
     build, _ = setup

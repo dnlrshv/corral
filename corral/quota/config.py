@@ -248,10 +248,9 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
     if kind == "claude-oauth-usage":
         if len({"config_dir", "keychain_service"} & options.keys()) != 1:
             raise QuotaError("Claude requires exactly one credential source")
-        if "poll_minutes" in options:
-            options["poll_minutes"] = number(options["poll_minutes"])
-            if not 5 <= options["poll_minutes"] <= 240:
-                raise QuotaError("collector poll_minutes must be within [5, 240]")
+        options["poll_minutes"] = number(options.get("poll_minutes", 5))
+        if not 5 <= options["poll_minutes"] <= 240:
+            raise QuotaError("collector poll_minutes must be within [5, 240]")
     if kind == "codex-app-server" and "config_dir" not in options:
         raise QuotaError("Codex requires a config_dir")
     if kind in {"antigravity-agy", "alibaba-token-plan"} and "home" not in options:

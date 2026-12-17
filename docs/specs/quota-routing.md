@@ -376,10 +376,22 @@ anything else, and `manual` readings. The list and the settings of each are in t
 
 The generic schema lives in corral (`quota.yaml`, referenced from `corral.yaml`). Everything
 named after real accounts, hosts and preferences lives in the user's own configuration.
-Checked-in examples use fictional aliases only. A pool's `profile_pools` maps existing
-`Profile.quota_pool` values to it explicitly, and `monthly_spend_target_usd` is accepted
-on metered pools as an unused config key. The keys are documented in the
+Checked-in examples use fictional aliases only. `monthly_spend_target_usd` is accepted
+on metered pools as an unused config key. For compatibility, a pool may still contain
+`profile_pools`. Its value is ignored, and loading a quota file containing the key emits
+one warning on stderr that the key will be refused in a later release. JSON output on
+stdout is unaffected. The keys are documented in the
 [guide](../quota.md) and in [`quota.example.yaml`](../../quota.example.yaml).
+
+Quota commands that load configuration, except `run` (13.6), select `--config` first,
+then the user's `corral.yaml` if it exists, then the nearest `corral.yaml` in the
+current directory or its ancestors. The user path is `$XDG_CONFIG_HOME/corral/corral.yaml`
+when `XDG_CONFIG_HOME` is absolute, and `~/.config/corral/corral.yaml` otherwise. The
+selected file supplies `quota_file`, which defaults to `quota.yaml` and is resolved
+relative to that file. Lookup stops at the selected configuration. If the configuration
+or quota file cannot be loaded, the error identifies the locations checked and tells
+the user to pass `--config`, without including file contents. `runs` and `outcome`
+read the Store without loading configuration.
 
 ## 10. Implementation status
 
@@ -620,9 +632,9 @@ This is the user's decision, and it is why pooled mode is opt-in, never inferred
 ### 13.6 Trusted configuration
 
 `run` reads launch definitions only from the user's configuration: the file given by `--config`,
-or `$XDG_CONFIG_HOME/corral/corral.yaml`. The ownership and writeability rule below applies both
+or the user path defined in section 9. The ownership and writeability rule below applies both
 to that file and to the quota file it references (the one that supplies `launch`). A `corral.yaml` or quota file found by walking up
-from a repository (the default for other commands) never supplies `launch` blocks, so a cloned
+from a repository never supplies `launch` blocks to `run`, so a cloned
 repository cannot make `run` execute its commands. That configuration file must be owned by the
 user and must not be group- or world-writable.
 

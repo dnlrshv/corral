@@ -284,7 +284,7 @@ def _add_config_aware_build_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="corral",
-        description="Repo infrastructure for teams operating fleets of coding agents.",
+        description="Quota-aware routing across AI subscriptions, code-map briefs, and instruction governance.",
     )
     parser.add_argument("--version", action="version", version=f"corral {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)

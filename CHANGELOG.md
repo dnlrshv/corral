@@ -39,6 +39,8 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Changed
 
+- Quota commands that load configuration now use `--config` first, then the user's configuration, then repository discovery. Lookup errors list the locations checked and suggest `--config`. `corral quota run` still uses only the explicit or user configuration.
+- Quota configuration ignores `profile_pools` and emits one stderr warning per load. A later release will refuse the key.
 - A refused or truncated preflight response falls back to the deterministic brief without a second call, with `fallback_reason` `llm_refused` or `llm_truncated`.
 - The default `preflight.max_tokens` is 16000 (was 1500), because thinking counts toward the limit.
 - Preflight requests the brief with structured outputs (`output_config.format`, a JSON schema) and writes the same YAML brief file from the parsed result. The prompt no longer dictates YAML formatting, and the one-shot retry that replayed an invalid reply is removed: an invalid response falls back to the deterministic brief after one call.
@@ -51,6 +53,10 @@ Every release section must include a `### Consumer action` subsection, even when
 - The maintained Codex argv contract passes `--output-schema` alongside `--output-last-message`.
 - Native prompts are rendered by the controller into `context.json`; the adapter writes them verbatim.
 - Documentation: the README is shorter and groups the parts as Route, Brief, Improve and Managed execution. `docs/quota.md` is the single quota routing guide and replaces `docs/quota-advice.md` and `docs/quota-collection.md`; the design spec moved to `docs/specs/quota-routing.md`; the managed-execution details moved to `docs/managed-execution.md`; `docs/README.md` indexes every page.
+
+### Removed
+
+- Removed the undocumented `corral-usage` command.
 
 ### Consumer action
 

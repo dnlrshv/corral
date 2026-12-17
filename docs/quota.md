@@ -67,11 +67,15 @@ Where Corral looks for configuration:
   explicit `--config PATH`, trusting them when both `corral.yaml` and its `quota_file`
   pass the ownership and mode checks.
 - `runs` and `outcome` use the Store without loading configuration. Every other quota
-  command uses `--config PATH`, or else the nearest `corral.yaml` above the current
-  directory. Pass `--config ~/.config/corral/corral.yaml` so that all commands read the
-  same file.
+  command uses `--config PATH` first, then your own `corral.yaml` if it exists, then the
+  nearest `corral.yaml` in the current directory or its ancestors. If the selected
+  configuration cannot be loaded, the error lists the locations checked and suggests
+  passing `--config PATH`.
 - A relative `quota_file` is resolved beside `corral.yaml`. Relative paths inside the
   quota file are resolved beside the quota file.
+
+Remove `profile_pools` from existing pool definitions. Corral ignores the value and
+warns once on stderr when it loads the quota file. A later release will refuse the key.
 
 Readings, advice, reservations and run records live in `controller.sqlite` in the state
 directory: `--state DIR`, or `$XDG_STATE_HOME/corral`, or `~/.local/state/corral`. Use

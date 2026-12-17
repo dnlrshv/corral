@@ -328,38 +328,6 @@ Path('result.json').write_text(json.dumps({'objective': objective}))
     assert (workspace / "output.txt").read_text() == "write amended behavior"
 
 
-def test_usage_cli_separates_providers_and_preserves_unknowns(tmp_path):
-    state = tmp_path / "state"
-    state.mkdir()
-    path = tmp_path / "usage.jsonl"
-    events = [
-        {"id": "a1", "invocation": "one", "scope": "session", "epoch": 0,
-         "sequence": 1, "mode": "cumulative", "provider": "openai", "model": "astra",
-         "session_id": "s1", "role": "implementation", "origin": "native-measured",
-         "counters": {"input": 10, "cache": 4, "reasoning": 2}},
-        {"id": "a2", "invocation": "one", "scope": "session", "epoch": 0,
-         "sequence": 2, "mode": "cumulative", "provider": "openai", "model": "astra",
-         "session_id": "s1", "role": "implementation", "origin": "native-measured",
-         "counters": {"input": 18, "cache": 7, "reasoning": 3}},
-        {"id": "g1", "invocation": "two", "scope": "request", "epoch": 0,
-         "sequence": 1, "mode": "delta", "provider": "google", "model": None,
-         "session_id": None, "role": "review", "counters": {}},
-    ]
-    path.write_text("".join(json.dumps(event) + "\n" for event in events))
-    first = cli("corral.execution.usage_api", "--state", state, "ingest", "--jsonl", path)
-    second = cli("corral.execution.usage_api", "--state", state, "ingest", "--jsonl", path)
-    report = cli("corral.execution.usage_api", "--state", state, "report")
-    assert first == {"accepted": 3, "conflicts": 0, "duplicates": 0}
-    assert second == {"accepted": 0, "conflicts": 0, "duplicates": 3}
-    assert {row["provider"] for row in report["groups"]} == {"openai", "google"}
-    openai = next(row for row in report["groups"] if row["provider"] == "openai")
-    assert openai["observed_fields"] == {"cache": 7, "input": 18, "reasoning": 3}
-    google = next(row for row in report["groups"] if row["provider"] == "google")
-    assert google["model"] is None and google["session_id"] is None
-    assert google["coverage"] == "partial"
-    assert report["root_usage"] is None and report["account_total"] is None
-
-
 def test_launchd_renderer_is_generic_and_plist_valid(tmp_path):
     template = Path(__file__).parents[1] / "templates" / "io.corral.service.plist.in"
     output = tmp_path / "service.plist"

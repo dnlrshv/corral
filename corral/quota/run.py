@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from corral.quota.advice import HISTORY_LIMIT
 from corral.quota.aging import Aging
-from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
+from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config, user_config_path
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
 from corral.quota.read_only import inherited_env, read_only_config, refuse_paths_inside, write_result
@@ -72,12 +72,7 @@ def _safe_exec_dir(path: Path) -> bool:
 
 def trusted_config_path(explicit: Path | None) -> Path:
     """The user's own corral.yaml (13.6): ``--config`` or the XDG location, never discovery."""
-    if explicit is not None:
-        path = explicit.expanduser()
-    else:
-        xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
-        root = xdg if xdg.is_absolute() else Path.home() / ".config"
-        path = root / "corral" / "corral.yaml"
+    path = explicit.expanduser() if explicit is not None else user_config_path()
     if not path.is_file():
         raise RunError(EXIT_NO_POOL, f"no user configuration at {path}")
     return path.resolve()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -119,7 +121,6 @@ class Pool:
     id: str
     account: str
     kind: str
-    profile_pools: tuple[str, ...]
     constraints: tuple[str, ...]
     collector: CollectorConfig
     monthly_spend_target_usd: float | None = None
@@ -154,7 +155,6 @@ class DisplayConfig:
 class QuotaConfig:
     accounts: dict[str, tuple[str, ...]]
     pools: dict[str, Pool]
-    profile_pools: dict[str, str]
     constraints: dict[str, int | None]
     contexts: dict[str, str]
     default_context: str | None
@@ -351,7 +351,7 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
             raise QuotaError("invalid configured window_minutes")
         lengths[constraint_id] = length
     pools = {}
-    profile_pools: dict[str, str] = {}
+    has_profile_pools = False
     for key, row in _mapping(data["pools"]).items():
         pool_id = safe_alias(key)
         entry = fields(
@@ -365,7 +365,7 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
         kind = entry["kind"]
         if not isinstance(kind, str) or kind not in KINDS:
             raise QuotaError("unknown pool kind")
-        profiles = _aliases(entry.get("profile_pools", []))
+        has_profile_pools |= "profile_pools" in entry
         constraints = _aliases(entry.get("constraints", []))
         for constraint_id in constraints:
             lengths.setdefault(constraint_id, WINDOW_MINUTES.get(constraint_id.rsplit(":", 1)[-1]))
@@ -382,13 +382,9 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
             prior = number(entry["prior_weight"])
             if prior <= 0:
                 raise QuotaError("invalid prior_weight")
-        for profile in profiles:
-            if profile in profile_pools:
-                raise QuotaError("profile pool maps to more than one quota pool")
-            profile_pools[profile] = pool_id
         launch = _launch(entry["launch"]) if "launch" in entry else None
         policy = _repository_policy(entry.get("repositories", {}))
-        pools[pool_id] = Pool(pool_id, account, kind, profiles, constraints, collector, spend, prior,
+        pools[pool_id] = Pool(pool_id, account, kind, constraints, collector, spend, prior,
                               launch, policy)
     names: dict[str, tuple] = {}
     for pool in pools.values():
@@ -400,11 +396,15 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     engine = data.get("engine")
     if engine is not None and not isinstance(engine, dict):
         raise QuotaError("engine must be a mapping")
-    return QuotaConfig(
-        accounts, pools, profile_pools, lengths, repositories, default_context,
+    config = QuotaConfig(
+        accounts, pools, lengths, repositories, default_context,
         engine, preferences, _aggregator(data.get("aggregator", {}), pools),
         mode, mode_by_repository, rules, _display(data.get("display")),
     )
+    if has_profile_pools:
+        print("quota: warning: profile_pools is ignored and will be refused in a later release",
+              file=sys.stderr)
+    return config
 
 
 def _env_names(value: Any, what: str) -> tuple[str, ...]:
@@ -525,6 +525,12 @@ def _preferences(value: Any, pools: dict) -> dict | None:
             entries[pool] = weight
         result[safe_alias(role)] = entries
     return result
+
+
+def user_config_path() -> Path:
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    root = xdg if xdg.is_absolute() else Path.home() / ".config"
+    return root / "corral" / "corral.yaml"
 
 
 def load_quota_config(path: Path) -> QuotaConfig:

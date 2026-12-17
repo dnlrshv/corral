@@ -3,28 +3,36 @@
 import os
 
 from corral.quota.collectors.base import CollectorError, Provider, observation
-from corral.quota.collectors.transport import binary_ready, environment, local_json
+from corral.quota.collectors.transport import binary_ready, environment, keychain_secret, local_json
 from corral.quota.schema import MAX_ITEMS, Diagnostic, QuotaError, validate_observation
+
+KEYCHAIN_AUTH_ENV = "CORRAL_API_KEY"
 
 
 class Command(Provider):
-    def probe(self) -> Diagnostic | None:
+    def _child_env(self) -> dict[str, str]:
         if not binary_ready(self.options["argv"][0]):
-            return Diagnostic.UNAVAILABLE
+            raise CollectorError(Diagnostic.UNAVAILABLE)
         name = self.options.get("auth_env")
-        if name and not os.environ.get(name):
-            return Diagnostic.NO_CREDENTIAL
+        if name:
+            if not os.environ.get(name):
+                raise CollectorError(Diagnostic.NO_CREDENTIAL)
+            return environment(auth_env=name)
+        service = self.options.get("keychain_service")
+        if service:
+            return environment(extra={KEYCHAIN_AUTH_ENV: keychain_secret(service, self.timeout)})
+        return environment()
+
+    def probe(self) -> Diagnostic | None:
+        try:
+            self._child_env()
+        except CollectorError as exc:
+            return exc.code
         return None
 
     def collect(self) -> list[dict]:
-        problem = self.probe()
-        if problem is not None:
-            return self.failure(problem)
         try:
-            raw = local_json(
-                list(self.options["argv"]), environment(auth_env=self.options.get("auth_env")),
-                self.timeout,
-            )
+            raw = local_json(list(self.options["argv"]), self._child_env(), self.timeout)
             items = raw if isinstance(raw, list) else [raw]
             if len(items) > MAX_ITEMS:
                 raise QuotaError("too many quota observations")

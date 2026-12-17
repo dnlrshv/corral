@@ -30,6 +30,12 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Synthetic account id in the quota no-leak test (exact value)"
+regexes = [
+    '''^acct-id-998877665544$''',
+]
+
+[[allowlists]]
 description = "False positives: code that only looks like a credential"
 regexes = [
     # generic-api-key on the keyword argument after `publisher_token=pub_token,`.

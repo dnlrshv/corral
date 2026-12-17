@@ -15,10 +15,12 @@ from pathlib import Path
 import yaml
 
 from corral.config import load_config
-from corral.execution.store import StoreSchemaError
+from corral.execution.store import Store, StoreSchemaError
 from corral.quota.aging import snapshot as quota_snapshot
+from corral.quota.check import check_credentials
 from corral.quota.collectors import groups
 from corral.quota.collectors.base import observation
+from corral.quota.collectors.cached import CachedProvider
 from corral.quota.config import QuotaConfig, load_quota_config
 from corral.quota.push import push_observations
 from corral.quota.schema import SCHEMA_VERSION, UTC, Diagnostic, QuotaError, iso, safe_alias, timestamp
@@ -51,6 +53,8 @@ def add_quota_parser(sub) -> None:
     commands = quota.add_subparsers(dest="quota_command", required=True)
     collect = commands.add_parser("collect", help="Collect quota without making model calls")
     collect.add_argument("--only", help="Select a collector name or type")
+    collect.add_argument("--force", action="store_true",
+                         help="Clear cached poll cooldowns for selected sources before collecting")
     collect.add_argument("--push", action="store_true", help="Also send the run to the configured aggregator")
     record = commands.add_parser("record", help="Record a manually observed quota reading")
     record.add_argument("pool")
@@ -78,6 +82,7 @@ def add_quota_parser(sub) -> None:
     snapshot = commands.add_parser("snapshot", help="Show the latest stored observation per pool")
     snapshot.add_argument("--json", action="store_true")
     check = commands.add_parser("check", help="Validate config and check local collector readiness")
+    check.add_argument("--json", action="store_true", help="Print local credential state as JSON")
     advise = commands.add_parser("advise", help="Rank quota pools for the next piece of work")
     advise.add_argument("--role", help="Task role, used for role_preferences")
     advise.add_argument("--repo", help="owner/name, mapped to a context")
@@ -147,6 +152,14 @@ def _run(args: argparse.Namespace) -> int:
             raise QuotaError("push_url_not_configured")
         now = utc_now()
         if command == "check":
+            if args.json:
+                state_dir = (args.state or _local_state()).expanduser()
+                if state_dir.exists() and not state_dir.is_dir():
+                    raise OSError("state path is not a directory")
+                db_path = state_dir / "controller.sqlite"
+                check_store = QuotaStore(Store(db_path, read_only=True)) if db_path.is_file() else None
+                print(json.dumps(check_credentials(config, check_store, now), sort_keys=True))
+                return 0
             ready = True
             for group in groups(config):
                 diagnostic = group.build(config, None, now).probe()
@@ -343,7 +356,12 @@ def _collect(args: argparse.Namespace, config: QuotaConfig, store: QuotaStore) -
     ok = True
     pending = []
     for group in groups(config, args.only):
-        rows = group.build(config, store, utc_now()).collect()
+        collector = group.build(config, store, utc_now())
+        rows = (
+            collector.collect(force=args.force)
+            if isinstance(collector, CachedProvider)
+            else collector.collect()
+        )
         kind = group.pools[0].collector.type
         for row in rows:
             try:

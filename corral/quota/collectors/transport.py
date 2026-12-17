@@ -20,6 +20,7 @@ from corral.quota.collectors.base import CollectorError
 from corral.quota.schema import UTC, Diagnostic, QuotaError, iso, load_json, number, timestamp
 
 MAX_RESPONSE_BYTES = 256 * 1024
+SECURITY_BIN = "/usr/bin/security"
 _AUTH_ERRORS = {401, 403}
 _RATE_LIMITED = 429
 _AUTH_BACKOFF = timedelta(hours=1)
@@ -145,6 +146,50 @@ def local_json(argv: list[str], env: dict[str, str], timeout: float):
         return load_json(local_output(argv, env, timeout), limit=MAX_RESPONSE_BYTES)
     except QuotaError:
         raise CollectorError(Diagnostic.PARSE_ERROR) from None
+
+
+def keychain_bytes(service: str, timeout: float) -> bytes:
+    """Read a generic password item from the macOS login keychain."""
+    if not binary_ready(SECURITY_BIN):
+        raise CollectorError(Diagnostic.UNAVAILABLE)
+    try:
+        return local_output(
+            [SECURITY_BIN, "find-generic-password", "-s", service, "-w"],
+            environment(), timeout,
+        )
+    except CollectorError as exc:
+        if exc.code != Diagnostic.UNAVAILABLE:
+            raise
+        raise CollectorError(Diagnostic.NO_CREDENTIAL) from None
+
+
+def keychain_secret(service: str, timeout: float) -> str:
+    """Read a UTF-8 secret string from the macOS login keychain."""
+    raw = keychain_bytes(service, timeout)
+    try:
+        secret = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise CollectorError(Diagnostic.PARSE_ERROR) from None
+    if not secret:
+        raise CollectorError(Diagnostic.NO_CREDENTIAL)
+    return secret
+
+
+def local_status(argv: list[str], env: dict[str, str], timeout: float) -> int | None:
+    """Run a local status command discarding all output; return exit code or None on error."""
+    try:
+        with subprocess.Popen(
+            argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, shell=False,
+        ) as proc:
+            try:
+                return proc.wait(timeout=timeout)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    except (subprocess.TimeoutExpired, OSError):
+        return None
 
 
 def epoch(value, unit: int = 1) -> str:

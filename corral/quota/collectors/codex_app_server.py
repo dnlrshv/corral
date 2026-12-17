@@ -187,6 +187,23 @@ def _latest_rollout(root: Path, now):
 
 
 class CodexAppServer(WindowProvider):
+    def source(self) -> tuple:
+        return (
+            "codex-app-server",
+            self.options["binary"],
+            self.options["config_dir"],
+            self.options.get("sessions_dir"),
+        )
+
+    def _record(self, diagnostic: str | None) -> None:
+        """Remember the live poll's outcome for `check --json`; never block a reading on it."""
+        if self.store is None:
+            return
+        try:
+            self.store.record_poll(self.source(), self.now, diagnostic)
+        except Exception:  # noqa: BLE001 - status is best-effort
+            pass
+
     def probe(self) -> Diagnostic | None:
         if not binary_ready(self.options["binary"]) or not Path(self.options["config_dir"]).is_dir():
             return Diagnostic.UNAVAILABLE
@@ -203,13 +220,16 @@ class CodexAppServer(WindowProvider):
             readings = _buckets(raw)
             if not readings:
                 raise CollectorError(Diagnostic.NO_QUOTA_DATA)
-            return self.readings(readings, reset_credits=_reset_credits(raw, self.now))
+            rows = self.readings(readings, reset_credits=_reset_credits(raw, self.now))
+            self._record(next((r["diagnostic"] for r in rows if r["diagnostic"] is not None), None))
+            return rows
         except CollectorError as exc:
             code = exc.code
         except OSError:
             code = Diagnostic.UNAVAILABLE
         except QuotaError:
             code = Diagnostic.PARSE_ERROR
+        self._record(code.value)
         config_dir = Path(self.options["config_dir"])
         configured = self.options.get("sessions_dir")
         try:

@@ -15,6 +15,7 @@ from urllib.parse import parse_qs
 from corral.quota.aging import Aging, snapshot
 from corral.quota.collectors.transport import usable_bearer
 from corral.quota.config import AggregatorConfig, QuotaConfig
+from corral.quota.display import display
 from corral.quota.endpoint import bind_host, bind_port, loopback
 from corral.quota.schema import (
     SCHEMA_VERSION, UTC, QuotaError, fields, iso, load_json, safe_alias, timestamp,
@@ -184,6 +185,8 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _RequestError(401, "unauthorized")
             if path == PREFIX + "/snapshot":
                 return 200, snapshot(self.server.config, self.server.store, self.server.now())
+            if path == PREFIX + "/display":
+                return 200, self._display(query)
             if path == PREFIX + "/advice":
                 return 200, self._advice(query)
         raise _RequestError(404, "not_found")
@@ -282,6 +285,21 @@ class _Handler(BaseHTTPRequestHandler):
                 for row in rows
             ]
         return result
+
+    def _display(self, query: str) -> dict:
+        try:
+            args = parse_qs(query, max_num_fields=2, keep_blank_values=True, errors="strict")
+            if args.keys() - {"all"} or any(len(v) != 1 for v in args.values()):
+                raise ValueError
+            all_arg = args.get("all", ["0"])[0]
+            if all_arg not in {"0", "1", "false", "true"}:
+                raise ValueError
+        except ValueError:
+            raise _RequestError(400, "invalid_query") from None
+        return display(
+            self.server.config, self.server.store, self.server.now(),
+            all_pools=all_arg in {"1", "true"},
+        )
 
     def _advice(self, query: str) -> dict | str:
         try:

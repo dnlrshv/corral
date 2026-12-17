@@ -12,7 +12,7 @@ from corral.execution.store import Store
 from corral.quota.collectors import codex_app_server, groups, transport
 from corral.quota.collectors.base import CollectorError
 from corral.quota.config import load_quota_config
-from corral.quota.schema import UTC, Diagnostic
+from corral.quota.schema import UTC, Diagnostic, QuotaError
 from corral.quota.store import POLL_STATE, QuotaStore
 
 NOW = datetime(2026, 12, 5, 21, tzinfo=UTC)
@@ -172,6 +172,51 @@ def test_claude_file_two_windows_and_store_cache(setup, tmp_path, monkeypatch, r
     assert len(calls) == 2
     assert FIXTURE_AUTH not in str(store.store.records(POLL_STATE))
     assert HTTP_RAW.decode() not in str(store.store.records(POLL_STATE))
+
+
+def test_app33_poll_minutes_spaces_successful_reads(setup, tmp_path, monkeypatch, responses):
+    build, _ = setup
+    oauth_file(tmp_path)
+    calls = fake_http(monkeypatch, responses["claude"])
+    build("claude-oauth-usage").collect()
+    build("claude-oauth-usage", when=NOW + timedelta(minutes=5), poll_minutes=20).collect()
+    assert len(calls) == 2
+    cached, = build("claude-oauth-usage", when=NOW + timedelta(minutes=24), poll_minutes=20).collect()
+    assert cached["confidence"] == "cached" and len(calls) == 2
+    build("claude-oauth-usage", when=NOW + timedelta(minutes=24), poll_minutes=20).collect(force=True)
+    assert len(calls) == 3
+    build("claude-oauth-usage", when=NOW + timedelta(minutes=44), poll_minutes=20).collect()
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize(("status", "retry", "minutes"), [
+    (429, "60", 20), (429, "900", 20), (429, "3600", 60), (500, None, 5), (401, None, 60),
+])
+def test_app33_poll_minutes_after_failures(setup, tmp_path, monkeypatch, responses, status, retry, minutes):
+    build, _ = setup
+    oauth_file(tmp_path)
+    fake_http(monkeypatch, HTTPError("https://example.test", status, "private",
+                                     {"Retry-After": retry} if retry else {}, None))
+    build("claude-oauth-usage", poll_minutes=20).collect()
+    calls = fake_http(monkeypatch, responses["claude"])
+    due = NOW + timedelta(minutes=minutes)
+    build("claude-oauth-usage", when=due - timedelta(seconds=1), poll_minutes=20).collect()
+    assert not calls
+    build("claude-oauth-usage", when=due, poll_minutes=20).collect()
+    assert len(calls) == 1
+
+
+def test_app33_explicit_default_matches_the_implicit_one(setup):
+    build, _ = setup
+    assert (build("claude-oauth-usage", poll_minutes=5).options
+            == build("claude-oauth-usage").options)
+
+
+@pytest.mark.parametrize("value", [4.9, 241, "20", True, None])
+def test_app33_poll_minutes_is_validated(setup, value):
+    build, _ = setup
+    with pytest.raises(QuotaError):
+        build("claude-oauth-usage", poll_minutes=value)
 
 
 @pytest.mark.parametrize("utilization", [0.0, 0.9, 1.0])

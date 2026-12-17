@@ -7,6 +7,8 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Added
 
+- Menu-bar quota app core support in `corral.quota`: `GET /v1/quota/display` and `display:` (`order`, `labels`) config in `quota.yaml`, `corral.quota.display` row formatting with `pool`/`diagnostic`/`exhausts_at` (with `examples/quota-display/relay.py` refactored to proxy `/v1/quota/display`), `corral quota check --json` credential status and CLI `login` metadata, `corral quota collect --force` to bypass `POLL_STATE` cooldowns, and `keychain_service` credential support for `metered-balance` and `command` collectors.
+- `poll_minutes` on `claude-oauth-usage` collectors sets the minimum time between usage reads (5 to 240 minutes, default 5), for logins whose checks get rate limited.
 - Scoped banked quota resets plan around partial refills such as Claude's Fable reset. The Claude collector exposes model-scoped weekly limits and their share of overall weekly usage, which advice can count as a potential give-back without treating the whole week as reset.
 - Reset-aware quota planning uses banked credit expiries and expected ad-hoc resets to steer work before quota goes unused. Codex credits are collected automatically, and `corral quota bank` and `corral quota expect-reset` manage manual planning inputs. Advice shows early horizons and redemption nudges without changing provider blocks or redeeming credits.
 - Opt-in quota collection with a validated snapshot format, local observation and refusal history, provider collectors, and the `corral quota` CLI. Snapshots report reading age and confidence without changing routing.

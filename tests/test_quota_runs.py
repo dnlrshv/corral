@@ -1,4 +1,4 @@
-"""Attempt records, ``quota outcome`` and ``quota runs`` (docs/quota-routing.md section 13.8)."""
+"""Attempt records, ``quota outcome`` and ``quota runs`` (docs/specs/quota-routing.md section 13.8)."""
 
 from __future__ import annotations
 

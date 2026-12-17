@@ -1,10 +1,9 @@
-# Quota-aware routing — design spec (draft 2)
+# Quota-aware routing — design spec
 
-Status: design draft. [M1 quota collection and local snapshots](quota-collection.md) are
-implemented, and so are the M2 engine, [advice](quota-advice.md) and the M3 aggregator.
-Dispatcher routing is still design only. Section 13 (pooled mode and delegation) is a draft. Draft 2
-replaces draft 1's greedy reset-order allocation with a damped pace controller, after two
-adversarial review rounds.
+This spec explains why quota routing works the way it does and lists its requirements.
+To set it up and use it, read the [quota routing guide](../quota.md). Section 10 says
+which parts are implemented. Code and tests cite the section numbers and requirement IDs
+(REC, RUL, USE) used here.
 
 ## 1. Problem
 
@@ -51,7 +50,7 @@ optimization across a full job queue (v1 is a feedback controller, section 6).
 
 | Term | Meaning |
 | --- | --- |
-| **Account** | One subscription or API account, labelled in the user's overlay (e.g. `acct-a`). Never e-mails or provider ids. |
+| **Account** | One subscription or API account, labelled in the user's own configuration (e.g. `acct-a`). Never e-mails or provider ids. |
 | **Pool** | The routable unit: what a profile draws on. Id is free-form, and corral's existing `Profile.quota_pool` values map to pools explicitly in config (no implicit `<account>/<bucket>` parsing). |
 | **Constraint** | One limit with its own reset: `5h`, `weekly`, `monthly` or `credits`. A pool lists every constraint it debits. Two pools can **share** one constraint, for example an account-wide weekly limit debited by two model buckets, so shared headroom is never counted twice. |
 | **Pool kind** | `subscription` (resetting constraints), `metered` (pay per use, optional local monthly spend target), `rate_limit_only`. |
@@ -178,7 +177,7 @@ For each eligible pool `a`:
    window, lots left, so a high `m`), and that is what moves the work. The share has a **floor
    only**:
    `s_a = max(actual_a, s_floor)`, where `s_floor = λ·prior_a` (`λ` = 0.2; prior is uniform, or
-   the overlay's `prior_weight`). The floor keeps unused pools from staying at zero, and it
+   the pool's `prior_weight`). The floor keeps unused pools from staying at zero, and it
    leaves any pool above the floor untouched. So when every pool is exactly on pace (`m' = 1`),
    the current split is a fixed point.
 4. **Reset-proximity bias (continuous).** When every eligible pool has more capacity than
@@ -203,8 +202,7 @@ For each eligible pool `a`:
    `w_a / Σw`.
 6. **Damping:** the published target moves at most a fraction `η` (default 0.5) of the way from
    the current actual share to the raw target per tick (15 min). Together with the smoothed
-   burn estimate, this keeps the `s·m` feedback from oscillating. This replaces draft 1's
-   hysteresis.
+   burn estimate, this keeps the `s·m` feedback from oscillating, without hysteresis.
 
 Why this meets the goals:
 
@@ -256,9 +254,10 @@ same normalization:
   - When subscriptions are over pace (`m̄_sub < 1`), metered work grows from 0, seeded by the
     unsustained fraction.
 - When every eligible subscription is blocked, metered pools take the work.
-- `price_rank` orders multiple metered pools (cheapest highest). An off-peak multiplier is
-  deferred to v2.
-- The local monthly spend target is advice. Exceeding it produces a warning, not a block.
+- `price_rank` orders multiple metered pools (cheapest highest). There is no off-peak
+  multiplier (section 10).
+- `monthly_spend_target_usd` is accepted on metered pools in config, but is unused by the engine
+  and advice.
 - With no metered pool configured, subscriptions keep their shares, and the advice reports each
   `exhausts_at`.
 
@@ -301,29 +300,20 @@ other hysteresis.
 
 ### 7.1 CLI
 
-| Command | Purpose |
-| --- | --- |
-| `corral quota collect [--only <collector>] [--push]` | Run collectors and write to the local Store; optionally push to the aggregator. Run on a timer, every 5–15 min. |
-| `corral quota record <pool> <constraint> <pct_used> --resets-at <t>` | Manual reading. |
-| `corral quota refusal <pool> --constraint <id> --until <t>` | Record a classified provider refusal. |
-| `corral quota bank <pool> --expires <t> [--count N]` | Add manual banked resets. Also supports `<pool> --clear` and `--list`. |
-| `corral quota expect-reset <pool> --at <t>` | Record or replace an expected reset. Also supports `<pool> --clear` and `--list`. |
-| `corral quota snapshot [--json]` | Derived state. |
-| `corral quota advise [--role R] [--repo P] [--context C] [--format text\|json]` | Ranked advice. |
-| `corral quota outcome <job> <attempt> accepted\|rejected\|partial` | Record whether one run's work was any good (13.8). |
-| `corral quota runs [--by G,...] [--since T] [--task-key K] [--format text\|json]` | Summarise recorded runs (13.8). |
-| `corral quota serve` | Aggregator. |
-| `corral quota check` | Validate config and probe collectors (no model calls). |
+All of it is under `corral quota`. The commands and their options are documented in the
+[guide](../quota.md). Collection, `check` and `advise` make no model calls.
 
 ### 7.2 HTTP
 
-- `POST /v1/quota/observations` and `POST /v1/quota/refusals`. Each writer token is scoped to
-  the pool ids configured for it.
-- `GET /v1/quota/snapshot`, `GET /v1/quota/advice?role=&context=&repo=&format=`,
-  `GET /v1/quota/healthz` (collector freshness).
+- Writes (`POST /v1/quota/observations`, `POST /v1/quota/refusals`) need a writer token.
+  Each writer token is scoped to the pool ids configured for it.
+- Reads (snapshot, advice, display) are authenticated when a read token is configured.
+  The health endpoint without a token reports no pool or collector names.
 - Binds to loopback by default. Remote use requires an encrypted, authenticated transport (a
   private overlay network or TLS) and authenticated reads.
 - Standard library only.
+
+The endpoint list is in the [guide](../quota.md#9-share-readings-across-hosts).
 
 ### 7.3 Advice brief
 
@@ -355,12 +345,11 @@ Text advice changes are smoothed for display only; the dispatcher always reads r
 - **Chat orchestrators.** Both of these, together:
   - A Claude Code hook template (`SessionStart`, plus a `UserPromptSubmit` that injects only
     when the advice changed or expired), so a session never acts on old advice.
-  - An instruction line: "before delegating to another agent or model, run `corral quota
-    advise --role <role>` and follow it; do not rely on remembered quota conclusions". The
-    command is local, so it costs no model quota.
+  - An instruction line that tells the agent to run `corral quota advise --role <role>`
+    before delegating. The command is local, so it costs no model quota.
 
   Instruction files point to the command, never to a conclusion. This removes stale "use
-  provider X" rules. Templates for other harnesses come later.
+  provider X" rules. The guide has the hook and the instruction text.
 - **Other consumers** read `/v1/quota/snapshot` and keep their own policies on top, such as a
   bot's 95% gate or a review reserve. corral does not embed consumer-specific gates.
 
@@ -374,79 +363,37 @@ seat security model:
 - Credentials never reach the Store or the push payload. The push token is separate from
   provider credentials.
 
-v1 ports proven collectors and keeps the set small:
+v1 keeps the set small: one collector per supported provider, a `command` collector for
+anything else, and `manual` readings. The list and the settings of each are in the
+[guide](../quota.md#collectors). Two source details matter for the design:
 
-| Collector | Source |
-| --- | --- |
-| `claude-oauth-usage` | Claude subscription usage endpoint with the locally stored OAuth token. One instance per account (config dir or keychain entry). |
-| `codex-app-server` | `codex app-server` JSON-RPC `account/rateLimits/read`, all buckets. Fallback: the newest local session-log rate-limit record (`cached`). |
-| `antigravity-agy` | `agy -p /quota --output-format json`. |
-| `alibaba-token-plan` | `bl usage token-plan --output json` (official `bailian-cli`). Needs a one-time `bl auth login --oauth`, after which the session renews itself. `hasQuotaData` tells no data apart from zero use. |
-| `metered-balance` | Per-provider balance adapters (DeepSeek, Moonshot), polled at most hourly. |
-| `command` | User-supplied argv printing schema-v1 JSON. |
-| `manual` | `corral quota record`. |
+- `codex-app-server` uses the JSON-RPC call `account/rateLimits/read` and falls back to the
+  newest local session-log record, labelled `cached`.
+- `alibaba-token-plan` reads `hasQuotaData`, which tells "no data" apart from zero use. The
+  CLI needs a one-time `bl auth login --oauth`; after that it renews its own session.
 
 ## 9. Configuration
 
 The generic schema lives in corral (`quota.yaml`, referenced from `corral.yaml`). Everything
-named after real accounts, hosts and preferences lives in the user's overlay. Checked-in
-examples use fictional aliases only.
+named after real accounts, hosts and preferences lives in the user's own configuration.
+Checked-in examples use fictional aliases only. A pool's `profile_pools` maps existing
+`Profile.quota_pool` values to it explicitly, and `monthly_spend_target_usd` is accepted
+on metered pools as an unused config key. The keys are documented in the
+[guide](../quota.md) and in [`quota.example.yaml`](../../quota.example.yaml).
 
-```yaml
-schema_version: 1
-default_context: ctx-1
-contexts:
-  repositories: {example-org/app: ctx-2, example-user/tool: ctx-1}
-accounts:
-  acct-a: {home_contexts: [ctx-1]}
-  acct-b: {home_contexts: [ctx-2]}
-  acct-c: {home_contexts: [ctx-1, ctx-2]}
-pools:
-  pool-a:
-    account: acct-a
-    kind: subscription
-    profile_pools: [vendor-a-main]        # existing Profile.quota_pool values mapped here
-    constraints: [acct-a:5h, acct-a:weekly]
-    collector: {type: claude-oauth-usage, config_dir: "~/.vendor-a-1"}
-  pool-a2:
-    account: acct-b
-    kind: subscription
-    profile_pools: [vendor-a-second]
-    constraints: [acct-b:5h, acct-b:weekly]
-    collector: {type: claude-oauth-usage, config_dir: "~/.vendor-a-2"}
-  pool-c:
-    account: acct-c
-    kind: subscription
-    profile_pools: [vendor-c-plan]
-    constraints: [acct-c:monthly]
-    collector: {type: alibaba-token-plan}
-  pool-m:
-    account: acct-c
-    kind: metered
-    profile_pools: [vendor-d-api]
-    monthly_spend_target_usd: 30
-    collector: {type: metered-balance, adapter: vendor-d, auth_env: VENDOR_D_KEY}
-role_preferences:
-  ui: {pool-a: 1.0, pool-a2: 1.0, pool-c: 0.3}
-engine: {stale_after_minutes: 30, unknown_after_hours: 48, lambda: 0.2, gamma_base: 0.5, eta: 0.5,
-         m_soft_clip: 10, a_min: 0.05, borrow_delta_floor: 0.2, share_half_life_active_hours: 24,
-         gamma_max: 1.0, gamma_ramp_fraction: 0.25}
-aggregator: {url: "https://aggregator.example:8787", read_token_env: CORRAL_QUOTA_READ_TOKEN}
-```
+## 10. Implementation status
 
-## 10. Rollout
+| Part | Status |
+| --- | --- |
+| M1: snapshot format, collectors, Store, `collect`, `record`, `refusal`, `snapshot`, `check` | Implemented |
+| M2: engine (section 6), `advise`, the Claude Code hook | Implemented |
+| M3: aggregator (`serve`, scoped writers, authenticated reads, freshness) | Implemented |
+| Pooled mode and `corral quota run` (section 13) | Implemented |
+| Reset-aware planning (section 14) | Implemented |
+| M4: dispatcher quota-routed mode (7.4, 6.8) | Not implemented |
 
-1. **M1: snapshot + collectors + store.** Schema, validation, `collect`, `record`, `refusal`,
-   `snapshot`, `check`. Parity check: the same readings as the existing production collector
-   for each provider it covers.
-2. **M2: engine + advise + hook.** Section 6 as a pure module with the numeric fixtures from
-   section 11, `advise` text and JSON, the Claude Code hook template.
-3. **M3: aggregator.** `serve`, scoped writers, authenticated reads, freshness.
-4. **M4: dispatcher quota-routed mode** (7.4, 6.8), opt-in per repository.
-5. **M5: consumers migrate** off their own collectors.
-
-Deferred to v2: off-peak pricing, token-based calibration from isolated measurements, hook
-templates for other harnesses, joint queue optimization.
+Out of scope for v1: off-peak pricing, token-based calibration, hook templates for other
+harnesses, joint queue optimization.
 
 ## 11. Acceptance fixtures (numeric)
 
@@ -501,7 +448,7 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
 11. **Borrow fallback.** A personal request where every eligible pool is a zero-surplus org pool
     still dispatches, with `borrowed_without_surplus`.
 
-## 12. Decisions (owner, 2026-12-05)
+## 12. Design choices
 
 1. **Drain-first bias:** `γ` 0.5 normally, rising to 1 as a still-under-used pool nears its
    reset (6.3 step 4).
@@ -509,13 +456,11 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
    does not decay it (6.3 step 3).
 3. **Chat advice:** both the hook (session start and on change) and a run of `corral quota
    advise` before each delegation (7.4).
-4. **Transport:** the generic docs say "private network or TLS". The owner's deployment uses
-   Tailscale only: the aggregator listens on the tailnet interface, with one write token per
-   collector host scoped to its pools and a separate read token. This lives in the personal
-   overlay.
+4. **Transport:** a private network or TLS, with one write token per collector host scoped to
+   its pools and a separate read token (7.2).
 5. **Secondary accounts** take a large share when much of them is about to expire unused (6.4).
 
-## 13. Pooled mode and delegation (draft, owner request 2026-12-06)
+## 13. Pooled mode and delegation
 
 The design so far keeps accounts separate per context: an account is borrowed only for
 capacity its home work will not use (6.4). Some users want the opposite: one orchestrating
@@ -542,8 +487,8 @@ contexts:
   - metered overflow, pins, and role preferences and eligibility.
 
   Pooled mode removes the account boundary, not the quality boundary.
-- `mode_by_repository` overrides the global mode per repository. The request's repository is
-  resolved as in 6.5.
+- `mode_by_repository` overrides the global mode per repository. The request's repository and
+  context are resolved as in section 3.
 - Advice output reports the effective `mode`.
 
 ### 13.2 Launch commands
@@ -584,12 +529,8 @@ pools:
   lists.
 - **Environment.** The child inherits the caller's environment, since delegation acts as the
   user. `env` sets variables, with `~` expanded. Credential variables that would override the
-  selected login are removed unless listed in `pass_env`:
-  - `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`;
-  - `OPENAI_API_KEY`, `CODEX_API_KEY`;
-  - `GEMINI_API_KEY`, `GOOGLE_API_KEY`;
-  - `DASHSCOPE_API_KEY`;
-  - any extra names in `strip_env`.
+  selected login are removed unless listed in `pass_env`: a default list for the supported
+  providers (given in the guide) plus any extra names in `strip_env`.
 
   No credential value is ever written to configuration, the Store or output.
 - **Labels.** The optional keys `harness`, `tier`, `requested_model` and `requested_effort` are
@@ -625,8 +566,8 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    - writes a reservation `{job_id, pool, size, role, context, at}`.
 
    Concurrent `run` calls on one host therefore spread work, because they share the local
-   Store. Cross-host coordination is out of scope for v1, but each host's reservations can later
-   be pushed to the aggregator. `--dry-run` computes the pick, writes nothing and launches
+   Store. Cross-host coordination is out of scope for v1 (the aggregator receives observations
+   and refusals, not reservations). `--dry-run` computes the pick, writes nothing and launches
    nothing.
 4. **Worktree lock and launch.** A worker may edit files, so `run` takes an exclusive lock on
    the current worktree (a lock file in its git directory) before reserving and holds it for the
@@ -662,14 +603,9 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
 ### 13.4 Orchestrator instructions
 
 The orchestrator's own account is whatever the session started on; its usage shows up in that
-pool's readings and the controller adjusts the other shares around it. The recommended setup is
-instructions, not tooling:
-
-> You orchestrate. Delegate substantial work with `corral quota run --role <role> -- "<task>"`
-> (or `--prompt-file`), and keep your own work to planning, review and integration. Re-check
-> `corral quota advise` when the advice expires. It already moves work towards pools that would
-> otherwise go unused and away from pools running out early. Use subagents whenever they help;
-> they draw on your own account, which the advice already accounts for.
+pool's readings and the controller adjusts the other shares around it. So the recommended setup
+is instructions, not tooling: the orchestrator delegates substantial work with `corral quota
+run` and keeps planning, review and integration for itself. The guide has a sample instruction.
 
 The hook (7.4) shows the advice as before, including the effective mode. Pooled mode does not
 depend on it.
@@ -723,79 +659,79 @@ user and must not be group- or world-writable.
 
 ### 13.8 Run records and outcomes
 
-`run` keeps one local record per attempt, and the caller can add whether the work was any good:
+`run` keeps one local record per attempt so that a user can compare pools, tools and roles by
+outcome and usage. Records describe runs; they never steer them. The field list and the
+commands are in the [guide](../quota.md#6-records-and-outcomes).
 
-```sh
-corral quota run --role review --task-key change-42 --prompt-file task.txt
-corral quota outcome a1b2c3d4e5f6 1 accepted
-corral quota runs --since 14d --by pool,role
-```
-
-- **When.** The record is written with the reservation and finished with it. Dry runs and
-  failures before a reservation write none. If the final write fails, `run` prints a warning and
-  returns the same status as without the failure.
-- **What.** Only these fields are stored:
-
-  | Group | Fields |
-  |---|---|
-  | Identity | `job_id`, `attempt`, `pool`, `role`, `context`, `task_key`, `harness`, `tier` |
-  | Timing | `started_at`, `ended_at`, `end_reason`, `exit_status` |
-  | Prompt | `prompt_bytes`, `prompt_sha256`, `rules_digest` |
-  | Settings | `requested_model`, `requested_effort`, `observed_model` |
-  | Usage | `usage` |
-  | Outcomes | `outcomes`, a list of `{at, outcome}` |
-
-  `end_reason` is `completed`, `failed`, `timeout`, `interrupted`, `refused` or `spawn_failure`.
-  It stays null if `run` itself was killed; the summary shows that as `unfinished`.
-  `exit_status` is null when the child returned no status of its own. The prompt size
-  and SHA-256 describe the delivered prompt. `rules_digest` is the SHA-256 of the rendered
-  rules sections, or null when none were sent. `observed_model` and `usage` default to null
-  and may be filled from the tool's output (13.10).
-- **Never stored:** prompt or answer text, argv, environment, paths, session IDs or provider error
-  text. Records stay in the local Store and never enter advice, the hook, the aggregator or the
-  HTTP API. A newly created state file has mode `0600`.
-- **Outcome.** `job` and `attempt` are in the status line that `run` prints. A later outcome counts
-  instead of an earlier one, which is kept. Without one the outcome is unknown, even after exit 0.
-- **Summary.** `--by` takes any of `pool`, `harness`, `model` (the requested model), `role` and
-  `tier`; `--since` takes `14d`, `12h`, `90m` or an ISO timestamp. Each group shows the number of
-  runs, end reasons, outcomes, the shares with unknown usage and unknown outcome, and usage sums
-  with the number of runs behind each.
-- **Retention.** The newest 5,000 records are kept. Reservations are separate, so this never
-  changes routing.
+- **REC-01 One record per attempt.** The record is written in the reservation transaction and
+  finished with it. Each attempt, including a `--replay-safe` retry, has its own record. Dry
+  runs and failures before a reservation write none.
+- **REC-02 Content-free.** A record holds only the listed fields: labels, sizes, digests,
+  timing and usage counts. It never holds prompt or answer text, argv, environment, paths,
+  session IDs or provider error text. Labels from the configuration pass the same alias check
+  as every other alias. Records stay in the local Store and never enter advice, the hook, the
+  aggregator or the HTTP API. A newly created state file has mode `0600`.
+- **REC-03 Outcomes.** `corral quota outcome` appends a verdict. Earlier verdicts stay and the
+  latest counts. An attempt without a verdict is unknown, whatever its exit status.
+- **REC-04 Summary.** `corral quota runs` groups records, filters them by time and task key,
+  reports the share with unknown usage and unknown outcome, and names the number of runs
+  behind every usage sum. No records is an empty summary, not an error.
+- **REC-05 Retention.** The newest 5,000 records are kept. Reservations are stored separately,
+  so pruning records never changes routing, and records never influence a pick.
+- **REC-06 Store failure.** If the final write fails, `run` prints a fixed warning and returns
+  the same status as without the failure.
 
 ### 13.9 Rules with each job
 
-Set `run: {rules: personal}` in the user's quota config to include the personal overlay.
-Use `all` to also include the file named by the repository's `executor_brief.rules_file`.
-The default `off` leaves the task unchanged and reads neither source. Repository configuration
-supplies only rule text. Launch settings come from the user's configuration.
+A delegated task should carry the same personal and repository rules that a native executor
+brief carries (see [rules](../rules.md)), without giving a repository any say over what is
+launched. The configuration is in the [guide](../quota.md#5-send-rules-with-each-job).
 
-Rules match the role as their phase, `launch.harness` and `launch.tier` (default `standard`).
-With rules enabled, launchable pools need a harness and accept `small`, `standard` or `frontier`
-as the tier. Personal rules take precedence. Each attempt sends the selected personal and
-repository sections before the original task. A missing declared file, malformed rules, a rule
-line starting with `#` or more than 16 KiB of rendered rules causes exit 75 before reservation.
-
-Tasks starting with `/` skip rules and report it on stderr. Prompts passed as argv also skip
-rules unless the pool sets `launch.rules_in_argv: true`. Other processes can see command-line
-arguments. Use `--no-rules` to opt out for one call, `--dry-run` to see the pick, harness,
-tier and rule IDs, or `--preview-prompt` to print the exact prompt bytes. Dry runs and previews
-launch nothing and write no reservation or run record.
+- **RUL-01 Off by default.** `run: {rules: off}` (the default) and `--no-rules` leave the task
+  unchanged and read no rule file.
+- **RUL-02 Native execution unchanged.** Quota-run rules do not change how executor briefs
+  render or their prompt and rules digests.
+- **RUL-03 Selection.** Rules match the role as their phase, `launch.harness` and
+  `launch.tier` (default `standard`), for each candidate pool separately. With rules on, a
+  launchable pool needs a harness and a tier of `small`, `standard` or `frontier`. Personal
+  rules take precedence.
+- **RUL-04 Text only from the repository.** Repository configuration supplies only rule text.
+  The argv and the whole child environment are the same with and without it.
+- **RUL-05 Placement.** Each attempt sends the selected personal and repository sections
+  before the original task. A retry renders again from the original task for its own pool.
+  `--preview-prompt` prints exactly the bytes the child would receive, for stdin,
+  `{prompt_file}` and `{prompt}` alike.
+- **RUL-06 Refuse before reserving.** A missing declared file, malformed rules, a rule line
+  starting with `#`, more than 16 KiB of rendered rules, or a missing harness or invalid tier
+  on any candidate causes exit 75 before reservation, even when the pin is valid.
+- **RUL-07 Reported skips.** Tasks starting with `/` skip rules. Prompts passed as argv skip
+  rules unless the pool sets `launch.rules_in_argv: true`, because other processes can see
+  command-line arguments. Both print a note on stderr.
+- **RUL-08 Modes and previews.** `personal` adds the personal overlay; `all` also adds the
+  repository's `executor_brief.rules_file`. Packaged rules are never sent. Dry runs and
+  previews launch nothing and write no reservation or run record.
 
 ### 13.10 Measured usage
 
-For a launch that starts a fresh session, set `launch.output_format` to
-`claude-json-v1`, `codex-jsonl-v1` or `agy-json-v1`. Add the tool's JSON flag to
-`launch.argv` yourself. Streaming stdout is disabled for that launch. Corral buffers
-up to 8 MiB and prints the final answer, recording available token counts and an observed
-model if the output identifies one. On overflow it passes stdout through as it arrives.
-Unexpected output, timeouts and interrupts pass through the raw bytes with usage left
-unknown. If Corral itself is terminated, buffered output is lost. Stderr still streams and
-the run's exit status is preserved.
+Pace control does not need token counts (6.2), but a user comparing tools does. A launch can
+opt in to parsing the tool's own JSON output. The configuration is in the
+[guide](../quota.md#7-measured-usage).
 
-The tools behind `claude-json-v1` and `codex-jsonl-v1` report some errors only on stdout. So
-that quota refusals are still recognised, `refusal_patterns` are also matched against each
-error message in that output, even if the tool exits 0, and never against the answer.
+- **USE-01 Opt-in formats.** `launch.output_format` accepts only `claude-json-v1`,
+  `codex-jsonl-v1` and `agy-json-v1`. Without it, stdout is inherited and streams to the
+  caller before the child exits.
+- **USE-02 Output and status.** With a format, Corral buffers stdout up to 8 MiB and passes it
+  through as it arrives on overflow. Stderr still streams, a quick exit is classified as
+  before, output still in the pipe at exit is not lost, and a closed stdout does not change
+  the exit status.
+- **USE-03 Answer and model.** Corral prints the last final answer, skipping commentary, and
+  records an observed model only when the output identifies one.
+- **USE-04 Counts.** Available token counts are recorded and missing ones are null.
+  Unexpected output, unexpected statuses, timeouts and interrupts pass the raw bytes through
+  once, with usage unknown. If Corral itself is terminated, buffered output is lost.
+- **USE-05 Refusals in JSON.** The tools behind `claude-json-v1` and `codex-jsonl-v1` report
+  some errors only on stdout. `refusal_patterns` are also matched against each error message
+  in that output, even if the tool exits 0, and never against the answer.
 
 ## 14. Reset-aware planning
 
@@ -818,7 +754,6 @@ these horizons without relaxing repository eligibility or pool cooldowns.
   the pool's long windows, including shared constraints. Long windows are those above the
   engine's short-window threshold (360 minutes), such as weekly and monthly limits. A 5-hour
   rollover or a reading with unknown window length does not fulfill the expectation.
-  The CLI accepts timezone-qualified ISO 8601 or `+12h`, `+2d`, `+90m`-style relative times.
 - **Store.** Manual bank entries and expectations are separate latest-state records keyed by
   pool. Bank adds counts for identical expiries and scopes, expect replaces the previous date, and clear
   deletes the corresponding manual record. List and planning filter expired or fulfilled
@@ -862,29 +797,5 @@ refunded. It leaves observed usage, scheduled resets, and provider blocks unchan
 JSON snapshot reports any applied amount as `derived.constraints[].planned_give_back_pct`.
 
 For example, a Fable reset refills the session (5h) and the Fable allowance and restores only
-Fable's contribution to the overall weekly limit. Configure it with aliases that identify
-your own pool and login. The aliases and path below are fictional.
-
-```yaml
-schema_version: 1
-accounts:
-  example-team: {home_contexts: [work]}
-pools:
-  example-claude:
-    account: example-team
-    kind: subscription
-    constraints: [example-team:5h, example-team:weekly, example-team:fable-weekly]
-    collector:
-      type: claude-oauth-usage
-      config_dir: ~/.example-claude
-      windows:
-        five_hour: example-team:5h
-        seven_day: example-team:weekly
-        weekly-fable: example-team:fable-weekly
-```
-
-```sh
-corral quota bank example-claude --expires 2027-03-09T07:59:00Z \
-  --refills example-team:5h,example-team:fable-weekly \
-  --gives-back example-team:weekly=example-team:fable-weekly
-```
+Fable's contribution to the overall weekly limit. The guide shows the configuration and the
+`corral quota bank` command for it.

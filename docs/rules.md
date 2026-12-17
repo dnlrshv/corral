@@ -51,4 +51,4 @@ file must exist because silently omitting it would hide a misspelled policy path
 Opt-in quota runs omit packaged rules, which assume a native controller.
 Existing repository rules for native phases also apply to quota roles of the
 same name. Use the `harnesses` filter to limit where a rule is sent, including
-when a tool already reads the same instructions. [Quota run rules](quota-routing.md#139-rules-with-each-job)
+when a tool already reads the same instructions. [Quota run rules](quota.md#5-send-rules-with-each-job)

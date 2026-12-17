@@ -49,6 +49,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - The default executor result schema is `corral-executor-result-v1` (per-criterion status and evidence, commands run with exit codes, files changed, open questions, blockers) instead of an open object. A task's own `result_schema` still overrides it.
 - The maintained Codex argv contract passes `--output-schema` alongside `--output-last-message`.
 - Native prompts are rendered by the controller into `context.json`; the adapter writes them verbatim.
+- Documentation: the README is shorter and groups the parts as Route, Brief, Improve and Managed execution. `docs/quota.md` is the single quota routing guide and replaces `docs/quota-advice.md` and `docs/quota-collection.md`; the design spec moved to `docs/specs/quota-routing.md`; the managed-execution details moved to `docs/managed-execution.md`; `docs/README.md` indexes every page.
 
 ### Consumer action
 

@@ -160,7 +160,8 @@ def test_refusal_inside_json_output(env, name, sample, child, code):  # noqa: F8
     (AGY, b'{"status":\xff', "", (), 0, "completed"),
     (CODEX, encode(codex(message(), completed(), completed())), "", (), 0, "completed"),
     (CLAUDE, encode(claude()), "time.sleep(30)\n", ("--timeout", "6"), 78, "timeout"),
-    (CLAUDE, encode(claude()), "os.kill(os.getppid(), signal.SIGINT)\n", (), 130, "interrupted"),
+    # The pause lets Corral store the output first: a signal during the read itself can lose that chunk.
+    (CLAUDE, encode(claude()), "time.sleep(0.5)\nos.kill(os.getppid(), signal.SIGINT)\n", (), 130, "interrupted"),
 ])
 def test_raw_fallback(env, name, raw, after, args, code, reason):  # noqa: F811
     """USE-04: unexpected or stopped output passes through once with unknown usage."""

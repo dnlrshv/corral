@@ -1,5 +1,5 @@
 # Copy to your own quota.yaml and configure the collector sources locally.
-# Account, pool, profile-pool, and context names below are fictional.
+# Account, pool and context names below are fictional.
 schema_version: 1
 default_context: ctx-1
 contexts:

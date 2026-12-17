@@ -51,7 +51,7 @@ optimization across a full job queue (v1 is a feedback controller, section 6).
 | Term | Meaning |
 | --- | --- |
 | **Account** | One subscription or API account, labelled in the user's own configuration (e.g. `acct-a`). Never e-mails or provider ids. |
-| **Pool** | The routable unit: what a profile draws on. Id is free-form, and corral's existing `Profile.quota_pool` values map to pools explicitly in config (no implicit `<account>/<bucket>` parsing). |
+| **Pool** | The routable unit: one way to run a task, with its own limits. Its id is free-form. |
 | **Constraint** | One limit with its own reset: `5h`, `weekly`, `monthly` or `credits`. A pool lists every constraint it debits. Two pools can **share** one constraint, for example an account-wide weekly limit debited by two model buckets, so shared headroom is never counted twice. |
 | **Pool kind** | `subscription` (resetting constraints), `metered` (pay per use, optional local monthly spend target), `rate_limit_only`. |
 | **Source** | How observations arrive: a collector, or `manual`. Kept separate from kind. |

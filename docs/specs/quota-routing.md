@@ -652,7 +652,7 @@ user and must not be group- or world-writable.
    - A pin to a pool excluded for the role, or denied for the repository, is refused; a denied
      pool never receives ordinary allocation either.
    - The child's `PATH` contains no worktree or writable entries.
-   - Two `run` calls in one worktree serialise; with separate worktrees they run in parallel.
+   - Two `run` calls that take the lock serialise in one worktree; with separate worktrees they run in parallel.
    - Outside a git worktree, `run` refuses.
    - Stripped credential variables are absent in the child.
    - Advice output contains no argv or environment values.
@@ -769,7 +769,8 @@ setting comes from `launch`. `launch.argv`, `launch.env`, `launch.pass_env` and
 - **RO-06 Visible.** The run record holds `read_only: true`, and `--dry-run` shows that the
   job is read-only.
 - **RO-07 Own files outside.** A read-only job exits 75 before reserving if the user
-  configuration, the quota file or the result file resolves to a path inside the worktree.
+  configuration or the quota file resolves to a path inside the worktree, or the result file would be
+  written inside it.
 - **RES-01 Exclusions.** `--exclude POOL`, repeatable, removes that pool from the candidates
   for any job. An unknown name, or a pin to an excluded pool, exits 75 before reserving.
 - **RES-02 Result file.** `--result-file FILE` writes, for any job that reserved a pool, one

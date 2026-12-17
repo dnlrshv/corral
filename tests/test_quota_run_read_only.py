@@ -190,6 +190,7 @@ def test_repository_configuration_has_no_effect(env, monkeypatch, repository):
     rules_file = env["repo"] / "rules.yaml"
     if repository == "rules":
         write(rules_file, rule("repo.check", "Repository text."))
+        (env["repo"] / "corral.yaml").write_text("executor_brief: {rules_file: rules.yaml}\n")
     elif repository == "malformed":
         (env["repo"] / "corral.yaml").write_text("[")
     else:
@@ -202,6 +203,8 @@ def test_repository_configuration_has_no_effect(env, monkeypatch, repository):
     assert "Personal text." in first and "Repository" not in first and first.endswith(TASK)
     assert second == TASK
     assert run_cli(env, "--pin", "alpha", "--", TASK) == (0 if repository == "rules" else 75)
+    if repository == "rules":  # The same file does reach an ordinary job.
+        assert "Repository text." in launches(env)[-1]["stdin"]
 
 
 # ----------------------------------------------------------------------------- RO-05, RO-06

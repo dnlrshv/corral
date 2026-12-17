@@ -158,6 +158,8 @@ def inside_worktree(path: Path, worktree: Path) -> bool:
 
     Resolve ``path`` first if a symlink in it matters."""
     candidate = Path(os.path.abspath(path))
+    if candidate.is_relative_to(worktree):
+        return True
     for parent in (candidate, *candidate.parents):
         try:
             if os.path.samefile(parent, worktree):
@@ -168,7 +170,7 @@ def inside_worktree(path: Path, worktree: Path) -> bool:
 
 
 def _check_overlay_outside(path: Path, workspace: Path | None) -> None:
-    if workspace is not None and inside_worktree(path.resolve(), Path(workspace)):
+    if workspace is not None and inside_worktree(path.resolve(), Path(workspace).resolve()):
         raise PermissionError("overlay must not live inside a repository workspace")
 
 

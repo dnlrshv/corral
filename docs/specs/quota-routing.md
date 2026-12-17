@@ -528,7 +528,7 @@ pools:
   refused unless the pool sets `prompt_in_argv: true`, because arguments are visible in process
   lists.
 - **Environment.** The child inherits the caller's environment, since delegation acts as the
-  user. `env` sets variables, with `~` expanded. Credential variables that would override the
+  user; a read-only job is the exception (13.11). `env` sets variables, with `~` expanded. Credential variables that would override the
   selected login are removed unless listed in `pass_env`: a default list for the supported
   providers (given in the guide) plus any extra names in `strip_env`.
 
@@ -544,6 +544,7 @@ pools:
 ```
 corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
                  [--task-key K] [--timeout DURATION] [--replay-safe] [--no-rules]
+                 [--read-only] [--exclude POOL]... [--result-file F]
                  [--dry-run | --preview-prompt]
                  (--prompt-file F | -- PROMPT...)
 ```
@@ -573,7 +574,8 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    the current worktree (a lock file in its git directory) before reserving and holds it for the
    job's duration. Concurrent
    `run` calls in the same worktree wait, or fail with `--no-wait`. To run workers in parallel,
-   give each its own worktree. `--shared-worktree` skips the lock for read-only tasks. The
+   give each its own worktree. `--read-only` (13.11) and `--shared-worktree` jobs do not
+   take the lock. The
    child runs in the worktree with stdout and stderr streamed through. `--timeout` kills the
    process group (default: none).
 5. **Exit codes.**
@@ -650,7 +652,7 @@ user and must not be group- or world-writable.
    - A pin to a pool excluded for the role, or denied for the repository, is refused; a denied
      pool never receives ordinary allocation either.
    - The child's `PATH` contains no worktree or writable entries.
-   - Two `run` calls in one worktree serialise; with separate worktrees they run in parallel.
+   - Two `run` calls that take the lock serialise in one worktree; with separate worktrees they run in parallel.
    - Outside a git worktree, `run` refuses.
    - Stripped credential variables are absent in the child.
    - Advice output contains no argv or environment values.
@@ -708,7 +710,7 @@ launched. The configuration is in the [guide](../quota.md#5-send-rules-with-each
   rules unless the pool sets `launch.rules_in_argv: true`, because other processes can see
   command-line arguments. Both print a note on stderr.
 - **RUL-08 Modes and previews.** `personal` adds the personal overlay; `all` also adds the
-  repository's `executor_brief.rules_file`. Packaged rules are never sent. Dry runs and
+  repository's `executor_brief.rules_file`, except in a read-only job (RO-04). Packaged rules are never sent. Dry runs and
   previews launch nothing and write no reservation or run record.
 
 ### 13.10 Measured usage
@@ -732,6 +734,57 @@ opt in to parsing the tool's own JSON output. The configuration is in the
 - **USE-05 Refusals in JSON.** The tools behind `claude-json-v1` and `codex-jsonl-v1` report
   some errors only on stdout. `refusal_patterns` are also matched against each error message
   in that output, even if the tool exits 0, and never against the answer.
+
+### 13.11 Read-only jobs and job results
+
+Some jobs read text an attacker may control, such as a review of an outside contribution. A
+pool can declare a second command for them, and `--read-only` runs only that command. The
+configuration, the guarantees and the harness check are in the
+[guide](../quota.md#read-only-jobs).
+
+Corral guarantees that only a launch the user declared as read-only is used, that a
+read-only job's launch environment holds the listed basic variables plus those the user
+names, and that text from the worktree is not added as instructions. The limits on the
+model's tools come from the harness and its flags. A sandbox made by Corral, checking a harness's flags or version, answer
+schemas, detecting changes to the worktree and secrets inside the worktree are out of scope.
+
+`launch.read_only` holds `argv` (required), `env`, `pass_env` and `output_format`. Every other
+setting comes from `launch`. `launch.argv`, `launch.env`, `launch.pass_env` and
+`launch.output_format` are never used for a read-only job.
+
+- **RO-01 Candidates.** With `--read-only`, only pools with a `launch.read_only` block are
+  candidates. If none is left, or `--pin` names another pool, `run` exits 75 before reserving
+  and says why. Role, repository and trust checks still apply, also to retry picks.
+- **RO-02 Command.** A read-only job runs `read_only.argv`, checked and resolved by the same
+  trust rules as `launch.argv` (13.2). Quota refusals are recognised from
+  `read_only.output_format`.
+- **RO-03 Environment.** The child's environment holds only the trusted `PATH`, `HOME`,
+  `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`, `TERM`, the entries of
+  `read_only.env`, and the variables named in `read_only.pass_env`. `strip_env` still removes
+  names. `PATH` entries from `read_only.env` pass the same trust filter.
+- **RO-04 No repository rules.** The worktree may be hostile, so `rules: all` acts as
+  `personal`, and the repository's `corral.yaml` and rules file are not opened. `off` and
+  `--no-rules` work as before.
+- **RO-05 No lock.** A read-only job does not take the worktree lock.
+- **RO-06 Visible.** The run record holds `read_only: true`, and `--dry-run` shows that the
+  job is read-only.
+- **RO-07 Own files outside.** A read-only job exits 75 before reserving if the user
+  configuration or the quota file resolves to a path inside the worktree, or the result file would be
+  written inside it.
+- **RES-01 Exclusions.** `--exclude POOL`, repeatable, removes that pool from the candidates
+  for any job. An unknown name, or a pin to an excluded pool, exits 75 before reserving.
+- **RES-02 Result file.** `--result-file FILE` writes, for any job that reserved a pool, one
+  JSON object with `job_id`, `attempt`, `pool`, `role`, `task_key`, `harness`, `tier`,
+  `read_only`, `started_at`, `ended_at`, `end_reason`, `exit_status`, `requested_model`,
+  `requested_effort`, `observed_model` and `usage` of the final attempt. It is written as a
+  private file (`0600`), replacing any existing file in one step, when `run` ends, also after
+  a refusal, timeout, interrupt or spawn failure. A failed write prints a warning and does not
+  change the exit status.
+- **RES-03 Prompt limit.** A pool may declare `launch.max_prompt_bytes`. If the delivered
+  prompt, rules included, is larger in UTF-8 bytes, that pool is not a candidate, and a pin to
+  it exits 75 before reserving. The message names the size and the limit. Without the key
+  nothing changes. Reason: one harness cut a 500 KB prompt at about 190 KB, kept the start,
+  and still exited 0, so the task at the end was lost.
 
 ## 14. Reset-aware planning
 

@@ -66,6 +66,15 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
+class ReadOnlyLaunch:
+    """``launch.read_only``: the command, environment and output format of a read-only job."""
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    pass_env: tuple[str, ...] = ()
+    output_format: str | None = None
+
+
+@dataclass(frozen=True)
 class LaunchConfig:
     """How to delegate one task to a pool (13.2). Trusted only from user configuration."""
     argv: tuple[str, ...]
@@ -83,6 +92,10 @@ class LaunchConfig:
     requested_model: str | None = None
     requested_effort: str | None = None
     output_format: str | None = None
+    read_only: ReadOnlyLaunch | None = None
+    max_prompt_bytes: int | None = None
+    # Set only on the launch derived for a ``--read-only`` job: the child gets a minimal environment.
+    read_only_job: bool = False
 
 
 @dataclass(frozen=True)
@@ -403,25 +416,19 @@ def _env_names(value: Any, what: str) -> tuple[str, ...]:
     return names
 
 
-def _launch(value: Any) -> LaunchConfig:
-    raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
-                                   "strip_env", "early_exit_seconds", "cooldown_minutes",
-                                   "rules_in_argv", "output_format", *_LAUNCH_LABELS})
+def _output_format(raw: dict) -> str | None:
     output_format = raw.get("output_format")
     if "output_format" in raw and (not isinstance(output_format, str) or output_format not in FORMATS):
         raise QuotaError("invalid launch output_format")
-    argv = raw["argv"]
-    if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
+    return output_format
+
+
+def _argv(value: Any, prompt_in_argv: bool) -> tuple[str, ...]:
+    if not isinstance(value, list) or not 0 < len(value) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
-    argv = tuple(_text(item) for item in argv)
+    argv = tuple(_text(item) for item in value)
     if argv[0] in (_PROMPT, _PROMPT_FILE):
         raise QuotaError("a prompt placeholder cannot be the executable")
-    prompt_in_argv = raw.get("prompt_in_argv", False)
-    if type(prompt_in_argv) is not bool:
-        raise QuotaError("prompt_in_argv must be true or false")
-    rules_in_argv = raw.get("rules_in_argv", False)
-    if type(rules_in_argv) is not bool:
-        raise QuotaError("rules_in_argv must be true or false")
     for item in argv:
         if (_PROMPT in item and item != _PROMPT) or (_PROMPT_FILE in item and item != _PROMPT_FILE):
             raise QuotaError("prompt placeholders must be whole arguments")
@@ -429,11 +436,32 @@ def _launch(value: Any) -> LaunchConfig:
         raise QuotaError("{prompt} in argv requires prompt_in_argv: true")
     if argv.count(_PROMPT) + argv.count(_PROMPT_FILE) > 1:
         raise QuotaError("at most one prompt placeholder")
+    return argv
+
+
+def _env(value: Any) -> dict[str, str]:
     env = {}
-    for key, item in _mapping(raw.get("env", {})).items():
+    for key, item in _mapping(value).items():
         if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
             raise QuotaError("invalid launch env name")
         env[key] = _text(item)
+    return env
+
+
+def _launch(value: Any) -> LaunchConfig:
+    raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
+                                   "strip_env", "early_exit_seconds", "cooldown_minutes",
+                                   "rules_in_argv", "output_format", "read_only", "max_prompt_bytes",
+                                   *_LAUNCH_LABELS})
+    output_format = _output_format(raw)
+    prompt_in_argv = raw.get("prompt_in_argv", False)
+    if type(prompt_in_argv) is not bool:
+        raise QuotaError("prompt_in_argv must be true or false")
+    rules_in_argv = raw.get("rules_in_argv", False)
+    if type(rules_in_argv) is not bool:
+        raise QuotaError("rules_in_argv must be true or false")
+    argv = _argv(raw["argv"], prompt_in_argv)
+    env = _env(raw.get("env", {}))
     patterns = raw.get("refusal_patterns", [])
     if not isinstance(patterns, list) or len(patterns) > MAX_ITEMS:
         raise QuotaError("refusal_patterns must be a list")
@@ -449,9 +477,19 @@ def _launch(value: Any) -> LaunchConfig:
     if not 0 < early <= 3600 or not 0 < cooldown <= 24 * 60:
         raise QuotaError("invalid launch timing")
     strip = DEFAULT_STRIP_ENV + _env_names(raw.get("strip_env", []), "strip_env")
+    read_only = None
+    if "read_only" in raw:
+        block = fields(raw["read_only"], {"argv"}, {"env", "pass_env", "output_format"})
+        read_only = ReadOnlyLaunch(_argv(block["argv"], prompt_in_argv), _env(block.get("env", {})),
+                                   _env_names(block.get("pass_env", []), "read_only.pass_env"),
+                                   _output_format(block))
+    max_prompt_bytes = raw.get("max_prompt_bytes")
+    if max_prompt_bytes is not None and (type(max_prompt_bytes) is not int or max_prompt_bytes <= 0):
+        raise QuotaError("max_prompt_bytes must be a positive whole number")
     return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
                         _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
-                        rules_in_argv, output_format=output_format,
+                        rules_in_argv, output_format=output_format, read_only=read_only,
+                        max_prompt_bytes=max_prompt_bytes,
                         **{key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw})
 
 

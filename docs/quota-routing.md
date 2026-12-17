@@ -310,6 +310,8 @@ other hysteresis.
 | `corral quota expect-reset <pool> --at <t>` | Record or replace an expected reset. Also supports `<pool> --clear` and `--list`. |
 | `corral quota snapshot [--json]` | Derived state. |
 | `corral quota advise [--role R] [--repo P] [--context C] [--format text\|json]` | Ranked advice. |
+| `corral quota outcome <job> <attempt> accepted\|rejected\|partial` | Record whether one run's work was any good (13.8). |
+| `corral quota runs [--by G,...] [--since T] [--task-key K] [--format text\|json]` | Summarise recorded runs (13.8). |
 | `corral quota serve` | Aggregator. |
 | `corral quota check` | Validate config and probe collectors (no model calls). |
 
@@ -590,6 +592,9 @@ pools:
   - any extra names in `strip_env`.
 
   No credential value is ever written to configuration, the Store or output.
+- **Labels.** The optional keys `harness`, `tier`, `requested_model` and `requested_effort` are
+  your own names for what the command runs. They are copied to the run record (13.8) and never
+  change the command. With rules on, `harness` and `tier` also select the rules to send (13.9).
 - **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
   templates or environment.
 
@@ -597,7 +602,8 @@ pools:
 
 ```
 corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
-                 [--timeout DURATION] [--replay-safe] [--dry-run]
+                 [--task-key K] [--timeout DURATION] [--replay-safe] [--no-rules]
+                 [--dry-run | --preview-prompt]
                  (--prompt-file F | -- PROMPT...)
 ```
 
@@ -638,8 +644,10 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
      count towards shares) or `refused`.
 6. **Refusal and retry.**
    - **Early refusal:** a non-zero exit within `early_exit_seconds` (default 30) whose stderr
-     matches one of the pool's `refusal_patterns`. Only that counts as a refusal before work
-     began. stdout is never matched, because model output can contain any text.
+     matches one of the pool's `refusal_patterns`. With `claude-json-v1` or `codex-jsonl-v1`, a
+     match in the error field of the JSON output also counts, even with exit 0 (13.10). Only
+     these count as a refusal before work began. Other stdout is never matched, because model
+     output can contain any text.
    - On an early refusal, `run` writes a **pool-local cooldown**, a new record kind that blocks
      only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
      engine treats it like a refusal for that pool alone; the next collection supplies the
@@ -712,6 +720,82 @@ user and must not be group- or world-writable.
    - Advice output contains no argv or environment values.
 6. **Exit codes** `75`–`78` for `run`'s own failures; otherwise the child's status passes
    through.
+
+### 13.8 Run records and outcomes
+
+`run` keeps one local record per attempt, and the caller can add whether the work was any good:
+
+```sh
+corral quota run --role review --task-key change-42 --prompt-file task.txt
+corral quota outcome a1b2c3d4e5f6 1 accepted
+corral quota runs --since 14d --by pool,role
+```
+
+- **When.** The record is written with the reservation and finished with it. Dry runs and
+  failures before a reservation write none. If the final write fails, `run` prints a warning and
+  returns the same status as without the failure.
+- **What.** Only these fields are stored:
+
+  | Group | Fields |
+  |---|---|
+  | Identity | `job_id`, `attempt`, `pool`, `role`, `context`, `task_key`, `harness`, `tier` |
+  | Timing | `started_at`, `ended_at`, `end_reason`, `exit_status` |
+  | Prompt | `prompt_bytes`, `prompt_sha256`, `rules_digest` |
+  | Settings | `requested_model`, `requested_effort`, `observed_model` |
+  | Usage | `usage` |
+  | Outcomes | `outcomes`, a list of `{at, outcome}` |
+
+  `end_reason` is `completed`, `failed`, `timeout`, `interrupted`, `refused` or `spawn_failure`.
+  It stays null if `run` itself was killed; the summary shows that as `unfinished`.
+  `exit_status` is null when the child returned no status of its own. The prompt size
+  and SHA-256 describe the delivered prompt. `rules_digest` is the SHA-256 of the rendered
+  rules sections, or null when none were sent. `observed_model` and `usage` default to null
+  and may be filled from the tool's output (13.10).
+- **Never stored:** prompt or answer text, argv, environment, paths, session IDs or provider error
+  text. Records stay in the local Store and never enter advice, the hook, the aggregator or the
+  HTTP API. A newly created state file has mode `0600`.
+- **Outcome.** `job` and `attempt` are in the status line that `run` prints. A later outcome counts
+  instead of an earlier one, which is kept. Without one the outcome is unknown, even after exit 0.
+- **Summary.** `--by` takes any of `pool`, `harness`, `model` (the requested model), `role` and
+  `tier`; `--since` takes `14d`, `12h`, `90m` or an ISO timestamp. Each group shows the number of
+  runs, end reasons, outcomes, the shares with unknown usage and unknown outcome, and usage sums
+  with the number of runs behind each.
+- **Retention.** The newest 5,000 records are kept. Reservations are separate, so this never
+  changes routing.
+
+### 13.9 Rules with each job
+
+Set `run: {rules: personal}` in the user's quota config to include the personal overlay.
+Use `all` to also include the file named by the repository's `executor_brief.rules_file`.
+The default `off` leaves the task unchanged and reads neither source. Repository configuration
+supplies only rule text. Launch settings come from the user's configuration.
+
+Rules match the role as their phase, `launch.harness` and `launch.tier` (default `standard`).
+With rules enabled, launchable pools need a harness and accept `small`, `standard` or `frontier`
+as the tier. Personal rules take precedence. Each attempt sends the selected personal and
+repository sections before the original task. A missing declared file, malformed rules, a rule
+line starting with `#` or more than 16 KiB of rendered rules causes exit 75 before reservation.
+
+Tasks starting with `/` skip rules and report it on stderr. Prompts passed as argv also skip
+rules unless the pool sets `launch.rules_in_argv: true`. Other processes can see command-line
+arguments. Use `--no-rules` to opt out for one call, `--dry-run` to see the pick, harness,
+tier and rule IDs, or `--preview-prompt` to print the exact prompt bytes. Dry runs and previews
+launch nothing and write no reservation or run record.
+
+### 13.10 Measured usage
+
+For a launch that starts a fresh session, set `launch.output_format` to
+`claude-json-v1`, `codex-jsonl-v1` or `agy-json-v1`. Add the tool's JSON flag to
+`launch.argv` yourself. Streaming stdout is disabled for that launch. Corral buffers
+up to 8 MiB and prints the final answer, recording available token counts and an observed
+model if the output identifies one. On overflow it passes stdout through as it arrives.
+Unexpected output, timeouts and interrupts pass through the raw bytes with usage left
+unknown. If Corral itself is terminated, buffered output is lost. Stderr still streams and
+the run's exit status is preserved.
+
+The tools behind `claude-json-v1` and `codex-jsonl-v1` report some errors only on stdout. So
+that quota refusals are still recognised, `refusal_patterns` are also matched against each
+error message in that output, even if the tool exits 0, and never against the answer.
 
 ## 14. Reset-aware planning
 

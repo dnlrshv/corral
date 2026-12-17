@@ -227,7 +227,7 @@ def validate_refusal(value: Any) -> dict:
     }
 
 
-def load_json(raw: bytes, *, limit: int) -> Any:
+def load_json(raw: bytes | bytearray, *, limit: int) -> Any:
     """Decode bounded JSON, rejecting duplicate keys and non-JSON numeric constants."""
     def unique(pairs: list[tuple[str, Any]]) -> dict:
         result = {}

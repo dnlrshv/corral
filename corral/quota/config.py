@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from corral.quota.endpoint import aggregator_url, bind_host, bind_port
+from corral.quota.run_output import FORMATS
 from corral.quota.schema import KINDS, MAX_ITEMS, SCHEMA_VERSION, WINDOW_MINUTES, QuotaError
 from corral.quota.schema import fields, number, safe_alias
 from corral.redaction import check_outbound_safe
@@ -53,12 +54,14 @@ class CollectorConfig:
 
 
 MODES = ("separated", "pooled")
+RULES_MODES = ("off", "personal", "all")
 DEFAULT_STRIP_ENV = (
     "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
     "GEMINI_API_KEY", "GOOGLE_API_KEY", "DASHSCOPE_API_KEY",
 )
 _PROMPT = "{prompt}"
 _PROMPT_FILE = "{prompt_file}"
+_LAUNCH_LABELS = ("harness", "tier", "requested_model", "requested_effort")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -73,6 +76,13 @@ class LaunchConfig:
     strip_env: tuple[str, ...] = DEFAULT_STRIP_ENV
     early_exit_seconds: float = 30.0
     cooldown_minutes: float = 15.0
+    rules_in_argv: bool = False
+    # Labels for attempt records. They never change the command; harness and tier also select rules.
+    harness: str | None = None
+    tier: str | None = None
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    output_format: str | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +150,7 @@ class QuotaConfig:
     aggregator: AggregatorConfig = field(default_factory=AggregatorConfig)
     mode: str = "separated"
     mode_by_repository: dict[str, str] = field(default_factory=dict)
+    rules: str = "off"
     display: DisplayConfig = field(default_factory=DisplayConfig)
 
 
@@ -286,7 +297,7 @@ def _display(value: Any) -> DisplayConfig:
 def _parse(raw: Any, root: Path) -> QuotaConfig:
     data = fields(raw, {"schema_version", "accounts", "pools"}, {
         "default_context", "contexts", "constraints", "engine", "role_preferences", "aggregator",
-        "mode", "display",
+        "mode", "run", "display",
     })
     if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
         raise QuotaError("unsupported quota config schema version")
@@ -298,6 +309,11 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     mode = data.get("mode", "separated")
     if mode not in MODES:
         raise QuotaError("mode must be separated or pooled")
+    rules = fields(data.get("run", {}), set(), {"rules"}).get("rules", "off")
+    if rules is False:  # YAML reads a bare ``off`` as false.
+        rules = "off"
+    if rules not in RULES_MODES:
+        raise QuotaError("run.rules must be off, personal or all")
     mode_by_repository = {}
     for repo, value in _mapping(contexts.get("mode_by_repository", {})).items():
         repo = safe_alias(repo).casefold()
@@ -371,7 +387,7 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
     return QuotaConfig(
         accounts, pools, profile_pools, lengths, repositories, default_context,
         engine, preferences, _aggregator(data.get("aggregator", {}), pools),
-        mode, mode_by_repository, _display(data.get("display")),
+        mode, mode_by_repository, rules, _display(data.get("display")),
     )
 
 
@@ -386,7 +402,11 @@ def _env_names(value: Any, what: str) -> tuple[str, ...]:
 
 def _launch(value: Any) -> LaunchConfig:
     raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
-                                   "strip_env", "early_exit_seconds", "cooldown_minutes"})
+                                   "strip_env", "early_exit_seconds", "cooldown_minutes",
+                                   "rules_in_argv", "output_format", *_LAUNCH_LABELS})
+    output_format = raw.get("output_format")
+    if "output_format" in raw and (not isinstance(output_format, str) or output_format not in FORMATS):
+        raise QuotaError("invalid launch output_format")
     argv = raw["argv"]
     if not isinstance(argv, list) or not 0 < len(argv) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
@@ -396,6 +416,9 @@ def _launch(value: Any) -> LaunchConfig:
     prompt_in_argv = raw.get("prompt_in_argv", False)
     if type(prompt_in_argv) is not bool:
         raise QuotaError("prompt_in_argv must be true or false")
+    rules_in_argv = raw.get("rules_in_argv", False)
+    if type(rules_in_argv) is not bool:
+        raise QuotaError("rules_in_argv must be true or false")
     for item in argv:
         if (_PROMPT in item and item != _PROMPT) or (_PROMPT_FILE in item and item != _PROMPT_FILE):
             raise QuotaError("prompt placeholders must be whole arguments")
@@ -424,7 +447,9 @@ def _launch(value: Any) -> LaunchConfig:
         raise QuotaError("invalid launch timing")
     strip = DEFAULT_STRIP_ENV + _env_names(raw.get("strip_env", []), "strip_env")
     return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
-                        _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown)
+                        _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
+                        rules_in_argv, output_format=output_format,
+                        **{key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw})
 
 
 def _repository_policy(value: Any) -> RepositoryPolicy:

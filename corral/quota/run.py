@@ -8,6 +8,7 @@ user, in the current git worktree, holding a per-worktree lock.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import re
 import selectors
@@ -24,19 +25,22 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from corral.execution.store import Store
 from corral.quota.advice import HISTORY_LIMIT
 from corral.quota.aging import Aging
 from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
-from corral.quota.schema import QuotaError, number, safe_alias
-from corral.quota.store import QuotaStore, pick_pool
+from corral.quota.run_output import RunOutput, read_errors, read_output
+from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, select_rules
+from corral.quota.schema import QuotaError, iso, number, safe_alias
+from corral.quota.store import QuotaStore, open_store, pick_pool
+from corral.rules import RuleRecord
 
 EXIT_NO_POOL = 75
 EXIT_SPAWN = 76
 EXIT_REFUSED = 77
 EXIT_TIMEOUT = 78
+MAX_STDOUT = 8 * 1024 * 1024
 
 
 class RunError(Exception):
@@ -219,14 +223,55 @@ def _kill_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def _write_stdout(data: bytes | bytearray) -> None:
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        # The caller stopped reading: keep draining, and keep Python's own final flush from
+        # replacing the exit status.
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), sys.stdout.fileno())
+    except (OSError, AttributeError):
+        pass
+
+
+def _leftover(pipe):
+    """What a finished child left in its pipe, without waiting for a descendant that holds it."""
+    if pipe is None or pipe.closed:
+        return
+    os.set_blocking(pipe.fileno(), False)
+    try:
+        for _ in range(128):  # 1 MiB, more than a pipe holds
+            if not (chunk := os.read(pipe.fileno(), 8192)):
+                return
+            yield chunk
+    except BlockingIOError:
+        pass
+
+
 def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout: float | None,
-            early: float) -> tuple[int, float, bytes]:
-    """Feed stdin and stream stderr without letting either pipe delay the deadline."""
+            early: float, output: bytearray | None) -> tuple[int, float, bytes]:
+    """Feed stdin and drain the output pipes while monitoring the deadline."""
     pending = memoryview(data or b"")
     captured = bytearray()
     ended = None
+
+    def take(chunk: bytes) -> None:
+        nonlocal output
+        if output is not None and len(output) + len(chunk) <= MAX_STDOUT:
+            output.extend(chunk)
+            return
+        if output is not None:
+            chunk = bytes(output) + chunk
+            output.clear()  # Before writing, so that an interrupt cannot print it again.
+            output = None
+        _write_stdout(chunk)
+
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stderr, selectors.EVENT_READ)
+        if proc.stdout is not None:
+            selector.register(proc.stdout, selectors.EVENT_READ)
         if proc.stdin is not None:
             os.set_blocking(proc.stdin.fileno(), False)
             selector.register(proc.stdin, selectors.EVENT_WRITE)
@@ -238,7 +283,7 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                     ended = now
                 # A background descendant may still hold the pipe. Drain output already
                 # in flight without waiting indefinitely for a descendant's EOF.
-                if proc.stderr.closed or now >= ended + 0.2:
+                if (proc.stderr.closed and (proc.stdout is None or proc.stdout.closed)) or now >= ended + 0.2:
                     break
             elif timeout is not None and now - started >= timeout:
                 raise RunError(EXIT_TIMEOUT, "the task exceeded --timeout")
@@ -269,6 +314,9 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
                         continue
+                    if key.fileobj is proc.stdout:
+                        take(chunk)
+                        continue
                     if (ended or now) - started <= early:
                         captured.extend(chunk)
                     try:
@@ -276,14 +324,18 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         sys.stderr.buffer.flush()
                     except (OSError, AttributeError):
                         pass  # Keep draining even if the caller closed stderr.
+    for chunk in _leftover(proc.stdout):  # A slow caller may have used up the drain time above.
+        take(chunk)
     return code, ended - started, bytes(captured)
 
 
 def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
-                env: dict[str, str], timeout: float | None, lock_fd: int | None) -> tuple[int, float, bytes]:
-    """Run one attempt, returning its wait status, duration, and early stderr."""
+                env: dict[str, str], timeout: float | None,
+                lock_fd: int | None) -> tuple[int, float, bytes, list[str], RunOutput | None]:
+    """Run one attempt and report its status, duration, early stderr, reported errors and measured output."""
     argv = [executable, *launch.argv[1:]]
     prompt_file = None
+    output = bytearray() if launch.output_format is not None else None
     stdin_data: bytes | None = prompt.encode()
     try:
         try:
@@ -301,27 +353,40 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                                     # A live worker keeps the lock even if Corral dies.
                                     pass_fds=() if lock_fd is None else (lock_fd,),
                                     stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-                                    stdout=None, stderr=subprocess.PIPE)
+                                    stdout=subprocess.PIPE if output is not None else None, stderr=subprocess.PIPE)
         except (OSError, ValueError):
             raise RunError(EXIT_SPAWN, "the launch command could not be started") from None
         with proc:
             try:
-                return _stream(proc, stdin_data, started, timeout,
-                               launch.early_exit_seconds if launch.refusal_patterns else 0)
+                code, seconds, stderr = _stream(proc, stdin_data, started, timeout,
+                                               launch.early_exit_seconds if launch.refusal_patterns else 0, output)
+                measured = read_output(launch.output_format, output) if output and code != -signal.SIGINT else None
             except BaseException:
                 _kill_group(proc)
+                if output:
+                    _write_stdout(output)
+                for chunk in _leftover(proc.stdout):
+                    _write_stdout(chunk)
                 raise
+            if measured is not None:
+                answer = measured.answer if measured.answer.endswith("\n") else measured.answer + "\n"
+                _write_stdout(answer.encode())
+            elif output:
+                _write_stdout(output)
+            errors = read_errors(launch.output_format, output) if output and measured is None else []
+            return code, seconds, stderr, errors, measured
     finally:
         if prompt_file:
             Path(prompt_file).unlink(missing_ok=True)
 
 
-def early_refusal(launch: LaunchConfig, code: int, seconds: float, stderr: bytes) -> bool:
-    """A refusal before work began: quick non-zero exit with a refusal pattern on stderr."""
-    if code <= 0 or seconds > launch.early_exit_seconds:
+def early_refusal(launch: LaunchConfig, code: int, seconds: float, stderr: bytes, errors: list[str]) -> bool:
+    """A refusal before work began: a quick exit with a refusal pattern in the tool's errors."""
+    if code < 0 or seconds > launch.early_exit_seconds:
         return False
-    text = stderr.decode("utf-8", "replace")
-    return any(re.search(pattern, text, re.IGNORECASE) for pattern in launch.refusal_patterns)
+    # Stderr of a successful run proves nothing, but a reported error does, even with exit 0.
+    texts = [*errors, stderr.decode("utf-8", "replace")] if code else errors
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in launch.refusal_patterns for text in texts)
 
 
 # ----------------------------------------------------------------------------- command
@@ -331,8 +396,25 @@ def _status(pool: str, attempt: int, job_id: str, outcome: str) -> None:
     print(f"corral: ran on {pool} (attempt {attempt}, job {job_id}), {outcome}", file=sys.stderr)
 
 
+def _run_row(launch: LaunchConfig, pool: str, job_id: str, attempt: int, prompt: str,
+             started_at: str, rules: str, **labels: str | None) -> dict:
+    """A new attempt record: labels, sizes and digests, never content (REC-02)."""
+    data = prompt.encode()
+    return {
+        "job_id": job_id, "attempt": attempt, "pool": pool, **labels,
+        "harness": launch.harness,
+        "started_at": started_at, "ended_at": None, "end_reason": None, "exit_status": None,
+        "prompt_bytes": len(data), "prompt_sha256": hashlib.sha256(data).hexdigest(),
+        "rules_digest": hashlib.sha256(rules.encode()).hexdigest() if rules else None,
+        "requested_model": launch.requested_model, "requested_effort": launch.requested_effort,
+        "observed_model": None, "usage": None, "outcomes": [],
+    }
+
+
 def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str, str],
-              store: QuotaStore | None, prompt: str, top: Path, lock_fd: int | None, now_fn) -> int:
+              rules: dict[str, tuple[RuleRecord, ...]], store: QuotaStore | None,
+              task: str, task_key: str | None, top: Path,
+              lock_fd: int | None, now_fn) -> int:
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     context = resolve_context(config, request)
@@ -340,6 +422,16 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         safe_alias(context)
     job_id = uuid.uuid4().hex[:12]
     excluded: set[str] = set()
+    read_only = args.dry_run or args.preview_prompt
+
+    def skip_rules(pid: str) -> str | None:
+        if rules.get(pid):
+            if task.startswith("/"):
+                return "task starts with /"
+            launch = config.pools[pid].launch
+            if "{prompt}" in launch.argv and not launch.rules_in_argv:
+                return "launch.rules_in_argv is required to send rules on the command line"
+        return None
 
     def pick(attempt: int, pin: str | None, *, write: bool) -> str | None:
         now = now_fn()
@@ -361,40 +453,77 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
 
         if store is None:
             return pick_pool(targets([], None), {})
+
+        def run_row(pid):
+            launch = config.pools[pid].launch
+            prefix = "" if skip_rules(pid) else render_rules(rules.get(pid, ()))
+            return _run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
+                            role=request.role, context=context, task_key=task_key,
+                            tier=launch.tier or ("standard" if pid in rules else None))
+
         return store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
-                             role=request.role, context=context, at=now, params=params, write=write)
+                             role=request.role, context=context, at=now, params=params, write=write,
+                             run=run_row)
+
+    def finish(attempt: int, status: str, reason: str, exit_status: int | None = None, *,
+               cooldown: float | None = None, measured: RunOutput | None = None) -> bool:
+        now = now_fn()
+        try:
+            store.set_reservation_status(
+                job_id, attempt, status,
+                cooldown=None if cooldown is None else (now + timedelta(minutes=cooldown), now),
+                run={"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status,
+                     "usage": measured.usage if measured else None,
+                     "observed_model": measured.observed_model if measured else None})
+        except (OSError, sqlite3.Error):
+            print("corral: warning: could not record the end of this run", file=sys.stderr)
+            return False
+        return True
 
     for attempt in (1, 2):
-        pool_id = pick(attempt, request.pin, write=not args.dry_run)
+        pool_id = pick(attempt, request.pin, write=not read_only)
         if pool_id is None:
             if attempt == 2:
                 return EXIT_REFUSED
             raise RunError(EXIT_NO_POOL, "no launchable pool is available")
+        launch = config.pools[pool_id].launch
+        skip = skip_rules(pool_id)
+        selected = () if skip else rules.get(pool_id, ())
+        if skip:
+            print(f"corral: skipping rules on {pool_id}: {skip}", file=sys.stderr)
+        if args.preview_prompt:
+            sys.stdout.buffer.write(render_prompt(render_rules(selected), task).encode())
+            return 0
         if args.dry_run:
-            print(f"corral: would run on {pool_id} ({effective_mode(config, request)} mode)",
+            ids = ", ".join(rule.id for rule in selected) or "none"
+            print(f"corral: would run on {pool_id} ({effective_mode(config, request)} mode), "
+                  f"harness {launch.harness or 'none'}, tier {launch.tier or 'standard'}, rules {ids}",
                   file=sys.stderr)
             return 0
-        launch = config.pools[pool_id].launch
+        prompt = render_prompt(render_rules(selected), task)
         try:
-            code, seconds, stderr = launch_once(launch, executables[pool_id], prompt, top,
-                                                child_env(launch, top), args.timeout, lock_fd)
+            code, seconds, stderr, errors, measured = launch_once(
+                launch, executables[pool_id], prompt, top, child_env(launch, top), args.timeout, lock_fd)
         except RunError as exc:
-            store.set_reservation_status(job_id, attempt, "cancelled" if exc.code == EXIT_SPAWN
-                                         else "failed")
+            if exc.code == EXIT_SPAWN:
+                finish(attempt, "cancelled", "spawn_failure")
+            else:
+                finish(attempt, "failed", "timeout")
             _status(pool_id, attempt, job_id, str(exc))
             return exc.code
         except KeyboardInterrupt:
-            store.set_reservation_status(job_id, attempt, "failed")
+            finish(attempt, "failed", "interrupted")
             _status(pool_id, attempt, job_id, "interrupted")
             return 130
         except (OSError, ValueError):
-            store.set_reservation_status(job_id, attempt, "failed")
+            finish(attempt, "failed", "failed")
             _status(pool_id, attempt, job_id, "could not finish reading the launch result")
             return EXIT_SPAWN
-        if early_refusal(launch, code, seconds, stderr):
-            now = now_fn()
-            until = now + timedelta(minutes=launch.cooldown_minutes)
-            store.set_reservation_status(job_id, attempt, "refused", cooldown=(until, now))
+        if early_refusal(launch, code, seconds, stderr, errors):
+            if not finish(attempt, "refused", "refused", code, cooldown=launch.cooldown_minutes, measured=measured):
+                # The Store is unusable, so neither a retry nor a next pick is possible.
+                _status(pool_id, attempt, job_id, "quota refusal, not retried")
+                return EXIT_REFUSED
             excluded.add(pool_id)
             if args.replay_safe and not request.pin and attempt == 1:
                 _status(pool_id, attempt, job_id, "quota refusal, retrying if another pool is available")
@@ -402,8 +531,9 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             next_pool = pick(attempt + 1, None, write=False)
             _status(pool_id, attempt, job_id, f"quota refusal, not retried (next pick: {next_pool or 'none'})")
             return EXIT_REFUSED
-        store.set_reservation_status(job_id, attempt, "completed" if code == 0 else "failed")
         status = code if code >= 0 else 128 - code
+        ending = "completed" if code == 0 else "failed"
+        finish(attempt, ending, ending, status, measured=measured)
         _status(pool_id, attempt, job_id, f"exit {status}")
         return status
     return EXIT_REFUSED
@@ -427,8 +557,10 @@ def run(args, db_path: Path, now_fn) -> int:
             raise RunError(EXIT_NO_POOL, "--timeout must be positive")
         role = safe_alias(args.role) if args.role is not None else None
         context = safe_alias(args.context) if args.context is not None else None
+        task_key = safe_alias(args.task_key) if args.task_key is not None else None
         request = Request(role=role, context=context, repo=repo, pin=args.pin)
-        lock = nullcontext() if args.dry_run or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
+        read_only = args.dry_run or args.preview_prompt
+        lock = nullcontext() if read_only or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
         # Do not reserve against stale state while waiting for another job in this worktree.
         with lock as acquired:
             trusted = trusted_path_entries(os.environ.get("PATH", ""), top)
@@ -445,11 +577,19 @@ def run(args, db_path: Path, now_fn) -> int:
                 raise RunError(EXIT_NO_POOL, "the pinned pool is not launchable or not allowed here")
             if not executables:
                 raise RunError(EXIT_NO_POOL, "no launchable pool is allowed for this request")
+            layers = load_run_rules("off" if args.no_rules else config.rules, top)
+            rules = {}
+            if layers is not None:
+                for pid in executables:
+                    launch = config.pools[pid].launch
+                    rules[pid] = select_rules(layers, repo=repo, worktree=top, role=role,
+                                              harness=launch.harness, tier=launch.tier or "standard")
             store = None
-            if not args.dry_run or db_path.exists():
-                store = QuotaStore(Store(db_path, read_only=args.dry_run))
+            if not read_only or db_path.exists():
+                store = QuotaStore(open_store(db_path, read_only=read_only))
             lock_fd = None if acquired is None else acquired.handle.fileno()
-            return _delegate(args, config, request, executables, store, prompt, top, lock_fd, now_fn)
+            return _delegate(args, config, request, executables, rules, store, prompt, task_key,
+                             top, lock_fd, now_fn)
     except RunError as exc:
         print(f"corral: {exc}", file=sys.stderr)
         return exc.code
@@ -472,10 +612,14 @@ def add_run_parser(commands):
     scope.add_argument("--context")
     parser.add_argument("--pin", help="Run on this pool (must be launchable and allowed)")
     parser.add_argument("--size", type=float, default=1.0, help="Relative job size (default 1)")
+    parser.add_argument("--task-key", help="Your own label for the task, kept in the run record")
     parser.add_argument("--timeout", type=float, help="Seconds before the task is stopped")
     parser.add_argument("--replay-safe", action="store_true",
                         help="The task may run twice: retry once on a quota refusal")
-    parser.add_argument("--dry-run", action="store_true", help="Show the pick; launch nothing")
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument("--dry-run", action="store_true", help="Show the pick and rules; launch nothing")
+    preview.add_argument("--preview-prompt", action="store_true", help="Print the prompt; launch nothing")
+    parser.add_argument("--no-rules", action="store_true", help="Skip rules for this job")
     parser.add_argument("--no-wait", action="store_true",
                         help="Fail instead of waiting for another run in this worktree")
     parser.add_argument("--shared-worktree", action="store_true",

@@ -58,7 +58,11 @@ role_preferences:
 # Pooled mode and delegation (docs/quota-routing.md section 13). Launch commands are read only
 # from your own ~/.config/corral configuration, never from a repository.
 # mode: pooled
+# run: {rules: off}  # personal adds the overlay; all also adds repository rules
 # pools:
 #   pool-a:
-#     launch: {argv: [vendor-cli, -p], env: {VENDOR_CONFIG_DIR: "~/.vendor-a"},
+#     launch: {argv: [vendor-cli, -p], harness: vendor-cli, tier: standard,
 #              refusal_patterns: ["usage limit"]}
+#   pool-b:
+#     # Fresh sessions only. Add the tool's JSON flag to argv. Stdout stops streaming.
+#     launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}

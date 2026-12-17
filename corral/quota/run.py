@@ -2,7 +2,8 @@
 
 Launch commands are executable configuration, so they are read only from the user's own
 configuration and only resolve to trusted executables (13.2, 13.6). The child acts as the
-user, in the current git worktree, holding a per-worktree lock.
+user, in the current git worktree, holding a per-worktree lock. A ``--read-only`` job runs
+the pool's ``launch.read_only`` command instead (13.11, ``corral.quota.read_only``).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from corral.quota.aging import Aging
 from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
+from corral.quota.read_only import inherited_env, read_only_config, refuse_paths_inside, write_result
 from corral.quota.run_output import RunOutput, read_errors, read_output
 from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, select_rules
 from corral.quota.schema import QuotaError, iso, number, safe_alias
@@ -80,7 +82,8 @@ def trusted_config_path(explicit: Path | None) -> Path:
     return path.resolve()
 
 
-def load_trusted_config(path: Path) -> QuotaConfig:
+def trusted_quota_file(path: Path) -> Path:
+    """The quota file named by the user's own corral.yaml, after the ownership checks (13.6)."""
     import yaml
 
     if not _safe_owner(path):
@@ -96,7 +99,7 @@ def load_trusted_config(path: Path) -> QuotaConfig:
     quota_file = (path.parent / Path(document.get("quota_file", "quota.yaml")).expanduser()).resolve()
     if not quota_file.is_file() or not _safe_owner(quota_file):
         raise RunError(EXIT_NO_POOL, "quota file must exist, be owned by you and not group/world-writable")
-    return load_quota_config(quota_file)
+    return quota_file
 
 
 def trusted_path_entries(path_value: str, worktree: Path) -> list[str]:
@@ -203,7 +206,7 @@ class WorktreeLock:
 
 
 def child_env(launch: LaunchConfig, worktree: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    env = inherited_env(launch)
     env.update({key: os.path.expanduser(value) for key, value in launch.env.items()})
     for name in launch.strip_env:
         if name not in launch.pass_env:
@@ -402,7 +405,7 @@ def _run_row(launch: LaunchConfig, pool: str, job_id: str, attempt: int, prompt:
     data = prompt.encode()
     return {
         "job_id": job_id, "attempt": attempt, "pool": pool, **labels,
-        "harness": launch.harness,
+        "harness": launch.harness, "read_only": launch.read_only_job,
         "started_at": started_at, "ended_at": None, "end_reason": None, "exit_status": None,
         "prompt_bytes": len(data), "prompt_sha256": hashlib.sha256(data).hexdigest(),
         "rules_digest": hashlib.sha256(rules.encode()).hexdigest() if rules else None,
@@ -411,10 +414,25 @@ def _run_row(launch: LaunchConfig, pool: str, job_id: str, attempt: int, prompt:
     }
 
 
+def _skip_rules(launch: LaunchConfig, rules: tuple[RuleRecord, ...], task: str) -> str | None:
+    """Why rules are not sent to this pool, or None."""
+    if rules:
+        if task.startswith("/"):
+            return "task starts with /"
+        if "{prompt}" in launch.argv and not launch.rules_in_argv:
+            return "launch.rules_in_argv is required to send rules on the command line"
+    return None
+
+
+def _delivered(launch: LaunchConfig, rules: tuple[RuleRecord, ...], task: str) -> str:
+    return render_prompt("" if _skip_rules(launch, rules, task) else render_rules(rules), task)
+
+
 def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str, str],
               rules: dict[str, tuple[RuleRecord, ...]], store: QuotaStore | None,
               task: str, task_key: str | None, top: Path,
-              lock_fd: int | None, now_fn) -> int:
+              lock_fd: int | None, now_fn, reserved: dict) -> int:
+    """Pick, reserve and launch. ``reserved`` receives the record of the latest reserved attempt."""
     params = EngineParams.from_engine(config.engine)
     aging = Aging.from_engine(config.engine)
     context = resolve_context(config, request)
@@ -422,16 +440,10 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         safe_alias(context)
     job_id = uuid.uuid4().hex[:12]
     excluded: set[str] = set()
-    read_only = args.dry_run or args.preview_prompt
+    preview = args.dry_run or args.preview_prompt
 
     def skip_rules(pid: str) -> str | None:
-        if rules.get(pid):
-            if task.startswith("/"):
-                return "task starts with /"
-            launch = config.pools[pid].launch
-            if "{prompt}" in launch.argv and not launch.rules_in_argv:
-                return "launch.rules_in_argv is required to send rules on the command line"
-        return None
+        return _skip_rules(config.pools[pid].launch, rules.get(pid, ()), task)
 
     def pick(attempt: int, pin: str | None, *, write: bool) -> str | None:
         now = now_fn()
@@ -457,9 +469,11 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         def run_row(pid):
             launch = config.pools[pid].launch
             prefix = "" if skip_rules(pid) else render_rules(rules.get(pid, ()))
-            return _run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
-                            role=request.role, context=context, task_key=task_key,
-                            tier=launch.tier or ("standard" if pid in rules else None))
+            reserved.clear()
+            reserved.update(_run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
+                                     role=request.role, context=context, task_key=task_key,
+                                     tier=launch.tier or ("standard" if pid in rules else None)))
+            return dict(reserved)
 
         return store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
                              role=request.role, context=context, at=now, params=params, write=write,
@@ -468,20 +482,21 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
     def finish(attempt: int, status: str, reason: str, exit_status: int | None = None, *,
                cooldown: float | None = None, measured: RunOutput | None = None) -> bool:
         now = now_fn()
+        ending = {"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status,
+                  "usage": measured.usage if measured else None,
+                  "observed_model": measured.observed_model if measured else None}
+        reserved.update(ending)
         try:
             store.set_reservation_status(
                 job_id, attempt, status,
-                cooldown=None if cooldown is None else (now + timedelta(minutes=cooldown), now),
-                run={"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status,
-                     "usage": measured.usage if measured else None,
-                     "observed_model": measured.observed_model if measured else None})
+                cooldown=None if cooldown is None else (now + timedelta(minutes=cooldown), now), run=ending)
         except (OSError, sqlite3.Error):
             print("corral: warning: could not record the end of this run", file=sys.stderr)
             return False
         return True
 
     for attempt in (1, 2):
-        pool_id = pick(attempt, request.pin, write=not read_only)
+        pool_id = pick(attempt, request.pin, write=not preview)
         if pool_id is None:
             if attempt == 2:
                 return EXIT_REFUSED
@@ -496,7 +511,8 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             return 0
         if args.dry_run:
             ids = ", ".join(rule.id for rule in selected) or "none"
-            print(f"corral: would run on {pool_id} ({effective_mode(config, request)} mode), "
+            kind = "read-only " if launch.read_only_job else ""
+            print(f"corral: would run {kind}on {pool_id} ({effective_mode(config, request)} mode), "
                   f"harness {launch.harness or 'none'}, tier {launch.tier or 'standard'}, rules {ids}",
                   file=sys.stderr)
             return 0
@@ -541,8 +557,20 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
 
 def run(args, db_path: Path, now_fn) -> int:
     try:
-        config = load_trusted_config(trusted_config_path(args.config))
+        config_path = trusted_config_path(args.config)
+        quota_file = trusted_quota_file(config_path)
+        config = load_quota_config(quota_file)
         top, git_dir, repo = current_worktree(Path.cwd().resolve())
+        if args.read_only:
+            paths = {"user configuration": config_path, "quota file": quota_file}
+            if args.result_file:
+                paths["result file"] = Path(args.result_file)
+            refuse_paths_inside(top, paths)
+            config = read_only_config(config, args.pin)
+        unknown = [name for name in args.exclude if name not in config.pools]
+        if unknown or args.pin in args.exclude:
+            raise RunError(EXIT_NO_POOL, "--exclude names an unknown pool" if unknown
+                           else "the pinned pool is excluded")
         if repo is None:
             raise RunError(EXIT_NO_POOL, "could not identify the current worktree's origin repository")
         if args.repo and args.repo.casefold() != repo.casefold():
@@ -559,14 +587,15 @@ def run(args, db_path: Path, now_fn) -> int:
         context = safe_alias(args.context) if args.context is not None else None
         task_key = safe_alias(args.task_key) if args.task_key is not None else None
         request = Request(role=role, context=context, repo=repo, pin=args.pin)
-        read_only = args.dry_run or args.preview_prompt
-        lock = nullcontext() if read_only or args.shared_worktree else WorktreeLock(git_dir, not args.no_wait)
+        preview = args.dry_run or args.preview_prompt
+        unlocked = preview or args.shared_worktree or args.read_only
+        lock = nullcontext() if unlocked else WorktreeLock(git_dir, not args.no_wait)
         # Do not reserve against stale state while waiting for another job in this worktree.
         with lock as acquired:
             trusted = trusted_path_entries(os.environ.get("PATH", ""), top)
             executables = {}
             for pid, pool in config.pools.items():
-                if pool.launch is None or not pool.repositories.permits(repo) \
+                if pool.launch is None or pid in args.exclude or not pool.repositories.permits(repo) \
                         or preference(config, role, pid) <= 0:
                     continue
                 try:
@@ -584,12 +613,28 @@ def run(args, db_path: Path, now_fn) -> int:
                     launch = config.pools[pid].launch
                     rules[pid] = select_rules(layers, repo=repo, worktree=top, role=role,
                                               harness=launch.harness, tier=launch.tier or "standard")
+            for pid in list(executables):  # RES-03: a harness that cuts long prompts gets none.
+                limit = config.pools[pid].launch.max_prompt_bytes
+                size = len(_delivered(config.pools[pid].launch, rules.get(pid, ()), prompt).encode())
+                if limit is not None and size > limit:
+                    message = f"the prompt is {size} bytes, over {pid}'s max_prompt_bytes of {limit}"
+                    if pid == args.pin:
+                        raise RunError(EXIT_NO_POOL, message)
+                    print(f"corral: skipping {pid}: {message}", file=sys.stderr)
+                    del executables[pid]
+            if not executables:
+                raise RunError(EXIT_NO_POOL, "no launchable pool is allowed for this request")
             store = None
-            if not read_only or db_path.exists():
-                store = QuotaStore(open_store(db_path, read_only=read_only))
+            if not preview or db_path.exists():
+                store = QuotaStore(open_store(db_path, read_only=preview))
             lock_fd = None if acquired is None else acquired.handle.fileno()
-            return _delegate(args, config, request, executables, rules, store, prompt, task_key,
-                             top, lock_fd, now_fn)
+            reserved: dict = {}
+            try:
+                return _delegate(args, config, request, executables, rules, store, prompt, task_key,
+                                 top, lock_fd, now_fn, reserved)
+            finally:
+                if args.result_file and reserved:  # RES-02: only a job that reserved a pool.
+                    write_result(Path(args.result_file), reserved)
     except RunError as exc:
         print(f"corral: {exc}", file=sys.stderr)
         return exc.code
@@ -624,6 +669,11 @@ def add_run_parser(commands):
                         help="Fail instead of waiting for another run in this worktree")
     parser.add_argument("--shared-worktree", action="store_true",
                         help="Read-only task: do not take the worktree lock")
+    parser.add_argument("--read-only", action="store_true",
+                        help="Run only pools' launch.read_only commands, with a minimal environment")
+    parser.add_argument("--exclude", action="append", default=[], metavar="POOL",
+                        help="Never run on this pool (repeatable)")
+    parser.add_argument("--result-file", help="Write the final attempt's record here as JSON")
     parser.add_argument("--prompt-file")
     parser.add_argument("prompt", nargs="*")
     return parser

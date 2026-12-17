@@ -22,7 +22,7 @@ from test_quota_engine import NOW  # noqa: E402
 from test_quota_run import env, run_cli, store, trusted_tmp_path  # noqa: E402, F401
 
 FIELDS = {
-    "job_id", "attempt", "pool", "role", "context", "task_key", "harness", "tier",
+    "job_id", "attempt", "pool", "role", "context", "task_key", "harness", "tier", "read_only",
     "started_at", "ended_at", "end_reason", "exit_status", "prompt_bytes", "prompt_sha256", "rules_digest",
     "requested_model", "requested_effort", "observed_model", "usage", "outcomes",
 }
@@ -74,7 +74,7 @@ def test_each_ending_gives_one_complete_row(env, monkeypatch, mode, args, code, 
     assert (row["end_reason"], row["exit_status"]) == (reason, exit_status)
     assert row["started_at"] == reservation["at"] and row["ended_at"]
     assert (row["pool"], row["role"], row["context"], row["task_key"]) == ("alpha", "review", "personal", "change-42")
-    assert (row["harness"], row["tier"]) == ("tool-a", "high")
+    assert (row["harness"], row["tier"], row["read_only"]) == ("tool-a", "high", False)
     assert (row["requested_model"], row["requested_effort"]) == ("vendor/model-a", "level-2")
     assert row["prompt_bytes"] == 5 and row["prompt_sha256"] == hashlib.sha256("täsk".encode()).hexdigest()
     assert row["rules_digest"] is row["observed_model"] is row["usage"] is None and row["outcomes"] == []

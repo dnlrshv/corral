@@ -62,7 +62,9 @@ role_preferences:
 # pools:
 #   pool-a:
 #     launch: {argv: [vendor-cli, -p], harness: vendor-cli, tier: standard,
-#              refusal_patterns: ["usage limit"]}
+#              refusal_patterns: ["usage limit"],
+#              # For --read-only jobs: a command whose tools only read (docs/quota.md).
+#              read_only: {argv: [vendor-cli, -p, --read-only-flags]}}
 #   pool-b:
 #     # Fresh sessions only. Add the tool's JSON flag to argv. Stdout stops streaming.
 #     launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}

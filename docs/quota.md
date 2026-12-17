@@ -62,11 +62,14 @@ or email addresses. [`quota.example.yaml`](../quota.example.yaml) shows more key
 
 Where Corral looks for configuration:
 
-- `corral quota run` reads only `~/.config/corral/corral.yaml`, or the file given with
-  `--config`. A `corral.yaml` inside a repository never supplies launch commands.
-- Every other quota command uses `--config PATH`, or else the nearest `corral.yaml`
-  above the current directory. Pass `--config ~/.config/corral/corral.yaml` so that
-  all commands read the same file.
+- `corral quota run` skips repository discovery and reads only
+  `~/.config/corral/corral.yaml` (or `$XDG_CONFIG_HOME/corral/corral.yaml`), or an
+  explicit `--config PATH`, trusting them when both `corral.yaml` and its `quota_file`
+  pass the ownership and mode checks.
+- `runs` and `outcome` use the Store without loading configuration. Every other quota
+  command uses `--config PATH`, or else the nearest `corral.yaml` above the current
+  directory. Pass `--config ~/.config/corral/corral.yaml` so that all commands read the
+  same file.
 - A relative `quota_file` is resolved beside `corral.yaml`. Relative paths inside the
   quota file are resolved beside the quota file.
 
@@ -106,21 +109,21 @@ collector type when no collector has that name. A collector's name defaults to i
 alias. Pools that share a collector name and source are read together. `--force` skips
 finished poll cooldowns for the selected sources but keeps guards for polls in flight.
 
-`record` stores one manual reading for one constraint. You can record a manual reading
-on a pool that also has a collector. `refusal` records a provider-confirmed quota
-refusal with its constraint and expiry. A 100% reading or a generic HTTP 429 is not a
-refusal.
+`record` stores one manual reading for one constraint, without copying or
+re-timestamping any earlier constraint. You can record a manual reading on a pool that
+also has a collector. `refusal` records a provider-confirmed quota refusal with its
+constraint and expiry. A 100% reading or a generic HTTP 429 is not a refusal.
 
 ### Collectors
 
 | Type | Reads | Settings |
 | --- | --- | --- |
-| `claude-oauth-usage` | Claude subscription usage, with the locally stored OAuth token. | Exactly one of `config_dir` (reads its `.credentials.json`) or `keychain_service` (a named macOS Keychain entry); no environment fallback. Windows `5h` and `weekly` (also `five_hour`, `seven_day`); model-scoped weekly windows such as `weekly-fable` or `weekly_scoped:fable`. Optional `poll_minutes` (5 to 240, default 5): the minimum time between reads. Raise it for a login whose usage checks get rate limited, and use the same value on every collector that reads the same login. |
-| `codex-app-server` | `codex app-server` rate limits, all buckets. Falls back to the newest local session-log reading (`cached`). | `config_dir` (required), optional `binary` (default `codex`) and `sessions_dir` (default `sessions/` in the config directory). Windows `bucket/primary`, `bucket/secondary`, or `bucket/5h` and `bucket/weekly` when the duration is known. |
+| `claude-oauth-usage` | Claude subscription usage, with the locally stored OAuth token. | Exactly one of `config_dir` (reads its `.credentials.json`) or `keychain_service` (a named macOS Keychain entry); no environment fallback. Windows `5h` and `weekly` (also `five_hour`, `seven_day`); model-scoped weekly windows such as `weekly-fable` or `weekly_scoped:fable`. Optional `poll_minutes` (5 to 240, default 5): the minimum time between reads. Raise it for a login whose usage checks get rate limited; a change takes effect after the next read. Use the same value on every collector that reads the same login. |
+| `codex-app-server` | `codex app-server` rate limits, all buckets. Falls back to the newest local session-log reading (`cached`). | `config_dir` (required), optional `binary` (default `codex`) and `sessions_dir` (default `sessions/` in the config directory). Windows `bucket/primary`, `bucket/secondary`, or `bucket/5h` and `bucket/weekly` when the duration is known (`bucket` is Codex's local limit-bucket key). |
 | `antigravity-agy` | `agy -p /quota --output-format json`. | `home` (required): the directory the CLI uses for its login. Optional `binary` (default `agy`). Select by bucket ID or `group-slug/window`. Disabled buckets give no reading. |
 | `alibaba-token-plan` | `bl usage token-plan --output json` (the official Bailian CLI, which renews its own OAuth session). | `binary` and `home` (both required). Windows such as `5h`, `weekly` or `monthly`, or a response stem such as `per5Hour`. |
-| `metered-balance` | A provider balance API, at most once per hour per source (failed attempts count). | `adapter` (`deepseek` or `moonshot`) and exactly one of `auth_env` (name of the credential variable) or `keychain_service`. Use only on a `metered` pool. |
-| `command` | Your own trusted command that prints schema-v1 JSON. | `argv`, and optionally one of `auth_env` or `keychain_service` (passed to the child as `CORRAL_API_KEY`). It prints one object, or an array with at most one object per pool. Its `pool`, `collector`, `kind` and constraint IDs must match the registry. |
+| `metered-balance` | A provider balance API, at most once per hour per source unless `--force` is passed (failed attempts count). | `adapter` (`deepseek` or `moonshot`) and exactly one of `auth_env` (name of the credential variable) or `keychain_service`. Use only on a `metered` pool. |
+| `command` | Your own trusted command that prints schema-v1 JSON. The command owns its provider destination. | `argv`, and optionally one of `auth_env` (retains its original variable name) or `keychain_service` (passed to the child as `CORRAL_API_KEY`). It prints one object, or an array with at most one object per pool. Its `pool`, `collector`, `kind` and constraint IDs must match the registry. |
 | `manual` | Nothing; you use `corral quota record`. | None. |
 
 Every collector also accepts `name` and `timeout_seconds` (up to 120; default 20, or 60
@@ -179,7 +182,8 @@ Nothing blocked.
 Refresh with `corral quota advise` after the valid-until time; never reuse old advice.
 ```
 
-Advice reads the local Store and changes nothing on its own. How the ranking works:
+Advice reads the local Store and changes no routing on its own (CLI advice normally saves its
+damping state unless `--no-record` or `--pin` is passed). How the ranking works:
 
 - For each constraint, Corral estimates the burn rate from its reading history and
   computes a pace ratio: what is left, divided by what the pool will use at that rate
@@ -191,27 +195,30 @@ Advice reads the local Store and changes nothing on its own. How the ranking wor
 - An account whose `home_contexts` do not include the request's context is borrowed:
   it gets only the share its home work is not on pace to use. If no home pool is
   available it is used anyway, with a `borrowed_without_surplus` warning.
-- Metered pools get only the share that subscriptions cannot sustain.
-- Only provider-confirmed exhaustion blocks a pool: `corral quota refusal`, or a
-  reading with `provider_exhausted: true`, which holds until that window resets or a
-  newer reading reports `false`. A 100% reading without that flag lowers the weight
+- Metered pools take only the share subscriptions cannot sustain (or keep a sustainable
+  existing metered share while subscriptions are on pace).
+- Only provider-confirmed exhaustion (`corral quota refusal`, or a reading with
+  `provider_exhausted: true`, which holds until that window resets or a newer reading
+  reports `false`) or an active launch cooldown from `corral quota run` (cleared by a
+  newer live reading) blocks a pool. A 100% reading without that flag lowers the weight
   but never blocks.
 - A constraint shared by several pools is evaluated once from all their readings, and
   its refusals apply to all of them.
-- A reading whose window has since reset counts as a fresh window when the window
-  length is known, and as unknown otherwise. One pool's unreadable data marks only
+- A reading whose window has since reset counts as a fresh window (`estimated`) when the
+  window length is known, and as unknown otherwise. One pool's unreadable data marks only
   that pool unknown.
 
 The context of a request is `--context`, else the repository's entry in
 `contexts.repositories`, else `default_context`.
 
-Recent routed work sets each pool's starting share. It comes from `corral quota assign`
-and from `corral quota run` reservations, decayed with a half-life of 24 active hours
-(idle gaps count as at most one hour). With no routed work, each pool starts from its
-`prior_weight` (default equal). Each 15-minute tick moves at most half way towards the
-new target, so the advice does not flap. Calls within one tick return the same targets
-and deadline, unless that deadline passed, a planning horizon changed, or the eligible
-or blocked pools changed. `--no-record` keeps a call out of this memory.
+Recent routed work sets each pool's starting share, with a floor from `prior_weight`
+(default equal). It comes from `corral quota assign` and from `corral quota run`
+reservations, decayed with a half-life of 24 active hours (idle gaps count as at most one
+hour). Each 15-minute tick moves at most half way towards the new target, starting from
+the actual routed split (or, with no routing records, from the last CLI publication within
+`damping_memory_minutes`), so the advice does not flap. Calls within one tick return the
+same targets and deadline, unless that deadline passed, a planning horizon changed, or the
+eligible or blocked pools changed. `--no-record` keeps a call out of this memory.
 
 `role_preferences` multiply a pool's weight for one role. `0` makes a pool ineligible
 for that role:
@@ -251,7 +258,7 @@ All optional, under `engine:` in the quota file. The formulas are in
 
 [`templates/quota-advice-hook.py`](../templates/quota-advice-hook.py) prints the advice
 at session start, and again on a prompt only when the ranking, blocked pools or
-warnings changed, or the advice expired or now expires sooner. Its docstring shows the
+warnings changed, or the advice expired or now expires sooner, tracked per session. Its docstring shows the
 settings to add. It makes one `advise --format bundle` call with a 20-second limit,
 passes the path of the session's git remote as `--repo` (never its host or
 credentials), takes extra arguments from `CORRAL_QUOTA_HOOK_ARGS` (for example
@@ -349,11 +356,12 @@ so concurrent runs spread across pools.
 
 ### Refusals and exit codes
 
-A non-zero exit within `early_exit_seconds` whose stderr matches a `refusal_patterns`
-entry is a quota refusal. The pool rests for `cooldown_minutes` (this blocks only that
-pool, not a shared limit), and `run` exits 77 and prints the next pick. It retries once
-on that pick only with `--replay-safe`; a pin is never switched. A later match, or a
-match only in normal output, is an ordinary failure.
+An exit within `early_exit_seconds` is a quota refusal if stderr matches a
+`refusal_patterns` entry on a non-zero exit, or if structured JSON errors
+(`claude-json-v1`, `codex-jsonl-v1`) match even on exit 0. The pool rests for
+`cooldown_minutes` (this blocks only that pool, not a shared limit), and `run` exits 77
+and prints the next pick. It retries once on that pick only with `--replay-safe`; a pin
+is never switched. A later match, or a match only in normal output, is an ordinary failure.
 
 | Exit | Meaning |
 | --- | --- |
@@ -363,7 +371,7 @@ match only in normal output, is an ordinary failure.
 | 77 | Every attempted pool refused. |
 | 78 | Timeout. |
 
-At the end `run` prints one status line to stderr with the pool, attempt, job ID and
+On each attempt, `run` prints one status line to stderr with the pool, attempt, job ID and
 outcome.
 
 ### Orchestrator instructions
@@ -440,8 +448,8 @@ A record holds only these fields:
   an earlier one, which is kept. Without one the outcome is unknown, even after exit 0.
 - `runs --by` takes any of `pool`, `harness`, `model` (the requested model), `role` and
   `tier`. `--since` takes `14d`, `12h`, `90m` or an ISO timestamp. Each group shows the
-  number of runs, end reasons, outcomes, the share with unknown usage or outcome, and
-  usage sums with the number of runs behind each.
+  number of runs, end reasons, outcomes, separate shares for unknown usage and unknown
+  outcome, and usage sums with the number of runs behind each.
 - The newest 5,000 records are kept. Records never affect which pool is picked.
 
 The requirements behind these rules are REC-01 to REC-06 in
@@ -480,21 +488,23 @@ corral quota bank pool-a --clear       # removes all manual credits for the pool
 ```
 
 `bank --list` shows active manual entries as pool, expiry and count, followed by any
-scoped refills. Reported Codex credits appear as `reset_credits` in `snapshot --json`;
-clearing the bank does not change them. Advice warns before a credit expires and nudges
-you to redeem when the binding window is nearly used. Corral never redeems a credit.
+scoped `refills=` and `gives-back=` mapping. Reported Codex credits appear as
+`reset_credits` in `snapshot --json`; clearing the bank does not change them. Advice
+warns before a credit expires and nudges you to redeem when the binding window is nearly
+used. Corral never redeems a credit.
 
 If an extra reset is expected, record when:
 
 ```bash
-corral quota expect-reset pool-a --at +12h     # or a timezone-qualified ISO time
+corral quota expect-reset pool-a --at +12h     # or +90m, +2d, or a timezone-qualified ISO time
 corral quota expect-reset --list
 corral quota expect-reset pool-a --clear
 ```
 
-An expectation stops applying when its time comes, or when a later reading shows that
-one of the pool's long windows (longer than 360 minutes, such as weekly or monthly)
-reset. A routine 5-hour reset leaves it in place. Neither input lifts a provider block,
+Expectations accept timezone-qualified ISO timestamps and relative minutes (`+90m`),
+hours (`+12h`) or days (`+2d`). An expectation stops applying when its time comes, or when
+a later reading shows that one of the pool's long windows (longer than 360 minutes, such
+as weekly or monthly) reset. A routine 5-hour reset leaves it in place. Neither input lifts a provider block,
 and neither is pushed to an aggregator. `derived.constraints[].horizon_at` and
 `horizon_source` in `snapshot --json` show what governed each constraint.
 
@@ -540,18 +550,20 @@ on `127.0.0.1:8787`; `--bind` and `--port` override the `aggregator` settings.
 | Endpoint | Returns |
 | --- | --- |
 | `GET /v1/quota/snapshot` | The same JSON as `snapshot --json`. |
-| `GET /v1/quota/display` | Display rows; order and labels from optional `display.order` and `display.labels`. |
+| `GET /v1/quota/display` | Schema-v2 display rows; optional `display.order` and `display.labels` default to registry pool order and capitalized names. |
 | `GET /v1/quota/advice` | Advice. Query parameters `role`, `context`, `repo`, `format` (`json` default, or `text`). |
-| `GET /v1/quota/healthz` | Counts and reading ages; with the read token, also per collector and pool. |
+| `GET /v1/quota/healthz` | Counts and reading ages; with the read token, also `observed_at`, `age_seconds` and `effective_confidence` per collector and pool. |
 | `POST /v1/quota/observations` | One observation or a batch of up to 64. Writer token required. |
 | `POST /v1/quota/refusals` | A `pool`, `constraint` and `until`. Writer token required. |
 
 With `read_token_env` set, send that bearer token for snapshot, display and advice.
 POST endpoints accept only JSON, cap bodies at 256 KiB, and accept new observations
-only with a later `observed_at` per pool; exact replays count as duplicates.
+only with a later `observed_at` per pool; exact replays count as duplicates. Batches
+return `accepted` and `duplicates` counts and indexed `rejected` codes.
 
 To collect on several hosts, run collectors where the logins live and one aggregator on
-an always-on host. The aggregator needs no provider credentials.
+an always-on host whose registry lists the producers' pool aliases and constraint IDs.
+The aggregator needs no provider credentials.
 
 1. On the aggregator, start from the commented `aggregator` block in
    [`quota.example.yaml`](../quota.example.yaml). Set `bind` to a private interface
@@ -560,10 +572,13 @@ an always-on host. The aggregator needs no provider credentials.
    environment and restart it after a rotation. It refuses to listen off loopback
    without a read token and at least one writer.
 2. On each collector host, set `aggregator.url` to the aggregator origin and
-   `aggregator.push_token_env` to the variable holding that host's writer token. Use
-   HTTPS or an encrypted private network. Plain HTTP is accepted only for loopback or
-   a literal address in `100.64.0.0/10`. Terminate TLS outside `corral quota serve`.
-3. Run `corral quota collect --push` every 5–15 minutes, for example from cron:
+   `aggregator.push_token_env` to the variable holding that host's writer token. Keep
+   token values out of the registry and out of command lines. Use HTTPS or an encrypted
+   private network. Plain HTTP is accepted only for loopback or a literal address in
+   `100.64.0.0/10`. Terminate TLS outside `corral quota serve`.
+3. Run `corral quota collect --push` every 5–15 minutes, supplying the writer variable
+   through a private scheduler environment or a local credential wrapper, for example from
+   cron:
 
    ```cron
    */10 * * * * /opt/example/bin/corral quota --config /opt/example/corral.yaml collect --push
@@ -571,6 +586,6 @@ an always-on host. The aggregator needs no provider credentials.
 
 Push writes to the local Store first and then sends one batch, with a timeout and
 without proxies or redirects. On failure it exits non-zero with a code such as
-`push_unauthorized` or `push_rejected`; local data stays available. Push does not send
-older history. Banked and expected resets are not pushed, so set them on the host that
-serves advice.
+`push_unauthorized` or `push_rejected`; local data stays available. A later poll can
+resend the current cached observation; push does not send older history. Banked and
+expected resets are not pushed, so set them on the host that serves advice.

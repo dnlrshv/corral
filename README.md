@@ -28,14 +28,14 @@ and a human approves it.
 Corral has four groups. Each works on its own: none needs another group's configuration or
 services, so you can adopt one group and ignore the rest. All four ship in one package.
 
-**Route: quota-aware routing.** Spread work across your AI subscriptions and APIs, so that
-quota is used before it resets and no pool runs dry early.
+**Route: quota-aware routing.** Spread work across your AI subscriptions and APIs. It
+aims to use quota before it resets and to keep any pool from running dry early.
 
 - Collection reads each limit's usage without model calls. Advice ranks the pools for the
   next task. Run starts the task on the chosen pool with your own launch command.
-- Rules: with `run: {rules: personal}` or `all`, your personal and repository rules go
-  before each task.
-- Records keep one content-free record per attempt, with its outcome and token counts.
+- Rules: with `run: {rules: personal}`, your personal rules go before each task; `all` also
+  adds repository rules.
+- Records keep one content-free record per attempt, with optional outcomes and token counts.
 
 **Brief: context for each task.** Bound what an agent loads and make risky edits visible.
 
@@ -56,7 +56,7 @@ quota is used before it resets and no pool runs dry early.
   budgets and reports stale rules. Instruction changes stay human-reviewed.
 - Instruction tools sync and lint agent instruction files.
 
-**Run: managed execution (optional).** A controller, a service and clients run coding agents
+**Managed execution (optional).** A controller, a service and clients run coding agents
 as tasks with verifiers and typed executor briefs. Rules: generic, repository and personal
 rules merge into each brief's constraints. See [managed execution](docs/managed-execution.md).
 
@@ -72,15 +72,16 @@ pip install -e '.[query,preflight,memory]'   # optional
 
 ### Route
 
-Put `quota_file: quota.yaml` in `~/.config/corral/corral.yaml` and your pools in a `quota.yaml`
-beside it ([full example](docs/quota.md#1-set-up)). Then, in a git checkout with an `origin` remote:
+Put `quota_file: quota.yaml` in `~/.config/corral/corral.yaml` and copy the linked
+sample `quota.yaml` verbatim beside it ([full example](docs/quota.md#1-set-up)). Then,
+in a git checkout with an `origin` remote:
 
 ```bash
 C=~/.config/corral/corral.yaml
-corral quota check --config $C
-corral quota record pool-a acct-a:weekly 20 --resets-at 2026-12-22T08:00:00Z --config $C
-corral quota advise --role review --config $C
-corral quota run --role review --dry-run -- "Review the last commit"
+corral quota check --config "$C"
+corral quota record pool-a acct-a:weekly 20 --resets-at 2026-12-22T08:00:00Z --config "$C"
+corral quota advise --role review --config "$C"
+corral quota run --config "$C" --role review --dry-run -- "Review the last commit"
 ```
 
 ### Brief
@@ -129,15 +130,16 @@ for a reminder before surface edits and telemetry at session end. The
 | `corral retro seats check`, `run`, `revert-refinement` | Improve | Run the weekly retrospective |
 | `corral governance check`, `replay`, `staleness`, `lint-budget`, `build-corpus` | Improve | Enforce the instruction contract |
 | `corral instructions lint`, `sync` | Improve | Lint and sync instruction files |
-| `corral rules show`; `corral executor-brief check`, `render` | Run | Preview rules and executor briefs |
-| `corral-agent`, `corral-service`, `corral-execution-client` | Run | Submit, run and steer managed tasks |
+| `corral rules show`; `corral executor-brief check`, `render` | Managed execution | Preview rules and executor briefs |
+| `corral-agent`, `corral-service`, `corral-execution-client` | Managed execution | Submit, run and steer managed tasks |
 
 ## Documentation
 
 The [documentation index](docs/README.md) lists every page. Start with the
 [quota routing guide](docs/quota.md), the [adoption guide](docs/adoption.md), the
 [weekly retrospective](docs/retro.md) or [managed execution](docs/managed-execution.md).
-The [demo walkthrough](examples/demo/WALKTHROUGH.md) runs every Brief command on a small package.
+The [demo walkthrough](examples/demo/WALKTHROUGH.md) runs code-map, lineage, preflight and
+hook examples on a small package.
 
 ## Status
 

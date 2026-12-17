@@ -1,6 +1,6 @@
 # Managed execution
 
-Managed execution is the optional Run part of Corral. A controller runs coding agents
+Managed execution is an optional part of Corral. A controller runs coding agents
 as tasks, checks each candidate with a verifier, and records the result. A maintained
 service schedules tasks and waves of tasks. Clients submit and steer work over a local
 or SSH channel.

@@ -256,7 +256,8 @@ same normalization:
 - When every eligible subscription is blocked, metered pools take the work.
 - `price_rank` orders multiple metered pools (cheapest highest). There is no off-peak
   multiplier (section 10).
-- The local monthly spend target is advice. Exceeding it produces a warning, not a block.
+- `monthly_spend_target_usd` is accepted on metered pools in config, but is unused by the engine
+  and advice.
 - With no metered pool configured, subscriptions keep their shares, and the advice reports each
   `exhausts_at`.
 
@@ -376,7 +377,8 @@ anything else, and `manual` readings. The list and the settings of each are in t
 The generic schema lives in corral (`quota.yaml`, referenced from `corral.yaml`). Everything
 named after real accounts, hosts and preferences lives in the user's own configuration.
 Checked-in examples use fictional aliases only. A pool's `profile_pools` maps existing
-`Profile.quota_pool` values to it explicitly. The keys are documented in the
+`Profile.quota_pool` values to it explicitly, and `monthly_spend_target_usd` is accepted
+on metered pools as an unused config key. The keys are documented in the
 [guide](../quota.md) and in [`quota.example.yaml`](../../quota.example.yaml).
 
 ## 10. Implementation status
@@ -564,8 +566,9 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    - writes a reservation `{job_id, pool, size, role, context, at}`.
 
    Concurrent `run` calls on one host therefore spread work, because they share the local
-   Store. Cross-host coordination is out of scope for v1. `--dry-run` computes the pick,
-   writes nothing and launches nothing.
+   Store. Cross-host coordination is out of scope for v1 (the aggregator receives observations
+   and refusals, not reservations). `--dry-run` computes the pick, writes nothing and launches
+   nothing.
 4. **Worktree lock and launch.** A worker may edit files, so `run` takes an exclusive lock on
    the current worktree (a lock file in its git directory) before reserving and holds it for the
    job's duration. Concurrent

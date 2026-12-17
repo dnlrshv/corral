@@ -19,7 +19,7 @@ Improve
 - [Instruction governance](governance.md): rule registry, proposal contract, trusted-base CI gate, replay and staleness.
 - [Instruction tools](instructions.md): `corral instructions lint` and `sync`.
 
-Run
+Managed execution
 
 - [Managed execution](managed-execution.md): controller, service, clients, waves, verifiers and their limits.
 - [Executor briefs](executor-brief.md): the typed task contract for managed coding agents.
@@ -39,6 +39,6 @@ Shared
 
 ## Examples
 
-- [Demo walkthrough](../examples/demo/WALKTHROUGH.md): every Brief command on a small synthetic package.
+- [Demo walkthrough](../examples/demo/WALKTHROUGH.md): code-map, lineage, preflight, hook and governance examples on a small synthetic package.
 - [GitHub Actions](../examples/github-actions/): telemetry rollup, weekly retro, replay and the governance gate.
 - [Provider routes](../examples/routes/README.md): route templates for managed execution.

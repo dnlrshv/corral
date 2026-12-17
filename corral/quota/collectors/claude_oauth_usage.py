@@ -79,6 +79,11 @@ def _scoped_window(raw: dict, share: float | None) -> Window:
 class ClaudeOAuthUsage(CachedProvider, WindowProvider):
     interval = timedelta(minutes=5)
 
+    @property
+    def spacing(self) -> timedelta:
+        minutes = self.options.get("poll_minutes")
+        return self.interval if minutes is None else timedelta(minutes=minutes)
+
     def source(self) -> tuple:
         return "claude-oauth-usage", self.options.get("config_dir"), self.options.get("keychain_service")
 

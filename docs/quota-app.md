@@ -265,6 +265,12 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
 - **APP-32.** The `claude-oauth-usage` collector exposes, through `check
   --json` only, `expires_at`, `renewable` and `account_hint` from the
   credential record it already reads.
+- **APP-33.** The `claude-oauth-usage` collector accepts `poll_minutes`, a
+  number from 5 to 240 (default 5): the minimum time between two usage reads.
+  - It applies after a successful read and after a 429. A longer
+    `Retry-After` still wins.
+  - Other failures keep their existing hold-off.
+  - Changing it keeps the cached reading, and `--force` still bypasses it.
 
 ## 8. Requirements: app settings
 

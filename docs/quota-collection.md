@@ -111,7 +111,7 @@ accept JSON, and cap request bodies at 256 KiB.
 
 | Type | Source settings and selector names |
 | --- | --- |
-| `claude-oauth-usage` | Set exactly one of `config_dir` (reads its `.credentials.json`) or `keychain_service` (named macOS Keychain entry). Select `5h` and `weekly`, also known as `five_hour` and `seven_day`. Model-scoped weekly windows use selectors such as `weekly-fable` or `weekly_scoped:fable`. There is no environment fallback. |
+| `claude-oauth-usage` | Set exactly one of `config_dir` (reads its `.credentials.json`) or `keychain_service` (named macOS Keychain entry). Select `5h` and `weekly`, also known as `five_hour` and `seven_day`. Model-scoped weekly windows use selectors such as `weekly-fable` or `weekly_scoped:fable`. There is no environment fallback. Optional `poll_minutes` (5 to 240, default 5) sets the minimum time between reads; raise it for a login whose usage checks get rate limited. |
 | `codex-app-server` | Set `config_dir` for the login and optionally `binary` (default `codex`) and `sessions_dir` (default `sessions/` in that config directory). Use `bucket/primary`, `bucket/secondary`, or `bucket/5h` and `bucket/weekly` when the duration is available. `bucket` stands for the provider's local limit bucket key. |
 | `antigravity-agy` | Set `home` to the directory the CLI uses for its login. Optionally set `binary` (default `agy`). Select by bucket ID or `group-slug/window`. Disabled buckets do not supply a reading. |
 | `alibaba-token-plan` | Set `binary` to the official Bailian CLI and `home` to the directory the CLI uses for its login. The CLI handles its own OAuth session. Select by window such as `5h`, `weekly`, or `monthly`, or by response stem such as `per5Hour`. |
@@ -146,7 +146,9 @@ observation per configured pool that has one. A refusal records the constraint
 and expiry of a classified provider refusal. A measurement of 100% or a generic
 HTTP 429 is not a refusal.
 
-Claude reuses its reading for five minutes. An HTTP 401/403 backs off for one
+Claude reuses its reading for five minutes, or for `poll_minutes` when set. A
+value of 30 or more lets the reading age to `estimated` between reads. Failures
+other than a rate limit are still retried after five minutes. An HTTP 401/403 backs off for one
 hour and a 429 honors a bounded `Retry-After`. Codex falls back to its newest valid
 local reading from the tails of `rollout-*.jsonl` files when the live request
 fails. Cache hits and fallback readings preserve the actual observation time.

@@ -19,7 +19,7 @@ MAX_CONFIG_BYTES = 256 * 1024
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 _COMMON_OPTIONS = {"name", "timeout_seconds", "windows"}
 _OPTIONS = {
-    "claude-oauth-usage": {"config_dir", "keychain_service"},
+    "claude-oauth-usage": {"config_dir", "keychain_service", "poll_minutes"},
     "codex-app-server": {"binary", "config_dir", "sessions_dir"},
     "antigravity-agy": {"binary", "home"},
     "alibaba-token-plan": {"binary", "home"},
@@ -248,6 +248,10 @@ def _collector(value: Any, pool: str, constraints: tuple[str, ...], root: Path) 
     if kind == "claude-oauth-usage":
         if len({"config_dir", "keychain_service"} & options.keys()) != 1:
             raise QuotaError("Claude requires exactly one credential source")
+        if "poll_minutes" in options:
+            options["poll_minutes"] = number(options["poll_minutes"])
+            if not 5 <= options["poll_minutes"] <= 240:
+                raise QuotaError("collector poll_minutes must be within [5, 240]")
     if kind == "codex-app-server" and "config_dir" not in options:
         raise QuotaError("Codex requires a config_dir")
     if kind in {"antigravity-agy", "alibaba-token-plan"} and "home" not in options:

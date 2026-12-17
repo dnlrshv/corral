@@ -153,10 +153,29 @@ def load_packaged() -> LoadedLayer:
                  label="packaged defaults", source="packaged", path=None)
 
 
+def inside_worktree(path: Path, worktree: Path) -> bool:
+    """True if ``path`` or a parent is the same directory as ``worktree``, however it is spelled.
+
+    Resolve ``path`` first if a symlink in it matters."""
+    candidate = Path(os.path.abspath(path))
+    for parent in (candidate, *candidate.parents):
+        try:
+            if os.path.samefile(parent, worktree):
+                return True
+        except OSError:  # Does not exist (yet): keep looking upwards.
+            continue
+    return False
+
+
+def _check_overlay_outside(path: Path, workspace: Path | None) -> None:
+    if workspace is not None and inside_worktree(path.resolve(), Path(workspace)):
+        raise PermissionError("overlay must not live inside a repository workspace")
+
+
 def load_rules_file(path: Path, *, source: str, workspace: Path | None = None) -> LoadedLayer:
     path = Path(path)
-    if source == "overlay" and workspace is not None and path.resolve().is_relative_to(Path(workspace).resolve()):
-        raise PermissionError("overlay must not live inside a repository workspace")
+    if source == "overlay":
+        _check_overlay_outside(path, workspace)
     if source == "repo" and workspace is not None:
         # Import at the point of use: importing this public package must not load execution.
         from corral.execution.workspace import safe_path
@@ -190,7 +209,6 @@ def load_layers(*, workspace: Path | None, repo_rules_file: str | None,
         path = safe_path(workspace, repo_rules_file)
         repo = load_rules_file(path, source="repo", workspace=workspace)
     path = overlay_path(env)
-    if workspace is not None and path.resolve().is_relative_to(Path(workspace).resolve()):
-        raise PermissionError("overlay must not live inside a repository workspace")
+    _check_overlay_outside(path, workspace)
     overlay = load_rules_file(path, source="overlay", workspace=workspace) if path.exists() else None
     return Layers(load_packaged(), repo, overlay)

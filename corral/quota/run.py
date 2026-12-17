@@ -37,6 +37,7 @@ from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, 
 from corral.quota.schema import QuotaError, iso, number, safe_alias
 from corral.quota.store import QuotaStore, open_store, pick_pool
 from corral.rules import RuleRecord
+from corral.rules.loader import inside_worktree
 
 EXIT_NO_POOL = 75
 EXIT_SPAWN = 76
@@ -110,16 +111,12 @@ def trusted_path_entries(path_value: str, worktree: Path) -> list[str]:
         entry = Path(raw)
         try:
             real = entry.resolve(strict=True)
-            if real.is_dir() and not _inside(entry, worktree) and not _inside(real, worktree) \
+            if real.is_dir() and not inside_worktree(entry, worktree) and not inside_worktree(real, worktree) \
                     and all(_safe_exec_dir(p) for p in (real, *real.parents)):
                 entries.append(str(real))
         except (OSError, RuntimeError):
             continue
     return entries
-
-
-def _inside(path: Path, worktree: Path) -> bool:
-    return Path(os.path.normpath(path)).is_relative_to(worktree)
 
 
 def resolve_executable(name: str, trusted: list[str], worktree: Path) -> str:
@@ -130,7 +127,7 @@ def resolve_executable(name: str, trusted: list[str], worktree: Path) -> str:
     for candidate in candidates:
         try:
             real = candidate.resolve(strict=True)
-            if not _inside(candidate, worktree) and not _inside(real, worktree) \
+            if not inside_worktree(candidate, worktree) and not inside_worktree(real, worktree) \
                     and real.is_file() and os.access(real, os.X_OK) \
                     and all(_safe_exec_dir(p) for p in (real, *real.parents)):
                 return str(real)
@@ -466,18 +463,24 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         if store is None:
             return pick_pool(targets([], None), {})
 
+        pending: dict = {}
+
         def run_row(pid):
             launch = config.pools[pid].launch
             prefix = "" if skip_rules(pid) else render_rules(rules.get(pid, ()))
-            reserved.clear()
-            reserved.update(_run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
-                                     role=request.role, context=context, task_key=task_key,
-                                     tier=launch.tier or ("standard" if pid in rules else None)))
-            return dict(reserved)
+            pending.clear()
+            pending.update(_run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
+                                    role=request.role, context=context, task_key=task_key,
+                                    tier=launch.tier or ("standard" if pid in rules else None)))
+            return dict(pending)
 
-        return store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
-                             role=request.role, context=context, at=now, params=params, write=write,
-                             run=run_row)
+        pool_id = store.reserve(targets, job_id=job_id, attempt=attempt, size=args.size,
+                                role=request.role, context=context, at=now, params=params, write=write,
+                                run=run_row)
+        if write and pool_id is not None:
+            reserved.clear()
+            reserved.update(pending)
+        return pool_id
 
     def finish(attempt: int, status: str, reason: str, exit_status: int | None = None, *,
                cooldown: float | None = None, measured: RunOutput | None = None) -> bool:
@@ -555,18 +558,34 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
     return EXIT_REFUSED
 
 
+def _resolve_result_file(raw: str) -> Path:
+    try:
+        expanded = Path(raw).expanduser()
+    except RuntimeError:
+        raise RunError(EXIT_NO_POOL, "could not expand --result-file") from None
+    if not expanded.name or expanded.name in (".", ".."):
+        raise RunError(EXIT_NO_POOL, "invalid --result-file path")
+    return expanded.parent.resolve() / expanded.name
+
+
 def run(args, db_path: Path, now_fn) -> int:
     try:
-        config_path = trusted_config_path(args.config)
-        quota_file = trusted_quota_file(config_path)
-        config = load_quota_config(quota_file)
-        top, git_dir, repo = current_worktree(Path.cwd().resolve())
         if args.read_only:
-            paths = {"user configuration": config_path, "quota file": quota_file}
-            if args.result_file:
-                paths["result file"] = Path(args.result_file)
-            refuse_paths_inside(top, paths)
-            config = read_only_config(config, args.pin)
+            top, git_dir, repo = current_worktree(Path.cwd().resolve())
+            config_path = trusted_config_path(args.config)
+            refuse_paths_inside(top, {"user configuration": config_path})
+            quota_file = trusted_quota_file(config_path)
+            refuse_paths_inside(top, {"quota file": quota_file})
+            result_file = _resolve_result_file(args.result_file) if args.result_file else None
+            if result_file is not None:
+                refuse_paths_inside(top, {"result file": result_file})
+            config = read_only_config(load_quota_config(quota_file), args.pin)
+        else:
+            config_path = trusted_config_path(args.config)
+            quota_file = trusted_quota_file(config_path)
+            config = load_quota_config(quota_file)
+            top, git_dir, repo = current_worktree(Path.cwd().resolve())
+            result_file = _resolve_result_file(args.result_file) if args.result_file else None
         unknown = [name for name in args.exclude if name not in config.pools]
         if unknown or args.pin in args.exclude:
             raise RunError(EXIT_NO_POOL, "--exclude names an unknown pool" if unknown
@@ -615,8 +634,10 @@ def run(args, db_path: Path, now_fn) -> int:
                                               harness=launch.harness, tier=launch.tier or "standard")
             for pid in list(executables):  # RES-03: a harness that cuts long prompts gets none.
                 limit = config.pools[pid].launch.max_prompt_bytes
+                if limit is None:
+                    continue
                 size = len(_delivered(config.pools[pid].launch, rules.get(pid, ()), prompt).encode())
-                if limit is not None and size > limit:
+                if size > limit:
                     message = f"the prompt is {size} bytes, over {pid}'s max_prompt_bytes of {limit}"
                     if pid == args.pin:
                         raise RunError(EXIT_NO_POOL, message)
@@ -633,8 +654,8 @@ def run(args, db_path: Path, now_fn) -> int:
                 return _delegate(args, config, request, executables, rules, store, prompt, task_key,
                                  top, lock_fd, now_fn, reserved)
             finally:
-                if args.result_file and reserved:  # RES-02: only a job that reserved a pool.
-                    write_result(Path(args.result_file), reserved)
+                if result_file is not None and reserved:  # RES-02: only a job that reserved a pool.
+                    write_result(result_file, reserved)
     except RunError as exc:
         print(f"corral: {exc}", file=sys.stderr)
         return exc.code

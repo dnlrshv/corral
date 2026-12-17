@@ -2,16 +2,23 @@
 
 # ruff: noqa: F811
 
-import fcntl
 import json
 import os
+import sqlite3
+import subprocess
 import sys
+import time
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
 from corral.cli import main as corral_main
-from corral.quota.read_only import RESULT_FIELDS
+from corral.execution.store import Store
+from corral.quota.engine import EngineParams
 
+from .test_quota_engine import NOW
 from .test_quota_run import FAKE, env, launches, run_cli, store, trusted_tmp_path  # noqa: F401
 from .test_quota_run_output import CLAUDE, LIMIT, claude, encode
 from .test_quota_run_rules import rule, write
@@ -101,11 +108,15 @@ def test_retry_pick_respects_read_only_and_exclude(env, monkeypatch, tmp_path):
 
 
 def test_read_only_argv_replaces_the_normal_command(env):
-    """RO-02: a read-only job runs read_only.argv; a normal job still runs launch.argv."""
-    env["configure"](alpha_launch=launch("alpha"))
+    """RO-02: a read-only job runs read_only.argv with its own executable; a normal job still runs launch.argv."""
+    ro_script = env["bin"] / "fake-alpha-ro"
+    ro_script.write_text(FAKE.format(python=sys.executable, pool="alpha-ro", upper="ALPHA"))
+    ro_script.chmod(0o755)
+    env["configure"](alpha_launch=launch("alpha", block={"argv": ["fake-alpha-ro", "--read-only"]}))
     assert run_cli(env, "--read-only", "--pin", "alpha", "--", TASK) == 0
     assert run_cli(env, "--pin", "alpha", "--", TASK) == 0
-    assert [call["argv"] for call in launches(env)] == [["--read-only"], ["--normal"]]
+    assert [(call["pool"], call["argv"]) for call in launches(env)] == [
+        ("alpha-ro", ["--read-only"]), ("alpha", ["--normal"])]
 
 
 def test_read_only_argv_follows_the_trust_rules(env, monkeypatch):
@@ -197,12 +208,33 @@ def test_repository_configuration_has_no_effect(env, monkeypatch, repository):
 
 
 def test_read_only_job_does_not_take_the_worktree_lock(env):
-    """RO-05: a read-only job runs while another job holds the worktree."""
+    """RO-05: a read-only job without --no-wait finishes while another process holds the worktree lock."""
     env["configure"](alpha_launch=launch("alpha"))
-    with open(env["repo"] / ".git" / "corral-run.lock", "a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    lock_path = env["repo"] / ".git" / "corral-run.lock"
+    ready = env["tmp"] / "lock-ready"
+    holder = subprocess.Popen([
+        sys.executable, "-c",
+        "import fcntl, sys, time; from pathlib import Path; "
+        "f = open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); "
+        "Path(sys.argv[2]).touch(); time.sleep(30)",
+        str(lock_path), str(ready),
+    ])
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert holder.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
         assert run_cli(env, "--no-wait", "--pin", "alpha", "--", TASK) == 75
-        assert run_cli(env, "--read-only", "--no-wait", "--pin", "alpha", "--", TASK) == 0
+        ro = subprocess.run(
+            [sys.executable, "-m", "corral.cli", "quota", "--state", str(env["state"]),
+             "run", "--read-only", "--pin", "alpha", "--", TASK],
+            cwd=env["repo"], timeout=10,
+        )
+        assert ro.returncode == 0
+        assert holder.poll() is None
+    finally:
+        holder.kill()
+        holder.wait()
 
 
 def test_record_and_dry_run_show_read_only(env, capsys):
@@ -218,27 +250,55 @@ def test_record_and_dry_run_show_read_only(env, capsys):
 # ----------------------------------------------------------------------------- RO-07
 
 
-@pytest.mark.parametrize("inside", ["user configuration", "quota file", "result file"])
+@pytest.mark.parametrize("inside", ["user configuration", "quota file", "result file", "result symlink"])
 def test_paths_inside_the_worktree_are_refused(env, capsys, inside):
-    """RO-07: configuration, quota file or result file inside the worktree exits 75 before reserving."""
+    """RO-07: malformed configuration/quota inside, or result file/symlink inside, exits 75 before reserving."""
     env["configure"](alpha_launch=launch("alpha"))
     user_config = env["config"].with_name("corral.yaml")
     args = ["quota", "--state", str(env["state"])]
     result = env["tmp"] / "result.json"
+    outside = env["tmp"] / "outside.json"
     if inside == "user configuration":
         moved = env["repo"] / "corral-user.yaml"
-        moved.write_text(f"quota_file: {env['config']}\n")
+        moved.write_text("[")
         moved.chmod(0o600)
         args += ["--config", str(moved)]
     elif inside == "quota file":
         moved = env["repo"] / "quota.yaml"
-        moved.write_text(env["config"].read_text())
+        moved.write_text("[")
         moved.chmod(0o600)
         user_config.write_text(f"quota_file: {moved}\n")
+    elif inside == "result symlink":
+        outside.write_text("keep")
+        result = env["repo"] / "result-link.json"
+        result.symlink_to(outside)
     else:
         result = env["repo"] / "result.json"
+    what = "result file" if inside == "result symlink" else inside
     code = corral_main([*args, "run", "--read-only", "--result-file", str(result), "--", TASK])
-    assert code == 75 and f"the {inside} is inside the worktree" in capsys.readouterr().err
+    assert code == 75 and f"the {what} is inside the worktree" in capsys.readouterr().err
+    assert nothing_reserved(env) and launches(env) == []
+    if inside == "result symlink":
+        assert result.is_symlink() and outside.read_text() == "keep"
+    elif inside == "result file":
+        assert not result.exists()
+
+
+def test_case_insensitive_worktree_spelling_is_refused(env, capsys):
+    """RO-07: on a case-insensitive filesystem, an upper-case spelling of the worktree is refused."""
+    upper_repo = Path(str(env["repo"]).upper())
+    if str(upper_repo) == str(env["repo"]) or not (upper_repo.exists() and os.path.samefile(upper_repo, env["repo"])):
+        pytest.skip("filesystem is case-sensitive")
+    env["configure"](alpha_launch=launch("alpha"))
+    result = upper_repo / "result.json"
+    assert run_cli(env, "--read-only", "--result-file", str(result), "--", TASK) == 75
+    assert "the result file is inside the worktree" in capsys.readouterr().err
+    moved = upper_repo / "corral-user.yaml"
+    moved.write_text("[")
+    moved.chmod(0o600)
+    code = corral_main(["quota", "--state", str(env["state"]), "--config", str(moved),
+                        "run", "--read-only", "--", TASK])
+    assert code == 75 and "the user configuration is inside the worktree" in capsys.readouterr().err
     assert nothing_reserved(env) and launches(env) == [] and not result.exists()
 
 
@@ -281,15 +341,70 @@ def test_result_file_after_each_ending(env, monkeypatch, mode, args, code, reaso
     result = env["tmp"] / "result.json"
     result.write_text("old")
     result.chmod(0o644)
+    old_link = env["tmp"] / "old-link.json"
+    os.link(result, old_link)
     assert run_cli(env, "--read-only", "--pin", "alpha", "--role", "review", "--task-key", "change-1",
                    "--result-file", str(result), *args, "--", TASK) == code
     row = json.loads(result.read_text())
     (record,) = store(env).runs()
-    assert tuple(row) == RESULT_FIELDS and result.stat().st_mode & 0o777 == 0o600
-    assert row == {key: record[key] for key in RESULT_FIELDS}
+    expected_fields = (
+        "job_id", "attempt", "pool", "role", "task_key", "harness", "tier", "read_only",
+        "started_at", "ended_at", "end_reason", "exit_status", "requested_model",
+        "requested_effort", "observed_model", "usage",
+    )
+    assert tuple(row) == expected_fields and result.stat().st_mode & 0o777 == 0o600
+    assert old_link.read_text() == "old" and result.stat().st_ino != old_link.stat().st_ino
+    assert row == {key: record[key] for key in expected_fields}
     assert (row["end_reason"], row["exit_status"], row["read_only"]) == (reason, exit_status, True)
     assert (row["pool"], row["role"], row["task_key"], row["harness"]) == ("alpha", "review", "change-1", "tool-a")
     assert [path.name for path in result.parent.iterdir() if path.name.startswith(".corral-result")] == []
+
+
+def test_result_file_after_replay_safe_retry(env, monkeypatch):
+    """RES-02: after a successful --replay-safe retry the result says attempt 2 and the second pool."""
+    env["configure"](alpha_launch=launch("alpha"), beta_launch=launch("beta"))
+    store(env).reserve({"beta": 1}, job_id="previous", attempt=1, size=5, role=None,
+                       at=NOW - timedelta(minutes=1), context="personal", params=EngineParams())
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    result = env["tmp"] / "result.json"
+    assert run_cli(env, "--read-only", "--replay-safe", "--result-file", str(result), "--", TASK) == 0
+    assert [call["pool"] for call in launches(env)] == ["alpha", "beta"]
+    row = json.loads(result.read_text())
+    assert (row["attempt"], row["pool"], row["end_reason"], row["exit_status"]) == (2, "beta", "completed", 0)
+
+
+def test_failed_reservation_commit_writes_no_result(env, monkeypatch):
+    """RES-02: a failed reservation commit writes no result, and on retry keeps attempt 1."""
+    env["configure"](alpha_launch=launch("alpha"), beta_launch=launch("beta"))
+    real_transaction = Store.transaction
+    fail_on: set[int] = {1}
+    writes = 0
+
+    @contextmanager
+    def fail_on_write(self):
+        nonlocal writes
+        with real_transaction(self) as db:
+            yield db
+            if db.total_changes > 0:
+                writes += 1
+                if writes in fail_on:
+                    raise sqlite3.OperationalError("commit failed")
+
+    monkeypatch.setattr(Store, "transaction", fail_on_write)
+    result = env["tmp"] / "result.json"
+    assert run_cli(env, "--read-only", "--result-file", str(result), "--", TASK) == 75
+    assert nothing_reserved(env) and launches(env) == [] and not result.exists()
+    writes, fail_on = 0, {3}
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--read-only", "--replay-safe", "--result-file", str(result), "--", TASK) == 75
+    row = json.loads(result.read_text())
+    assert (row["attempt"], row["pool"], row["end_reason"]) == (1, "alpha", "refused")
+
+
+def test_unknown_tilde_user_in_result_file_exits_75(env):
+    """RES-02: an unknown ~user in --result-file exits 75 before reserving."""
+    assert run_cli(env, "--result-file", "~no-such-corral-user-xyz/result.json", "--", TASK) == 75
+    assert nothing_reserved(env) and launches(env) == []
 
 
 @pytest.mark.parametrize("args", [("--dry-run",), ("--pin", "nonexistent"), ("--size", "0")])

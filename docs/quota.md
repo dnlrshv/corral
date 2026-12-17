@@ -355,7 +355,8 @@ is your decision, which is why pooled mode is never the default.
 | `--result-file F` | Write the final attempt's record to `F` as one JSON object (see below). |
 | `--prompt-file F` | Read the task from a file instead of the arguments after `--`. |
 
-`run` holds a lock on the worktree for the whole job, so two runs in one worktree take
+`run` holds a lock on the worktree for the whole job, except for `--read-only` and
+`--shared-worktree` jobs, which do not take it, so two runs in one worktree take
 turns. Give each parallel worker its own worktree. Runs on one host share the Store,
 so concurrent runs spread across pools.
 
@@ -443,9 +444,9 @@ A read-only job:
 
 What this guarantees, and what it does not:
 
-- Corral guarantees that only a launch you declared as read-only is used, that your
-  environment variables are not passed on unless you name them, and that text from the
-  worktree is not added as instructions.
+- Corral guarantees that only a launch you declared as read-only is used, that a
+  read-only job's launch environment holds the listed basic variables plus those you
+  name, and that text from the worktree is not added as instructions.
 - The limits on the worker's tools come only from the harness and its flags. Corral
   does not sandbox the worker, check its flags or version, notice changes to the
   worktree, or protect secrets inside the worktree.

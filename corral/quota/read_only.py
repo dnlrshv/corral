@@ -16,6 +16,7 @@ from pathlib import Path
 
 from corral.quota.config import LaunchConfig, QuotaConfig
 from corral.quota.schema import QuotaError
+from corral.rules.loader import inside_worktree
 
 BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM")
 RESULT_FIELDS = (
@@ -51,15 +52,15 @@ def inherited_env(launch: LaunchConfig) -> dict[str, str]:
 
 
 def refuse_paths_inside(worktree: Path, paths: dict[str, Path]) -> None:
-    """RO-07: a hostile worktree must not supply Corral's own configuration or receive its result."""
+    """RO-07: a hostile worktree must not supply Corral's own configuration or receive its result.
+    ``paths`` are resolved."""
     for what, path in paths.items():
-        if path.expanduser().resolve().is_relative_to(worktree):
+        if inside_worktree(path, worktree):
             raise QuotaError(f"--read-only: the {what} is inside the worktree")
 
 
 def write_result(path: Path, row: dict) -> None:
     """RES-02: the final attempt as one JSON object, private, replacing any old file in one step."""
-    path = path.expanduser()
     temporary = None
     try:
         handle, temporary = tempfile.mkstemp(prefix=".corral-result-", dir=path.parent)
@@ -67,9 +68,13 @@ def write_result(path: Path, row: dict) -> None:
             json.dump({key: row.get(key) for key in RESULT_FIELDS}, out)
             out.write("\n")
         os.replace(temporary, path)
+        temporary = None
     except OSError:
         if temporary is not None:
-            Path(temporary).unlink(missing_ok=True)
+            try:
+                Path(temporary).unlink(missing_ok=True)
+            except OSError:
+                pass
         print("corral: warning: could not write the result file", file=sys.stderr)
 
 

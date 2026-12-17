@@ -574,8 +574,8 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
    the current worktree (a lock file in its git directory) before reserving and holds it for the
    job's duration. Concurrent
    `run` calls in the same worktree wait, or fail with `--no-wait`. To run workers in parallel,
-   give each its own worktree. `--shared-worktree` skips the lock for read-only tasks, and a
-   `--read-only` job never takes it (13.11). The
+   give each its own worktree. `--read-only` (13.11) and `--shared-worktree` jobs do not
+   take the lock. The
    child runs in the worktree with stdout and stderr streamed through. `--timeout` kills the
    process group (default: none).
 5. **Exit codes.**
@@ -742,10 +742,10 @@ pool can declare a second command for them, and `--read-only` runs only that com
 configuration, the guarantees and the harness check are in the
 [guide](../quota.md#read-only-jobs).
 
-Corral guarantees that only a launch the user declared as read-only is used, that the
-caller's environment variables are not passed on unless the user names them, and that text
-from the worktree is not added as instructions. The limits on the model's tools come from the
-harness and its flags. A sandbox made by Corral, checking a harness's flags or version, answer
+Corral guarantees that only a launch the user declared as read-only is used, that a
+read-only job's launch environment holds the listed basic variables plus those the user
+names, and that text from the worktree is not added as instructions. The limits on the
+model's tools come from the harness and its flags. A sandbox made by Corral, checking a harness's flags or version, answer
 schemas, detecting changes to the worktree and secrets inside the worktree are out of scope.
 
 `launch.read_only` holds `argv` (required), `env`, `pass_env` and `output_format`. Every other

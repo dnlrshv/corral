@@ -12,3 +12,9 @@ rules:
   - id: corral.stop-on-ambiguity
     text: When sources conflict or a criterion cannot be verified with the listed commands, stop and put the question in open_questions instead of choosing.
     reason: The orchestrator can answer a question in minutes; undoing a guessed decision costs a generation.
+  - id: corral.spec-is-the-source-of-truth
+    text: Build or rebuild a component only against a written spec that has testable requirements. Keep the spec, the architecture notes and the code map current in the same change as the code. Code that no spec covers is unfinished. If the spec or docs are missing, or sit outside the declared scope, report that as a blocker.
+    reason: The spec records the design and the code is one implementation of it. Without a current spec, architecture and code map, reviewers and later agents can only infer intent from code that may be wrong.
+  - id: corral.tests-verify-the-spec-not-the-code
+    text: Derive every test from the spec's requirements, not from the implementation. Each test names the requirement it checks and asserts the observable behaviour the spec promises. Never copy the current output into an expected value, and never mirror the function's internals or mock away the behaviour under test. If a requirement cannot be tested as written, report that as a blocker.
+    reason: A test written from the code proves only that the code does what it does, and it passes when the design was implemented wrongly. A test written from the spec checks that the intended behaviour is what runs.

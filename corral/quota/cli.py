@@ -14,14 +14,14 @@ from pathlib import Path
 
 import yaml
 
-from corral.config import load_config
+from corral.config import find_config_file, load_config
 from corral.execution.store import Store, StoreSchemaError
 from corral.quota.aging import snapshot as quota_snapshot
 from corral.quota.check import check_credentials
 from corral.quota.collectors import groups
 from corral.quota.collectors.base import observation
 from corral.quota.collectors.cached import CachedProvider
-from corral.quota.config import QuotaConfig, load_quota_config
+from corral.quota.config import QuotaConfig, load_quota_config, user_config_path
 from corral.quota.push import push_observations
 from corral.quota.schema import SCHEMA_VERSION, UTC, Diagnostic, QuotaError, iso, safe_alias, timestamp
 from corral.quota.store import OUTCOMES, QuotaStore, open_store
@@ -40,15 +40,17 @@ def _local_state() -> Path:
             else Path.home() / ".local" / "state") / "corral"
 
 
-def _options(parser, default) -> None:
-    parser.add_argument("--config", type=Path, default=default,
-                        help="Path to corral.yaml (default: nearest above cwd)")
+def _options(parser, default, command: str | None = None) -> None:
+    lookup = {"run": "Path to corral.yaml (default: your own configuration only)",
+              "store": "Accepted but not needed: this command reads only the Store"}.get(
+        command, "Path to corral.yaml (default: your own configuration, then the nearest above cwd)")
+    parser.add_argument("--config", type=Path, default=default, help=lookup)
     parser.add_argument("--state", type=Path, default=default,
                         help="Corral state directory containing controller.sqlite")
 
 
 def add_quota_parser(sub) -> None:
-    quota = sub.add_parser("quota", help="Collect and inspect local quota readings")
+    quota = sub.add_parser("quota", help="Collect quota, rank pools, and route tasks across subscriptions")
     _options(quota, None)
     commands = quota.add_subparsers(dest="quota_command", required=True)
     collect = commands.add_parser("collect", help="Collect quota without making model calls")
@@ -114,18 +116,38 @@ def add_quota_parser(sub) -> None:
     run_parser = add_run_parser(commands)
     for parser in (collect, record, refusal, bank, expect, snapshot, check, advise, assign,
                    outcome, runs, serve, run_parser):
-        _options(parser, argparse.SUPPRESS)
+        _options(parser, argparse.SUPPRESS,
+                 "run" if parser is run_parser else "store" if parser in (outcome, runs) else None)
         parser.set_defaults(handler=_run)
 
 
 def _registry(path: Path | None) -> QuotaConfig:
+    checked = []
     try:
+        if path is None:
+            user = user_config_path()
+            checked.append(str(user))
+            if user.exists():
+                path = user
+            else:
+                cwd = Path.cwd()
+                checked.append(f"corral.yaml in {cwd} and its ancestors")
+                path = find_config_file(cwd)
+                if path is None:
+                    raise QuotaError("no corral.yaml found")
+                checked.append(str(path))
+        else:
+            checked.append(str(path))
+            path = path.expanduser()
         config = load_config(path)
-        return load_quota_config(config.root / Path(config.quota_file).expanduser())
-    except (yaml.YAMLError, OSError, ValueError) as exc:
-        if isinstance(exc, QuotaError):
-            raise
-        raise QuotaError("could not load corral configuration") from None
+        quota_file = config.root / Path(config.quota_file).expanduser()
+        checked.append(str(quota_file))
+        return load_quota_config(quota_file)
+    except QuotaError as exc:
+        detail = str(exc)
+    except (yaml.YAMLError, OSError, ValueError, RuntimeError):
+        detail = "could not load corral configuration"
+    raise QuotaError(f"{detail} (checked {', '.join(checked)}). Pass --config PATH.") from None
 
 
 def _store(args: argparse.Namespace) -> QuotaStore:

@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,8 @@ RESET = "2026-12-05T23:10:00Z"
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(cli, "utc_now", lambda: NOW)
     repo = tmp_path / "repo"
@@ -26,7 +29,7 @@ def project(tmp_path, monkeypatch):
     document = {
         "schema_version": 1, "accounts": {"acct-a": {"home_contexts": ["ctx-1"]}},
         "pools": {"pool-a": {
-            "account": "acct-a", "kind": "subscription", "profile_pools": ["profile-a"],
+            "account": "acct-a", "kind": "subscription",
             "constraints": ["acct-a:5h", "acct-a:weekly"], "collector": {"type": "manual"},
         }},
     }
@@ -39,6 +42,90 @@ def project(tmp_path, monkeypatch):
     child.mkdir()
     monkeypatch.chdir(child)
     return repo, tmp_path / "state/corral/controller.sqlite", document, write
+
+
+def write_config(directory, document, pool):
+    directory.mkdir(parents=True, exist_ok=True)
+    config = directory / "corral.yaml"
+    config.write_text("quota_file: quota.yaml\n")
+    (directory / "quota.yaml").write_text(json.dumps(document | {
+        "pools": {pool: document["pools"]["pool-a"]},
+    }))
+    return config
+
+
+def test_quota_config_explicit_wins_over_user_and_repository(project, tmp_path, capsys):
+    _, _, document, _ = project
+    write_config(tmp_path / "xdg/corral", document, "pool-user")
+    explicit = write_config(tmp_path / "explicit", document, "pool-explicit")
+    assert main(["quota", "check", "--config", str(explicit)]) == 0
+    assert capsys.readouterr().out == "pool-explicit ok\n"
+
+
+def test_quota_config_user_wins_over_repository(project, tmp_path, capsys):
+    _, _, document, _ = project
+    write_config(tmp_path / "xdg/corral", document, "pool-user")
+    assert main(["quota", "check"]) == 0
+    assert capsys.readouterr().out == "pool-user ok\n"
+
+
+def test_quota_config_repository_without_quota_file_does_not_block_user(
+    project, tmp_path, monkeypatch, capsys,
+):
+    repo, _, document, _ = project
+    (repo / "corral.yaml").write_text("{}\n")
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    write_config(tmp_path / "home/.config/corral", document, "pool-user")
+    assert main(["quota", "check"]) == 0
+    assert capsys.readouterr().out == "pool-user ok\n"
+
+
+def test_quota_config_uses_nearest_repository_when_only_repository_configs_exist(
+    project, tmp_path, capsys,
+):
+    _, _, document, _ = project
+    write_config(tmp_path, document, "pool-outer")
+    assert main(["quota", "check"]) == 0
+    assert capsys.readouterr().out == "pool-a ok\n"
+
+
+def test_quota_config_missing_reports_user_and_repository_search(project, tmp_path, capsys):
+    repo, _, _, _ = project
+    (repo / "corral.yaml").unlink()
+    assert main(["quota", "check"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(tmp_path / "xdg/corral/corral.yaml") in captured.err
+    assert str(Path.cwd()) in captured.err
+    assert "ancestors" in captured.err
+    assert "--config" in captured.err
+
+
+def test_quota_config_missing_explicit_quota_file_reports_paths_without_falling_back(
+    project, tmp_path, capsys,
+):
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text("quota_file: missing.yaml\n# private comment\n")
+    assert main(["quota", "check", "--config", str(explicit)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(explicit) in captured.err
+    assert str(tmp_path / "missing.yaml") in captured.err
+    assert "--config" in captured.err
+    assert "private comment" not in captured.err
+
+
+def test_profile_pools_values_are_ignored_with_one_stderr_warning_and_clean_json(project, capsys):
+    _, _, document, write = project
+    pool = document["pools"]["pool-a"]
+    pool["profile_pools"] = {"arbitrary": "value"}
+    document["pools"]["pool-b"] = {**pool, "profile_pools": False}
+    write()
+    assert main(["quota", "snapshot", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["schema_version"] == 1
+    assert len(captured.err.splitlines()) == 1
+    assert "profile_pools is ignored and will be refused in a later release" in captured.err
 
 
 def test_record_refusal_and_snapshot_local_store(project, capsys):
@@ -146,7 +233,7 @@ def test_cli_collect_only_writes_to_explicit_state(project, monkeypatch, capsys,
         "type": "alibaba_token_plan", "name": "reader-a", "binary": "./fixture", "home": ".",
     }
     data["pools"]["pool-b"] = {
-        **data["pools"]["pool-a"], "profile_pools": ["profile-b"],
+        **data["pools"]["pool-a"],
         "collector": {"type": "command", "argv": ["must-not-run"]},
     }
     write()

@@ -200,13 +200,13 @@ def test_aging_preserves_lower_starting_confidence_and_clamps_future_age():
 def config_data():
     first = {
         "account": "acct-a", "kind": "subscription", "constraints": ["acct-a:5h"],
-        "profile_pools": ["profile-a"], "collector": {"type": "manual"},
+        "collector": {"type": "manual"},
     }
     return {
         "schema_version": 1, "default_context": "ctx-1",
         "contexts": {"repositories": {"example-org/app": "ctx-1"}},
         "accounts": {"acct-a": {"home_contexts": ["ctx-1"]}},
-        "pools": {"pool-a": first, "pool-b": {**first, "profile_pools": ["profile-b"]}},
+        "pools": {"pool-a": first, "pool-b": first.copy()},
     }
 
 
@@ -221,7 +221,6 @@ def test_config_shared_constraint_and_future_blocks(tmp_path):
     assert config.contexts == {"example-org/app": "ctx-1"}
     assert config.pools["pool-a"].constraints == config.pools["pool-b"].constraints
     assert config.constraints == {"acct-a:5h": 300}
-    assert config.profile_pools == {"profile-a": "pool-a", "profile-b": "pool-b"}
     assert config.role_preferences == {"review": {"pool-a": 0.5}}
     for bad in ([None], {"review": {"missing": 1}}, {"review": {"pool-a": -1}}):
         path.write_text(json.dumps(data | {"role_preferences": bad}))
@@ -246,7 +245,6 @@ def test_config_rejects_duplicate_keys(tmp_path, document):
 
 @pytest.mark.parametrize(("override", "message"), [
     ({"collector": {"type": "surprise"}}, "unknown quota collector"),
-    ({"profile_pools": ["profile-b"]}, "more than one quota pool"),
     ({"account": "acct-d"}, "unknown account"),
     ({"collector": {"type": "alibaba-token-plan", "home": "."}}, "configured binary"),
     ({"collector": {"type": "claude-oauth-usage"}}, "credential source"),

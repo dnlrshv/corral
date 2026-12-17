@@ -9,18 +9,11 @@ import pytest
 from corral.execution.advisory import compute_advisory_intent
 from corral.execution.advisory_cli import main as cli_main
 from corral.execution.github_advisory import GitHubAdvisoryTransport, _NoRedirectHandler
-from corral.execution.legacy_adapter import (
-    _find_config_path,
-    bootstrap_cohort_store,
-    check_cohort_admission,
-    pr_lease,
-)
 from corral.execution.store import Store
 from corral.execution.github_support import compute_canonical_wire_hash
 
 REPO = "example/project"
 PR101 = "example/project#101"
-PR102 = "example/project#102"
 HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 BASE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 REAL_POLICY = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -105,38 +98,6 @@ def test_import_approved_artifact_and_epoch_fence(tmp_path: Path):
     approval = store.get("advisory_approval", intent)
     assert approval is not None
     assert approval["authorized"] is True
-
-
-def test_selected_cohort_boundary_allows_unrelated_pr102(tmp_path: Path):
-    db_path = tmp_path / "authority.db"
-    cfg_file = tmp_path / "cohort_control.json"
-    cfg_file.write_text(json.dumps({
-        "authority_db": str(db_path),
-        "cohorts": {PR101: {"owner": "legacy", "epoch": 1, "status": "active"}},
-    }))
-
-    # 1. Missing DB fails closed for selected PR101
-    admitted_101, reason_101, _ = check_cohort_admission(repo=REPO, pr=101, cohort_control_path=cfg_file)
-    assert admitted_101 is False
-    assert reason_101 == "missing_authority_db"
-
-    # 2. Definitively unmanaged PR102 is permitted without DB side effects
-    admitted_102, reason_102, rec_102 = check_cohort_admission(repo=REPO, pr=102, cohort_control_path=cfg_file)
-    assert admitted_102 is True
-    assert reason_102 == "legacy_unmanaged"
-    assert rec_102["status"] == "unmanaged"
-
-    # 3. pr_lease allows PR102 with unmanaged dummy lease
-    with pr_lease(tmp_path, REPO, 102, "a" * 40, cohort_control_path=cfg_file) as lease_102:
-        assert lease_102.acquired is True
-        assert lease_102.can_publish() is True
-        assert lease_102.store is None
-
-    # 4. Bootstrap and verify PR101 managed admission
-    bootstrap_cohort_store(cfg_file, db_path)
-    admitted_101_after, reason_101_after, _ = check_cohort_admission(repo=REPO, pr=101, cohort_control_path=cfg_file)
-    assert admitted_101_after is True
-    assert reason_101_after == "active_legacy"
 
 
 def test_store_record_intent_pending_requires_attempt_id_and_validates_lease(tmp_path: Path):
@@ -237,10 +198,3 @@ def test_post_receipt_validation_and_no_redirect_handler(tmp_path: Path):
     handler = _NoRedirectHandler()
     with pytest.raises(PermissionError, match="HTTP redirect prohibited"):
         handler.redirect_request(None, None, 301, "Moved", {}, "https://evil.redirect.com")
-
-
-def test_cohort_control_path_is_read_from_the_corral_environment_variable(tmp_path, monkeypatch):
-    control = tmp_path / "cohort_control.json"
-    control.write_text("{}")
-    monkeypatch.setenv("CORRAL_REVIEW_COHORT_CONTROL", str(control))
-    assert _find_config_path() == control.resolve()

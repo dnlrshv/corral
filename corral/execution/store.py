@@ -387,17 +387,6 @@ class Store:
             )
             return True, "acquired", rec, epoch
 
-    def can_publish_cas(self, resource: str, owner: str, epoch: int, attempt_id: str, head_sha: str) -> bool:
-        with self.transaction() as db:
-            row = db.execute("SELECT owner, epoch, status FROM owners WHERE resource=?", (resource,)).fetchone()
-            if not row or row[0] != owner or row[1] != epoch or row[2] != "active":
-                return False
-            lease_row = db.execute("SELECT attempt_id, head_sha, status FROM leases WHERE resource=?", (resource,)).fetchone()
-            if not lease_row:
-                return False
-            l_attempt, l_sha, l_status = lease_row
-            return l_attempt == attempt_id and l_sha == head_sha and l_status == "in_flight"
-
     def record_intent_pending(
         self, intent: str, resource: str, owner: str, epoch: int, head_sha: str, base_sha: str,
         payload: dict, attempt_id: str

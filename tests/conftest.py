@@ -20,6 +20,12 @@ if str(REPO_ROOT) not in sys.path:
 DEMO_LOADERS = {"load_app_config": "config/app.yaml"}
 
 
+@pytest.fixture(autouse=True)
+def no_real_user_configuration(tmp_path_factory, monkeypatch):
+    """Quota commands prefer the user's own configuration: never find the developer's real one."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("no-user-config")))
+
+
 @pytest.fixture
 def demo_pkg(tmp_path: Path) -> Path:
     """Copy demo_pkg into a temp dir so builds are hermetic.

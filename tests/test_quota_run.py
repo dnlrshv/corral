@@ -1,4 +1,4 @@
-"""Pooled mode and ``corral quota run`` (docs/quota-routing.md section 13)."""
+"""Pooled mode and ``corral quota run`` (docs/specs/quota-routing.md section 13)."""
 
 from __future__ import annotations
 

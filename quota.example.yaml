@@ -41,7 +41,7 @@ engine:
   stale_after_minutes: 30       # Label becomes estimated; advice extrapolates from burn.
   stale_label_after_minutes: 120
   unknown_after_hours: 48
-  # Engine tunables (all optional; see docs/quota-advice.md): lambda, gamma_base, eta, ...
+  # Engine tunables (all optional; see docs/quota.md): lambda, gamma_base, eta, ...
 role_preferences:
   review: {pool-a: 1.0, pool-c: 0.5}   # 0 would make a pool ineligible for the role
 
@@ -55,7 +55,7 @@ role_preferences:
 #   read_token_env: EXAMPLE_QUOTA_READ_TOKEN
 #   writers:
 #     ws-a: {token_env: EXAMPLE_QUOTA_WS_A_TOKEN, pools: [pool-a, pool-c]}
-# Pooled mode and delegation (docs/quota-routing.md section 13). Launch commands are read only
+# Pooled mode and delegation (docs/quota.md section 4). Launch commands are read only
 # from your own ~/.config/corral configuration, never from a repository.
 # mode: pooled
 # run: {rules: off}  # personal adds the overlay; all also adds repository rules

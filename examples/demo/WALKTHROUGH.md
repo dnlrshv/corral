@@ -126,4 +126,4 @@ overall expected-load recall: 1.0000 (floor 0.95)
 Instruction retrieval-replay: clean (3 cases; overall recall 1.0000).
 ```
 
-These are synthetic corpus results, not a product benchmark. They show that the checked-in trigger rules retrieve the reviewed expected files without loading each case's forbidden topic file. Continue with the [weekly retrospective guide](../../docs/retro.md) or return to the [README adoption path](../../README.md#adoption-path).
+These are synthetic corpus results, not a product benchmark. They show that the checked-in trigger rules retrieve the reviewed expected files without loading each case's forbidden topic file. Continue with the [weekly retrospective guide](../../docs/retro.md) or return to the [adoption guide](../../docs/adoption.md).

@@ -1,4 +1,4 @@
-"""Quota engine: numeric fixtures from docs/quota-routing.md section 11, plus burn estimation."""
+"""Quota engine: numeric fixtures from docs/specs/quota-routing.md section 11, plus burn estimation."""
 
 from __future__ import annotations
 

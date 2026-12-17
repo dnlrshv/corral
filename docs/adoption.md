@@ -184,3 +184,12 @@ corral governance replay --root . --config examples/demo/corral.yaml
 ```
 
 A useful first milestone is deterministic: code map, lineage, surface reminders, staged checks, fallback preflight, and local governance all work without provider credentials. Add telemetry and the retrospective only after those repository contracts are stable.
+
+## Adoption order
+
+1. Start with the code map, lineage builder, and surface hooks. This bounds context loading and makes high-risk edits visible without model credentials.
+2. Add preflight and a small gotcha registry. Exercise the deterministic fallback before enabling model-backed briefs.
+3. Add fail-soft telemetry capture and weekly rollups. Treat missing path or CI data as unknown, not failure.
+4. Add provider-distinct retrospective seats, retrieval replay, staleness reporting, and the trusted-base governance gate. Keep all proposed instruction merges human-reviewed.
+
+Quota routing and managed execution are independent of this sequence; see the [quota routing guide](quota.md) and [managed execution](managed-execution.md).

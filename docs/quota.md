@@ -323,6 +323,26 @@ pools:
     repositories: {allow: ["example-org/*"], deny: ["example-org/secret-*"]}
 ```
 
+### Model choice per job
+
+When one subscription can run several models, list up to 64 safe aliases in `launch.models`
+and set `launch.requested_model` to the default. Put `"{model}"` in `argv` exactly once as a
+separate argument. If the pool has `read_only.argv`, include it there too.
+
+```yaml
+pools:
+  pool-a:
+    launch:
+      argv: [example-agent, --model, "{model}"]
+      models: [model-a, model-b]
+      requested_model: model-a
+```
+
+Ordinary jobs use the selected pool's default. `corral quota run --model model-b -- "Review the diff"`
+limits picks and retries to pools that list `model-b`. A pinned pool must also list it. If no
+eligible pool can run the model, the command exits 75 before reserving. Both previews name the
+requested model on stderr, and the run record and result file report it as `requested_model`.
+
 ### Separated and pooled mode
 
 In the default `separated` mode, accounts keep their home contexts and other work only
@@ -346,6 +366,7 @@ is your decision, which is why pooled mode is never the default.
 | `--role R` | Role for `role_preferences` and rules. A pool with preference 0 is not a candidate. |
 | `--repo P`, `--context C` | Repository (must match the worktree) or explicit context. |
 | `--pin POOL` | Run on this pool. It must be launchable and allowed for the role and repository. |
+| `--model NAME` | Run only on a pool that lists the named model. |
 | `--size N` | Relative job size (default 1). |
 | `--task-key K` | Your own label, kept in the run record. |
 | `--timeout S` | Seconds before the task's process group is stopped (default: none). |

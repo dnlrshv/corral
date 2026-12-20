@@ -18,6 +18,7 @@ import pytest
 
 from corral.cli import main as corral_main
 from corral.execution.store import Store
+from corral.quota.config import load_quota_config
 from corral.quota.engine import EngineParams, Request, allocate
 from corral.quota.schema import QuotaError
 from corral.quota.store import QuotaStore
@@ -149,6 +150,116 @@ def store(env):
     return QuotaStore(Store(env["state"] / "controller.sqlite"))
 
 
+def model_launch(**options):
+    return json.dumps({"argv": ["fake-alpha", "--model", "{model}"],
+                       "models": ["model-a", "model-b"], "requested_model": "model-a", **options})
+
+
+def load_model_launch(tmp_path, launch):
+    path = tmp_path / "quota.yaml"
+    path.write_text(f"""schema_version: 1
+accounts:
+  a: {{home_contexts: [personal]}}
+pools:
+  alpha:
+    account: a
+    kind: subscription
+    constraints: [a:weekly]
+    collector: {{type: manual}}
+    launch: {launch}
+""")
+    return load_quota_config(path).pools["alpha"].launch
+
+
+@pytest.mark.parametrize("options", [
+    {"models": "model-a"}, {"models": []}, {"models": None},
+    {"models": ["model-a", "--unsafe"]}, {"models": ["model-a", "model-a"]},
+    {"models": ["model-a", *[f"model-{i}" for i in range(64)]]},
+    {"requested_model": None}, {"requested_model": "model-c"},
+])
+def test_mod_01_invalid_model_list_or_default(tmp_path, options):
+    with pytest.raises(QuotaError):
+        load_model_launch(tmp_path, model_launch(**options))
+
+
+def test_mod_01_accepts_64_models_and_requires_a_default(tmp_path):
+    models = ["model-a", *[f"model-{i}" for i in range(63)]]
+    launch = json.loads(model_launch(models=models))
+    assert load_model_launch(tmp_path, json.dumps(launch)).models == tuple(models)
+    del launch["requested_model"]
+    with pytest.raises(QuotaError, match="requested_model"):
+        load_model_launch(tmp_path, json.dumps(launch))
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("argv", [
+    ["fake-alpha"], ["fake-alpha", "{model}", "{model}"],
+    ["fake-alpha", "--model={model}"], ["{model}", "fake-alpha"],
+])
+def test_mod_02_model_placeholder_must_be_one_whole_argument(tmp_path, read_only, argv):
+    options = {"read_only": {"argv": argv}} if read_only else {"argv": argv}
+    with pytest.raises(QuotaError, match=r"\{model\}"):
+        load_model_launch(tmp_path, model_launch(**options))
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_mod_02_model_placeholder_requires_list(tmp_path, read_only):
+    launch = {"argv": ["fake-alpha", "{model}"]}
+    if read_only:
+        launch = {"argv": ["fake-alpha"], "read_only": launch}
+    with pytest.raises(QuotaError, match=r"\{model\}"):
+        load_model_launch(tmp_path, json.dumps(launch))
+
+
+@pytest.mark.parametrize("model, pin", [("model-c", []), ("model-b", ["--pin", "beta"])])
+def test_mod_03_unsupported_model_exits_before_reserving(env, capsys, model, pin):
+    env["configure"](alpha_launch=model_launch(),
+                     beta_launch='{"argv": ["fake-beta"], "requested_model": "model-b"}')
+    assert run_cli(env, "--model", model, *pin, "task") == 75
+    error = capsys.readouterr().err
+    assert model in error and ("pinned pool" if pin else "no pool") in error
+    assert launches(env) == [] and store(env).assignments() == []
+
+
+def test_mod_03_retry_never_uses_a_pool_without_the_model(env, monkeypatch):
+    env["configure"](alpha_launch=model_launch(refusal_patterns=["usage limit"]))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--model", "model-b", "--replay-safe", "task") == 77
+    assert [row["pool"] for row in launches(env)] == ["alpha"]
+    assert len(store(env).assignments()) == 1
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("choice", [None, "model-b"])
+def test_mod_04_launch_and_records_use_the_chosen_model(env, read_only, choice):
+    argv = ["fake-alpha", "--model", "{model}", "{prompt}"]
+    ro_argv = ["fake-alpha", "review", *argv[1:]]
+    env["configure"](alpha_launch=model_launch(
+        argv=argv, prompt_in_argv=True, read_only={"argv": ro_argv, "pass_env": ["FAKE_LOG"]}))
+    result = env["tmp"] / "result.json"
+    mode = ["--read-only"] if read_only else []
+    selection = ["--model", choice] if choice else []
+    assert run_cli(env, *mode, *selection, "--result-file", str(result), "{model}") == 0
+    expected = choice or "model-a"
+    (child,) = launches(env)
+    prefix = ["review"] if read_only else []
+    assert child["argv"] == [*prefix, "--model", expected, "{model}"]
+    (record,) = store(env).runs()
+    assert record["requested_model"] == json.loads(result.read_text())["requested_model"] == expected
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--preview-prompt"])
+@pytest.mark.parametrize("choice", [None, "model-b"])
+def test_mod_05_previews_name_the_model_without_changing_the_prompt(env, capsys, flag, choice):
+    env["configure"](alpha_launch=model_launch())
+    selection = ["--model", choice] if choice else []
+    assert run_cli(env, "--pin", "alpha", *selection, flag, "task") == 0
+    output = capsys.readouterr()
+    assert (choice or "model-a") in output.err
+    assert output.out == ("task" if flag == "--preview-prompt" else "")
+    assert launches(env) == [] and store(env).assignments() == []
+
+
 # ----------------------------------------------------------------------------- pooled mode
 
 
@@ -207,7 +318,6 @@ def test_prompt_in_argv_requires_opt_in(tmp_path):
     path = tmp_path / "quota.yaml"
     path.write_text(path.read_text().replace(
         "    collector: {type: manual}\n", "    collector: {type: manual}\n    launch: {argv: [x, '{prompt}']}\n", 1))
-    from corral.quota.config import load_quota_config
     with pytest.raises(QuotaError):
         load_quota_config(path)
 

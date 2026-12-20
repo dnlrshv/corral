@@ -63,6 +63,7 @@ DEFAULT_STRIP_ENV = (
 )
 _PROMPT = "{prompt}"
 _PROMPT_FILE = "{prompt_file}"
+MODEL_PLACEHOLDER = "{model}"
 _LAUNCH_LABELS = ("harness", "tier", "requested_model", "requested_effort")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -88,7 +89,7 @@ class LaunchConfig:
     early_exit_seconds: float = 30.0
     cooldown_minutes: float = 15.0
     rules_in_argv: bool = False
-    # Labels for attempt records. They never change the command; harness and tier also select rules.
+    # Labels for attempt records. Harness and tier select rules, and requested_model is the default.
     harness: str | None = None
     tier: str | None = None
     requested_model: str | None = None
@@ -98,6 +99,7 @@ class LaunchConfig:
     max_prompt_bytes: int | None = None
     # Set only on the launch derived for a ``--read-only`` job: the child gets a minimal environment.
     read_only_job: bool = False
+    models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -423,19 +425,23 @@ def _output_format(raw: dict) -> str | None:
     return output_format
 
 
-def _argv(value: Any, prompt_in_argv: bool) -> tuple[str, ...]:
+def _argv(value: Any, prompt_in_argv: bool, *, model_in_argv: bool) -> tuple[str, ...]:
     if not isinstance(value, list) or not 0 < len(value) <= MAX_ITEMS:
         raise QuotaError("launch argv must be a non-empty list")
     argv = tuple(_text(item) for item in value)
-    if argv[0] in (_PROMPT, _PROMPT_FILE):
-        raise QuotaError("a prompt placeholder cannot be the executable")
-    for item in argv:
-        if (_PROMPT in item and item != _PROMPT) or (_PROMPT_FILE in item and item != _PROMPT_FILE):
-            raise QuotaError("prompt placeholders must be whole arguments")
+    for placeholder in (_PROMPT, _PROMPT_FILE, MODEL_PLACEHOLDER):
+        if argv[0] == placeholder:
+            raise QuotaError(f"{placeholder} cannot be the executable")
+        if any(placeholder in item and item != placeholder for item in argv):
+            raise QuotaError(f"{placeholder} must be a whole argument")
     if _PROMPT in argv and not prompt_in_argv:
         raise QuotaError("{prompt} in argv requires prompt_in_argv: true")
     if argv.count(_PROMPT) + argv.count(_PROMPT_FILE) > 1:
         raise QuotaError("at most one prompt placeholder")
+    if model_in_argv and argv.count(MODEL_PLACEHOLDER) != 1:
+        raise QuotaError("launch.models requires exactly one {model} in each launch argv")
+    if not model_in_argv and MODEL_PLACEHOLDER in argv:
+        raise QuotaError("{model} in argv requires launch.models")
     return argv
 
 
@@ -452,7 +458,7 @@ def _launch(value: Any) -> LaunchConfig:
     raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
                                    "strip_env", "early_exit_seconds", "cooldown_minutes",
                                    "rules_in_argv", "output_format", "read_only", "max_prompt_bytes",
-                                   *_LAUNCH_LABELS})
+                                   "models", *_LAUNCH_LABELS})
     output_format = _output_format(raw)
     prompt_in_argv = raw.get("prompt_in_argv", False)
     if type(prompt_in_argv) is not bool:
@@ -460,7 +466,15 @@ def _launch(value: Any) -> LaunchConfig:
     rules_in_argv = raw.get("rules_in_argv", False)
     if type(rules_in_argv) is not bool:
         raise QuotaError("rules_in_argv must be true or false")
-    argv = _argv(raw["argv"], prompt_in_argv)
+    labels = {key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw}
+    models = ()
+    if "models" in raw:
+        models = _aliases(raw["models"])
+        if not 1 <= len(models) <= 64:
+            raise QuotaError("launch.models must contain 1 to 64 model aliases")
+        if labels.get("requested_model") not in models:
+            raise QuotaError("launch.requested_model must name a model in launch.models")
+    argv = _argv(raw["argv"], prompt_in_argv, model_in_argv=bool(models))
     env = _env(raw.get("env", {}))
     patterns = raw.get("refusal_patterns", [])
     if not isinstance(patterns, list) or len(patterns) > MAX_ITEMS:
@@ -480,7 +494,8 @@ def _launch(value: Any) -> LaunchConfig:
     read_only = None
     if "read_only" in raw:
         block = fields(raw["read_only"], {"argv"}, {"env", "pass_env", "output_format"})
-        read_only = ReadOnlyLaunch(_argv(block["argv"], prompt_in_argv), _env(block.get("env", {})),
+        read_only = ReadOnlyLaunch(_argv(block["argv"], prompt_in_argv, model_in_argv=bool(models)),
+                                   _env(block.get("env", {})),
                                    _env_names(block.get("pass_env", []), "read_only.pass_env"),
                                    _output_format(block))
     max_prompt_bytes = raw.get("max_prompt_bytes")
@@ -489,8 +504,7 @@ def _launch(value: Any) -> LaunchConfig:
     return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
                         _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
                         rules_in_argv, output_format=output_format, read_only=read_only,
-                        max_prompt_bytes=max_prompt_bytes,
-                        **{key: safe_alias(raw[key]) for key in _LAUNCH_LABELS if key in raw})
+                        max_prompt_bytes=max_prompt_bytes, models=models, **labels)
 
 
 def _repository_policy(value: Any) -> RepositoryPolicy:

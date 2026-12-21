@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from corral.quota.run_output import read_output
+from corral.quota.run_output import read_errors, read_output
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_quota_run import env, store, trusted_tmp_path  # noqa: E402, F401
 
-CLAUDE, CODEX, AGY = "claude-json-v1", "codex-jsonl-v1", "agy-json-v1"
+CLAUDE, CODEX, AGY, QWEN = "claude-json-v1", "codex-jsonl-v1", "agy-json-v1", "qwen-json-v1"
 
 
 def claude(usage=None, **changes):
@@ -50,6 +50,31 @@ def agy(usage=None, **changes):
         "usage": {"input_tokens": 10031, "output_tokens": 318, "thinking_tokens": 297,
                   "cache_read_tokens": 0, "total_tokens": 10349, **(usage or {})}, **changes,
     }
+
+
+def qwen(**changes):
+    return [
+        {"type": "system", "subtype": "init", "uuid": "u0", "session_id": "s1", "cwd": "/work/repo",
+         "tools": ["read_file"], "mcp_servers": [], "model": "model-q", "permission_mode": "yolo",
+         "slash_commands": [], "qwen_code_version": "0.24.4", "agents": []},
+        {"type": "assistant", "uuid": "u1", "session_id": "s1", "parent_tool_use_id": None,
+         "message": {"model": "model-q", "usage": {"input_tokens": 1000, "output_tokens": 90,
+                     "cache_read_input_tokens": 0, "total_tokens": 1090}, "content": []}},
+        {"type": "user", "uuid": "u2", "session_id": "s1", "parent_tool_use_id": None,
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "File content"}]}},
+        {"type": "assistant", "uuid": "u3", "session_id": "s1", "parent_tool_use_id": None,
+         "message": {"model": "model-q", "usage": {"input_tokens": 1200, "output_tokens": 10,
+                     "cache_read_input_tokens": 900, "total_tokens": 1210}, "content": []}},
+        {"type": "result", "subtype": "success", "uuid": "u4", "session_id": "s1", "is_error": False,
+         "duration_ms": 9785, "duration_api_ms": 8833, "num_turns": 2, "result": "# Heading",
+         "permission_denials": [],
+         "usage": {"input_tokens": 2200, "output_tokens": 100, "cache_read_input_tokens": 900,
+                   "total_tokens": 2300},
+         "stats": {"models": {"model-q": {
+             "api": {"totalRequests": 2, "totalErrors": 0, "totalLatencyMs": 8785},
+             "tokens": {"prompt": 2200, "candidates": 100, "total": 2300, "cached": 900, "thoughts": 40},
+         }}, "tools": {}, "files": {}}, **changes},
+    ]
 
 
 def encode(value):
@@ -146,6 +171,9 @@ LIMIT = "You have reached your usage limit."
     (CODEX, codex({"type": "turn.failed", "error": {"message": LIMIT}}), 1, 77),
     (CODEX, codex(message(LIMIT, "commentary"), {"type": "error", "message": "Model not found."}), 1, 1),
     (CLAUDE, claude(result=LIMIT), 1, 1),
+    # QWN-06. Wrapped once more so encode() writes the event array as one JSON document.
+    (QWEN, [qwen(is_error=True, result=LIMIT)], 0, 77),
+    (QWEN, [qwen(result=LIMIT)], 1, 1),
 ])
 def test_refusal_inside_json_output(env, name, sample, child, code):  # noqa: F811
     """USE-05: a refusal in the tool's error field counts, the same words in its answer do not."""
@@ -229,3 +257,73 @@ def test_missing_optional_counts_are_null():
 def test_unexpected_values(name, sample):
     """USE-03, USE-04: unexpected statuses, empty answers and bad counts are rejected."""
     assert read_output(name, encode(sample)) is None
+
+
+def test_qwen_measured_run(env):  # noqa: F811
+    """QWN-01 through QWN-05: accept the format and record the final result."""
+    fake_output(env, json.dumps(qwen(), indent=2).encode(), QWEN, argv=("--output-format", "json"))
+    result = run(env, capture_output=True)
+    assert result.returncode == 0 and result.stdout == b"# Heading\n"
+    (row,) = store(env).runs()
+    assert row["observed_model"] == "model-q"
+    assert row["usage"] == {
+        "fresh_input": 1300, "cached_input": 900, "cache_writes": None,
+        "output": 100, "reasoning": 40, "turns": 2,
+    }
+
+
+def test_qwen_missing_optional_counts():
+    """QWN-04: missing cache, thoughts and turns are null."""
+    sample = qwen(usage={"input_tokens": 2200, "output_tokens": 100}, stats={"models": {"model-q": {"tokens": {}}}})
+    del sample[-1]["num_turns"]
+    assert read_output(QWEN, json.dumps(sample).encode()).usage == {
+        "fresh_input": 2200, "cached_input": None, "cache_writes": None,
+        "output": 100, "reasoning": None, "turns": None,
+    }
+
+
+@pytest.mark.parametrize("sample", [
+    pytest.param(qwen(usage={"input_tokens": 10, "cache_read_input_tokens": 11, "output_tokens": 1}),
+                 id="cache-exceeds-input"),
+    pytest.param([*qwen(), {"type": "user"}], id="result-not-last"),
+    pytest.param([*qwen(), qwen()[-1]], id="two-results"),
+    pytest.param(qwen()[:-1], id="no-result"),
+    pytest.param(qwen(is_error=True, result=LIMIT), id="error-result"),
+    pytest.param(qwen(subtype="error"), id="non-success-subtype"),
+    pytest.param(qwen()[-1], id="not-an-array"),
+    pytest.param([None, *qwen()], id="non-object-event"),
+])
+def test_qwen_raw_fallback(env, sample):  # noqa: F811
+    """QWN-02, QWN-03, QWN-04, QWN-06: unexpected output passes through raw."""
+    raw = json.dumps(sample).encode()
+    fake_output(env, raw, QWEN)
+    result = run(env, capture_output=True)
+    assert result.returncode == 0 and result.stdout == raw
+    (row,) = store(env).runs()
+    assert row["usage"] is row["observed_model"] is None
+
+
+@pytest.mark.parametrize("sample, expected", [
+    (qwen(is_error=True, result=LIMIT), [LIMIT]),
+    (qwen(is_error=False, result=LIMIT), []),
+    (qwen(is_error=True, result=123), []),
+    ([*qwen(is_error=True, result=LIMIT), {"type": "user"}], []),
+])
+def test_qwen_read_errors(sample, expected):
+    """QWN-02, QWN-06: match refusal patterns against a valid array's final error string."""
+    assert read_errors(QWEN, json.dumps(sample).encode()) == expected
+
+
+@pytest.mark.parametrize("init_model, stats_model, expected", [
+    ("model-init", "model-stats", "model-init"),
+    ("unsafe model", "model-stats", "model-stats"),
+    ("unsafe model", "unsafe model", None),
+])
+def test_qwen_observed_model(init_model, stats_model, expected):
+    """QWN-05: prefer a safe init alias and keep counts even without a safe alias."""
+    sample = qwen(stats={"models": {stats_model: {"tokens": {"thoughts": 40}}}})
+    sample[0]["model"] = init_model
+    measured = read_output(QWEN, json.dumps(sample).encode())
+    assert measured.observed_model == expected
+    assert measured.usage["fresh_input"] == 1300
+    assert measured.usage["reasoning"] == 40

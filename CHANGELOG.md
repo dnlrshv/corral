@@ -20,6 +20,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - Opt-in personal and repository rules for `corral quota run`, with `--no-rules`, `--preview-prompt` and rule IDs in `--dry-run`.
 - Read-only jobs for `corral quota run`: `--read-only` runs only a pool's declared `launch.read_only` command, with a minimal environment, no repository rules and no worktree lock, and records `read_only`. Also `--exclude POOL`, `--result-file` for the final attempt's record, and `launch.max_prompt_bytes` for harnesses that cut long prompts.
 - Opt-in `launch.output_format` records measured usage for fresh sessions. Add the tool's JSON flag to `argv` to replace streaming stdout with the final answer. Quota refusals reported inside that JSON are recognised.
+- `qwen-json-v1` extracts the answer, measured usage, and model from Qwen Code 0.24.x JSON output.
 - `preflight.effort` config key and `corral preflight --effort`. `null` omits the parameter for models that reject it.
 - Seat status `incomplete` for refusals and output-limit stops; per-seat `options.max_tokens`.
 - Optional structured outputs for `anthropic-sdk` seats (`options.structured_output`), plus `options.effort`; replies are rendered back into the existing text contracts.

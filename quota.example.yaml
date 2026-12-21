@@ -63,6 +63,7 @@ role_preferences:
 #              read_only: {argv: [vendor-cli, -p, --read-only-flags]}}
 #   pool-b:
 #     # Fresh sessions only. Add the tool's JSON flag to argv. Stdout stops streaming.
+#     # Other formats: claude-json-v1, agy-json-v1, qwen-json-v1 (Qwen Code: --output-format json).
 #     launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}
 #   pool-c:
 #     # One subscription, multiple models. A special job can pass --model model-b.

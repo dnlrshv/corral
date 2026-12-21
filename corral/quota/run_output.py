@@ -27,8 +27,11 @@ def read_output(output_format: str, raw: bytes | bytearray) -> RunOutput | None:
 def read_errors(output_format: str, raw: bytes | bytearray) -> list[str]:
     """The tool's own error messages. These tools report some only on stdout in JSON mode."""
     try:
-        if output_format == "claude-json-v1":
-            row = _object(load_json(raw, limit=len(raw)))
+        if output_format in {"claude-json-v1", "qwen-json-v1"}:
+            if output_format == "qwen-json-v1":
+                _, row = _qwen_events(raw)
+            else:
+                row = _object(load_json(raw, limit=len(raw)))
             messages = [row.get("result")] if row.get("is_error") is True else []
         elif output_format == "codex-jsonl-v1":
             events = [_object(load_json(line, limit=len(line))) for line in raw.splitlines()]
@@ -89,10 +92,42 @@ def _agy(raw: bytes | bytearray) -> RunOutput:
     ))  # num_turns stays out: the tool reports 1 however many requests it made.
 
 
+def _qwen_events(raw: bytes | bytearray) -> tuple[list[dict], dict]:
+    rows = load_json(raw, limit=len(raw))
+    _require(isinstance(rows, list))
+    events = [_object(row) for row in rows]
+    results = [event for event in events if event.get("type") == "result"]
+    _require(len(results) == 1 and results[0] is events[-1])
+    return events, results[0]
+
+
+def _qwen(raw: bytes | bytearray) -> RunOutput:
+    events, row = _qwen_events(raw)
+    _require(row.get("subtype") == "success" and row.get("is_error") is False)
+    usage = _object(row.get("usage"))
+    cached = _optional(usage, "cache_read_input_tokens")
+    fresh = _count(usage, "input_tokens") - (cached or 0)
+    _require(fresh >= 0)
+    models = _object(_object(row.get("stats", {})).get("models", {}))
+    tokens = {}
+    if len(models) == 1:
+        tokens = _object(_object(next(iter(models.values()))).get("tokens", {}))
+    init = next((event for event in events
+                 if event.get("type") == "system" and event.get("subtype") == "init"), {})
+    return RunOutput(_answer(row.get("result")), _usage(
+        fresh_input=fresh,
+        cached_input=cached,
+        output=_count(usage, "output_tokens"),
+        reasoning=_optional(tokens, "thoughts"),
+        turns=_optional(row, "num_turns"),
+    ), _model_alias(init.get("model")) or _only_model(models))
+
+
 FORMATS: dict[str, Callable[[bytes | bytearray], RunOutput]] = {
     "claude-json-v1": _claude,
     "codex-jsonl-v1": _codex,
     "agy-json-v1": _agy,
+    "qwen-json-v1": _qwen,
 }
 
 
@@ -131,7 +166,11 @@ def _optional(row: dict, name: str) -> int | None:
 def _only_model(models: dict) -> str | None:
     if len(models) != 1:
         return None
+    return _model_alias(next(iter(models)))
+
+
+def _model_alias(value: Any) -> str | None:
     try:
-        return safe_alias(next(iter(models)))
+        return safe_alias(value)
     except QuotaError:
         return None  # An unusual label is left out; the answer and counts still stand.

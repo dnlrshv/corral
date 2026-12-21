@@ -507,7 +507,7 @@ The requirements are RO-01 to RO-07 and RES-01 to RES-03 in
 
 An exit within `early_exit_seconds` is a quota refusal if stderr matches a
 `refusal_patterns` entry on a non-zero exit, or if structured JSON errors
-(`claude-json-v1`, `codex-jsonl-v1`) match even on exit 0. The pool rests for
+(`claude-json-v1`, `codex-jsonl-v1`, `qwen-json-v1`) match even on exit 0. The pool rests for
 `cooldown_minutes` (this blocks only that pool, not a shared limit), and `run` exits 77
 and prints the next pick. It retries once on that pick only with `--replay-safe`; a pin
 is never switched. A later match, or a match only in normal output, is an ordinary failure.
@@ -608,8 +608,8 @@ The requirements behind these rules are REC-01 to REC-06 in
 ## 7. Measured usage
 
 For a launch that starts a fresh session, set `launch.output_format` to
-`claude-json-v1`, `codex-jsonl-v1` or `agy-json-v1`, and add the tool's own JSON flag
-to `launch.argv`:
+`claude-json-v1`, `codex-jsonl-v1`, `agy-json-v1` or `qwen-json-v1`, and add the
+tool's own JSON flag to `launch.argv`. For Qwen Code 0.24.x, use `--output-format json`.
 
 ```yaml
 launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}
@@ -621,9 +621,9 @@ stdout through as it arrives. Unexpected output, timeouts and interrupts pass th
 bytes through, with usage unknown. If Corral itself is killed, buffered output is lost.
 Stderr still streams, and the exit status is kept.
 
-With `claude-json-v1` and `codex-jsonl-v1`, `refusal_patterns` are also matched against
-the error messages in the JSON output, even when the tool exits 0, and never against the
-answer.
+With `claude-json-v1`, `codex-jsonl-v1` and `qwen-json-v1`, `refusal_patterns` are
+also matched against the error messages in the JSON output, even when the tool exits 0,
+and never against the answer.
 
 ## 8. Plan around resets
 

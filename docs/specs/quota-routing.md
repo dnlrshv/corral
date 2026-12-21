@@ -600,8 +600,8 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--model NAME]
      count towards shares) or `refused`.
 6. **Refusal and retry.**
    - **Early refusal:** a non-zero exit within `early_exit_seconds` (default 30) whose stderr
-     matches one of the pool's `refusal_patterns`. With `claude-json-v1` or `codex-jsonl-v1`, a
-     match in the error field of the JSON output also counts, even with exit 0 (13.10). Only
+     matches one of the pool's `refusal_patterns`. With `claude-json-v1`, `codex-jsonl-v1` or `qwen-json-v1`,
+     a match in the error field of the JSON output also counts, even with exit 0 (13.10). Only
      these count as a refusal before work began. Other stdout is never matched, because model
      output can contain any text.
    - On an early refusal, `run` writes a **pool-local cooldown**, a new record kind that blocks
@@ -733,8 +733,8 @@ opt in to parsing the tool's own JSON output. The configuration is in the
 [guide](../quota.md#7-measured-usage).
 
 - **USE-01 Opt-in formats.** `launch.output_format` accepts only `claude-json-v1`,
-  `codex-jsonl-v1` and `agy-json-v1`. Without it, stdout is inherited and streams to the
-  caller before the child exits.
+  `codex-jsonl-v1`, `agy-json-v1` and `qwen-json-v1`. Without it, stdout is inherited
+  and streams to the caller before the child exits.
 - **USE-02 Output and status.** With a format, Corral buffers stdout up to 8 MiB and passes it
   through as it arrives on overflow. Stderr still streams, a quick exit is classified as
   before, output still in the pipe at exit is not lost, and a closed stdout does not change
@@ -744,9 +744,29 @@ opt in to parsing the tool's own JSON output. The configuration is in the
 - **USE-04 Counts.** Available token counts are recorded and missing ones are null.
   Unexpected output, unexpected statuses, timeouts and interrupts pass the raw bytes through
   once, with usage unknown. If Corral itself is terminated, buffered output is lost.
-- **USE-05 Refusals in JSON.** The tools behind `claude-json-v1` and `codex-jsonl-v1` report
-  some errors only on stdout. `refusal_patterns` are also matched against each error message
-  in that output, even if the tool exits 0, and never against the answer.
+- **USE-05 Refusals in JSON.** With `claude-json-v1`, `codex-jsonl-v1` and
+  `qwen-json-v1`, `refusal_patterns` are also matched against each error message
+  in the JSON output, even if the tool exits 0, and never against the answer.
+
+- **QWN-01 Format.** `qwen-json-v1` accepts Qwen Code 0.24.x output from
+  `--output-format json`.
+- **QWN-02 Events.** The entire stdout must be one JSON array of objects with exactly one
+  `type: result` event at the end.
+- **QWN-03 Success.** The result event must have `subtype: success` and `is_error: false`.
+  Its non-blank `result` string supplies the answer.
+- **QWN-04 Usage.** Use the result event's aggregate `usage`. Subtract optional
+  `cache_read_input_tokens` from required `input_tokens` for `fresh_input`, using zero
+  for the subtraction when cache is absent. The difference must be non-negative.
+  Map `cache_read_input_tokens` to `cached_input`, required `output_tokens` to `output`,
+  optional `num_turns` to `turns`, and optional `tokens.thoughts` under the sole
+  `stats.models` entry to `reasoning`. Counts are non-negative integers. Missing optional
+  counts and `cache_writes` are null.
+- **QWN-05 Model.** Prefer the `model` from the `type: system`, `subtype: init` event
+  if it is a safe alias. Otherwise use the sole key in `stats.models` if it is a safe
+  alias. If neither identifies a safe alias, the model is null and valid counts are kept.
+- **QWN-06 Fallback and errors.** Unexpected output passes through raw under USE-04.
+  In an array meeting QWN-02, expose a string `result` for refusal matching if the
+  result event has `is_error: true`.
 
 ### 13.11 Read-only jobs and job results
 

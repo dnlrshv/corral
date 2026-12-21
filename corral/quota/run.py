@@ -22,13 +22,15 @@ import tempfile
 import time
 import uuid
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from corral.quota.advice import HISTORY_LIMIT
 from corral.quota.aging import Aging
-from corral.quota.config import REPOSITORY, LaunchConfig, QuotaConfig, load_quota_config, user_config_path
+from corral.quota.config import MODEL_PLACEHOLDER, REPOSITORY, LaunchConfig, QuotaConfig
+from corral.quota.config import load_quota_config, user_config_path
 from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
 from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
 from corral.quota.read_only import inherited_env, read_only_config, refuse_paths_inside, write_result
@@ -328,21 +330,24 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                 env: dict[str, str], timeout: float | None,
                 lock_fd: int | None) -> tuple[int, float, bytes, list[str], RunOutput | None]:
     """Run one attempt and report its status, duration, early stderr, reported errors and measured output."""
-    argv = [executable, *launch.argv[1:]]
     prompt_file = None
     output = bytearray() if launch.output_format is not None else None
     stdin_data: bytes | None = prompt.encode()
+    substitutions = {}
+    if launch.requested_model is not None:
+        substitutions[MODEL_PLACEHOLDER] = launch.requested_model
     try:
         try:
-            if "{prompt_file}" in argv:
+            if "{prompt_file}" in launch.argv:
                 handle, prompt_file = tempfile.mkstemp(prefix="corral-prompt-")
                 with os.fdopen(handle, "wb") as out:
                     out.write(stdin_data)
-                argv = [prompt_file if item == "{prompt_file}" else item for item in argv]
+                substitutions["{prompt_file}"] = prompt_file
                 stdin_data = None
-            elif "{prompt}" in argv:
-                argv = [prompt if item == "{prompt}" else item for item in argv]
+            elif "{prompt}" in launch.argv:
+                substitutions["{prompt}"] = prompt
                 stdin_data = None
+            argv = [executable, *(substitutions.get(item, item) for item in launch.argv[1:])]
             started = time.monotonic()
             proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
                                     # A live worker keeps the lock even if Corral dies.
@@ -437,6 +442,10 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
     def skip_rules(pid: str) -> str | None:
         return _skip_rules(config.pools[pid].launch, rules.get(pid, ()), task)
 
+    def selected_launch(pid: str) -> LaunchConfig:
+        launch = config.pools[pid].launch
+        return launch if args.model is None else replace(launch, requested_model=args.model)
+
     def pick(attempt: int, pin: str | None, *, write: bool) -> str | None:
         now = now_fn()
         obs = {pid: store.history(pid, limit=HISTORY_LIMIT) for pid in config.pools} if store else {}
@@ -461,7 +470,7 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         pending: dict = {}
 
         def run_row(pid):
-            launch = config.pools[pid].launch
+            launch = selected_launch(pid)
             prefix = "" if skip_rules(pid) else render_rules(rules.get(pid, ()))
             pending.clear()
             pending.update(_run_row(launch, pid, job_id, attempt, render_prompt(prefix, task), iso(now), prefix,
@@ -499,19 +508,23 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             if attempt == 2:
                 return EXIT_REFUSED
             raise RunError(EXIT_NO_POOL, "no launchable pool is available")
-        launch = config.pools[pool_id].launch
+        launch = selected_launch(pool_id)
         skip = skip_rules(pool_id)
         selected = () if skip else rules.get(pool_id, ())
         if skip:
             print(f"corral: skipping rules on {pool_id}: {skip}", file=sys.stderr)
+        model = launch.requested_model if launch.models else None
         if args.preview_prompt:
+            if model is not None:
+                print(f"corral: requested model {model}", file=sys.stderr)
             sys.stdout.buffer.write(render_prompt(render_rules(selected), task).encode())
             return 0
         if args.dry_run:
             ids = ", ".join(rule.id for rule in selected) or "none"
             kind = "read-only " if launch.read_only_job else ""
+            model_hint = f", model {model}" if model is not None else ""
             print(f"corral: would run {kind}on {pool_id} ({effective_mode(config, request)} mode), "
-                  f"harness {launch.harness or 'none'}, tier {launch.tier or 'standard'}, rules {ids}",
+                  f"harness {launch.harness or 'none'}, tier {launch.tier or 'standard'}{model_hint}, rules {ids}",
                   file=sys.stderr)
             return 0
         prompt = render_prompt(render_rules(selected), task)
@@ -600,6 +613,14 @@ def run(args, db_path: Path, now_fn) -> int:
         role = safe_alias(args.role) if args.role is not None else None
         context = safe_alias(args.context) if args.context is not None else None
         task_key = safe_alias(args.task_key) if args.task_key is not None else None
+        model_pools = set(config.pools)
+        if args.model is not None:
+            model = safe_alias(args.model)
+            model_pools = {pid for pid, pool in config.pools.items() if pool.launch and model in pool.launch.models}
+            if args.pin and args.pin not in model_pools:
+                raise RunError(EXIT_NO_POOL, f"the pinned pool does not list model {model}")
+            if not model_pools:
+                raise RunError(EXIT_NO_POOL, f"no pool for this job lists model {model}")
         request = Request(role=role, context=context, repo=repo, pin=args.pin)
         preview = args.dry_run or args.preview_prompt
         unlocked = preview or args.shared_worktree or args.read_only
@@ -609,8 +630,8 @@ def run(args, db_path: Path, now_fn) -> int:
             trusted = trusted_path_entries(os.environ.get("PATH", ""), top)
             executables = {}
             for pid, pool in config.pools.items():
-                if pool.launch is None or pid in args.exclude or not pool.repositories.permits(repo) \
-                        or preference(config, role, pid) <= 0:
+                if (pool.launch is None or pid not in model_pools or pid in args.exclude
+                        or not pool.repositories.permits(repo) or preference(config, role, pid) <= 0):
                     continue
                 try:
                     executables[pid] = resolve_executable(pool.launch.argv[0], trusted, top)
@@ -672,6 +693,7 @@ def add_run_parser(commands):
     scope.add_argument("--repo", help="owner/name; must match the current worktree")
     scope.add_argument("--context")
     parser.add_argument("--pin", help="Run on this pool (must be launchable and allowed)")
+    parser.add_argument("--model", metavar="NAME", help="Run only on a pool that lists this model")
     parser.add_argument("--size", type=float, default=1.0, help="Relative job size (default 1)")
     parser.add_argument("--task-key", help="Your own label for the task, kept in the run record")
     parser.add_argument("--timeout", type=float, help="Seconds before the task is stopped")

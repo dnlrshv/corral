@@ -545,16 +545,17 @@ pools:
   providers (given in the guide) plus any extra names in `strip_env`.
 
   No credential value is ever written to configuration, the Store or output.
-- **Labels.** The optional keys `harness`, `tier`, `requested_model` and `requested_effort` are
-  your own names for what the command runs. They are copied to the run record (13.8) and never
-  change the command. With rules on, `harness` and `tier` also select the rules to send (13.9).
+- **Labels.** The keys `harness`, `tier`, `requested_model` and `requested_effort` describe what
+  the command runs and are copied to the run record (13.8). With rules on, `harness` and `tier`
+  also select the rules to send (13.9). `requested_model` sets the default if `models` is
+  configured (13.12).
 - **Advice** (CLI, HTTP and hook) reports only `launchable: true|false` per pool, never argv
   templates or environment.
 
 ### 13.3 `corral quota run`
 
 ```
-corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--size N]
+corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--model NAME] [--size N]
                  [--task-key K] [--timeout DURATION] [--replay-safe] [--no-rules]
                  [--read-only] [--exclude POOL]... [--result-file F]
                  [--dry-run | --preview-prompt]
@@ -797,6 +798,27 @@ setting comes from `launch`. `launch.argv`, `launch.env`, `launch.pass_env` and
   it exits 75 before reserving. The message names the size and the limit. Without the key
   nothing changes. Reason: one harness cut a 500 KB prompt at about 190 KB, kept the start,
   and still exited 0, so the task at the end was lost.
+
+### 13.12 Model choice per job
+
+- **MOD-01 Model list.** `launch.models`, when present, contains 1 to 64 distinct safe quota
+  aliases. `launch.requested_model` is required and must be in that list. Without a model list,
+  `requested_model` continues to describe the fixed command.
+- **MOD-02 Placeholder.** With `launch.models`, both `launch.argv` and, if declared,
+  `launch.read_only.argv` must contain `{model}` exactly once as a whole argument after the
+  executable. Without `launch.models`, both commands refuse `{model}`. The existing prompt
+  placeholders still work alongside `{model}`.
+- **MOD-03 Candidates.** `corral quota run --model NAME` limits picks, including retries,
+  to pools that list that alias and meet the other job eligibility checks. A pinned pool must
+  list the alias. If no candidate supports the request, `run` explains why and exits 75 before
+  reserving.
+- **MOD-04 Launch and records.** In the selected command, Corral replaces `{model}` with
+  the explicit choice or the selected pool's default `requested_model`. Omitting `--model`
+  leaves normal pool routing in place and uses only each pool's default. Each attempt record
+  and the result file report the model requested for that attempt.
+- **MOD-05 Previews.** When the pool declares `launch.models`, `--dry-run` and
+  `--preview-prompt` name the requested model. `--preview-prompt` reports it on stderr so
+  stdout still contains only the prompt.
 
 ## 14. Reset-aware planning
 

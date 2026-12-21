@@ -64,3 +64,9 @@ role_preferences:
 #   pool-b:
 #     # Fresh sessions only. Add the tool's JSON flag to argv. Stdout stops streaming.
 #     launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}
+#   pool-c:
+#     # One subscription, multiple models. A special job can pass --model model-b.
+#     launch:
+#       argv: [example-agent, --model, "{model}"]
+#       models: [model-a, model-b]
+#       requested_model: model-a

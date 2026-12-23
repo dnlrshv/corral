@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var draft: AppSettings
     @State private var token = ""
     @State private var message = ""
+    @State private var isSaving = false
     @State private var login = LaunchAtLogin()
 
     init(model: AppModel) {
@@ -23,6 +24,9 @@ struct SettingsView: View {
             Section("Corral") {
                 TextField("Path to corral", text: $draft.corralPath, prompt: Text("Found on your login shell’s PATH"))
                 TextField("Path to quota.yaml", text: $draft.configPath, prompt: Text("Corral’s default"))
+                Toggle("Keep Claude logins fresh", isOn: $draft.keepsClaudeFresh)
+                Text("Runs Claude Code briefly when an idle login has expired. Turn this off if something else renews your logins.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("Logins are checked on this Mac only. Remote hosts are not supported yet.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -36,6 +40,7 @@ struct SettingsView: View {
                 Button("Save", action: save).keyboardShortcut(.defaultAction)
             }
         }
+        .disabled(isSaving)
         .formStyle(.grouped)
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
@@ -47,11 +52,15 @@ struct SettingsView: View {
             message = problem
             return
         }
-        guard model.apply(draft, newToken: token.isEmpty ? nil : token) else {
-            message = "The token could not be stored in the keychain. Nothing else was changed."
-            return
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            if let failure = await model.apply(draft, newToken: token.isEmpty ? nil : token) {
+                message = failure.text("token") + " Nothing else was changed."
+                return
+            }
+            token = ""
+            message = "Saved"
         }
-        token = ""
-        message = "Saved"
     }
 }

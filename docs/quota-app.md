@@ -1,6 +1,6 @@
 # Corral menu-bar app — design spec (draft 4)
 
-Status: phases 1 (corral pieces) and 2 (app shell, `apps/macos/`) implemented; phases 3 and 4 pending.
+Status: phases 1 (corral pieces), 2 (app shell, `apps/macos/`) and 3 (logins) implemented; phase 4 (remote hosts) pending.
 Requirement IDs (`APP-…`) are stable: tests and reviews cite them. IDs that
 draft 1 had and draft 2 dropped are listed in §12 and are not reused.
 
@@ -108,7 +108,7 @@ Non-goals for v1:
   Logins panel.
   - "Fix" appears only when a person has to act. A `renewable` credential that
     is `expiring` or `expired` renews itself (APP-23), so it shows no "Fix"
-    unless a renewal was tried and failed.
+    unless renewing it failed (APP-23).
   - `unknown` alone shows no "Fix", because the failure may not be the login. It
     does when the row says `auth_expired` or `no_credential`.
 
@@ -205,22 +205,55 @@ the host that holds it. The app shows the state and offers a fix.
   - built only from configured paths, each one shell-quoted, because
     AppleScript `do script` runs a shell string.
 
-  The app never captures Terminal output. When the user returns to the app
-  it re-runs `check --json`, then APP-25.
+  For `claude-oauth` the command also unsets `CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` (`env -u NAME …`), because
+  Claude Code would use a token from the shell's environment in place of the
+  stored login. If `login` sets no `CLAUDE_CONFIG_DIR`, an inherited one is unset
+  too, because it would point Claude Code at another account.
+
+  The app refuses a `login` that does not fit this: a program that is neither
+  an absolute path nor a bare name, a variable whose value is not an absolute
+  path, or a control character such as a line break anywhere. Terminal types
+  the command, so a control character acts as a key press even inside quotes.
+
+  If macOS does not let the app control Terminal, the panel says so and offers
+  "Copy command".
+
+  The app never captures Terminal output. Each time the user returns to the app
+  it re-runs `check --json`, then APP-25, until the login is `ok` or 15 min have
+  passed since "Sign in". A row that offers "Copy command" keeps offering it until
+  a check says the login is `ok`.
 - **APP-23.** **Keep fresh.** For each `claude-oauth` credential that is
-  `renewable` and `expiring` or `expired`, and has been idle (its
-  `expires_at` has not moved since the previous check), the app renews it
-  through Claude Code itself, at most once per 30 min per credential.
+  `renewable` and `expired`, and has been idle (its `expires_at` has not moved
+  since the previous check), the app renews it through Claude Code itself, at
+  most once per 30 min per login. Collectors with the same login environment
+  share one login.
+  - An `expiring` login is left alone. Claude Code renews its token only at the
+    very end, so an earlier request would spend quota and change nothing. Logins
+    are checked every 5 min, so the gap after the end is short.
   - The command is the cheapest one that refreshes the stored token (Q1),
-    run with that pool's environment as in APP-22.
+    run with that pool's environment as in APP-22, and without the same
+    variables, including an inherited `CLAUDE_CONFIG_DIR` if `login` sets none.
   - It runs in a new empty temporary folder, with stdout and stderr
     discarded, so no project context or hook output is read or kept.
+  - It succeeded if `expires_at` moved, whatever the exit status (Q1).
+  - It failed if the command ran to its end and the login is still `expired`,
+    twice in a row. One attempt is not enough, because the network may not be
+    back yet after the Mac wakes. A failure is remembered for APP-4 until the
+    login recovers or the app quits.
+  - A command that could not start or timed out says nothing about the login. The
+    row says what happened, and it does not count as a failure.
+  - "Renew now" does the same on demand, without waiting for the idle check or
+    the 30 min. It is offered only when the login is `expired`.
+  - The setting "Keep Claude logins fresh" (on by default) turns the automatic
+    renewal off, for users whose logins something else renews.
   - The app logs only the exit status and the new `expires_at`.
 - **APP-24.** **API keys.** For local `api-key` credentials the Logins panel
   offers "Set key".
   - The app writes the key with `SecItemAdd` into the login keychain under
     service `corral:<collector>`. The key never appears on a command line, in
     a file, a log or the clipboard.
+  - A badly formed key and a failed keychain write have different messages.
   - The item's access list trusts `/usr/bin/security`, so corral run from a
     LaunchAgent can read it without a confirmation prompt.
   - The user then sets `keychain_service: corral:<collector>` on that
@@ -229,6 +262,13 @@ the host that holds it. The app shows the state and offers a fix.
   `corral quota collect --only <collector> --force` (APP-31) and re-reads
   `check --json` and the display route. The new state is visible within 30 s
   of the collect finishing.
+  - The row shows progress, and a plain message if a step fails. The message
+    stays until a later check succeeds.
+  - Each step uses a check that started after the step before it ended.
+  - The app checks first and does not collect while the credential is `missing`.
+    A new API key is `missing` until its `keychain_service` line is in
+    `quota.yaml`. Collecting then would record `no_credential` over the good
+    readings of a service that has the key in its own environment.
 
 ## 6a. Requirements: remote hosts
 
@@ -296,6 +336,7 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
   - the aggregator URL;
   - the path to `corral` and to `quota.yaml` (defaults: `corral` on `PATH`
     of a login shell, and corral's default config path);
+  - "Keep Claude logins fresh" (APP-23);
   - launch at login, through `SMAppService`.
 - **APP-41.** The app never starts, stops or edits the aggregator or
   collector LaunchAgents.
@@ -320,8 +361,10 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
   settings.
 - **APP-54.** Keychain items the app creates keep working across rebuilds.
   Ad-hoc signing gives each build a new identity, so access is granted to
-  `/usr/bin/security` (APP-24), not to the app's own identity. Phase 3
-  verifies this from a LaunchAgent.
+  `/usr/bin/security` (APP-24), not to the app's own identity.
+  - Checked on macOS 15 with a throwaway keychain: `security` reads, without a
+    prompt, an item that an ad-hoc signed program added this way.
+  - The manual test in `apps/macos/README.md` covers a LaunchAgent.
 - **APP-55.** Remote commands are built only from the host settings and the
   `login` fields that host's own `check --json` returned.
   - SSH joins its arguments into one remote shell string, so every argument

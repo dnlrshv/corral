@@ -16,6 +16,13 @@ struct FixRuleTests {
         #expect(try !row("a", extra: ["diagnostic": "auth_expired"]).needsFix(credentials: [login]))
     }
 
+    @Test("APP-4, APP-23: a renewal that was tried and failed needs a person")
+    func renewalFailed() throws {
+        let login = try claude(state: "expired")
+        #expect(try row("a").needsFix(credentials: [login], failedRenewals: [login.collector]))
+        #expect(try !row("a").needsFix(credentials: [login], failedRenewals: ["source-b"]))
+    }
+
     @Test("APP-4: unknown shows Fix only when the reading says the login was rejected")
     func unknown() throws {
         let login = try credential(kind: "codex-login", state: "unknown", error: "timeout")

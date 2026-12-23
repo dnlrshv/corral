@@ -12,9 +12,17 @@ public enum CheckFailure: Error, Equatable, Sendable {
         case .badReport: "corral’s report was not understood. It may need an update."
         }
     }
+
+    /// The same for a quota reading (APP-25).
+    public var readingText: String {
+        switch self {
+        case .failed(let status): "Quota could not be read again (exit \(status))."
+        case .corralNotFound, .timedOut, .badReport: text
+        }
+    }
 }
 
-/// Runs `corral quota check --json` on this Mac.
+/// Runs corral on this Mac.
 public struct CorralCommand: Sendable {
     let settings: AppSettings
     let checkTimeout: TimeInterval
@@ -25,40 +33,42 @@ public struct CorralCommand: Sendable {
     }
 
     public func check() async -> Result<[Credential], CheckFailure> {
-        // The collectors look for the provider CLIs on PATH, so corral gets the login shell's.
-        var environment = ProcessInfo.processInfo.environment
-        if let path = await loginShellPath() { environment["PATH"] = path }
-        guard let corral = locate(searchPath: environment["PATH"] ?? "") else { return .failure(.corralNotFound) }
-        switch await runProcess(corral, arguments, environment: environment, timeout: checkTimeout) {
-        case .failure(.notStarted): return .failure(.corralNotFound)
-        case .failure(.timedOut): return .failure(.timedOut)
-        case .success(let result):
-            guard result.status == 0 else { return .failure(.failed(status: result.status)) }
-            guard let report = try? Credential.decodeReport(result.output) else { return .failure(.badReport) }
-            return .success(report)
+        await run(["check", "--json"], timeout: checkTimeout).flatMap { output in
+            (try? Credential.decodeReport(output)).map(Result.success) ?? .failure(.badReport)
         }
     }
 
-    var arguments: [String] {
-        let config = settings.configPath.isEmpty ? [] : ["--config=\(expand(settings.configPath))"]
-        return ["quota"] + config + ["check", "--json"]
+    /// Reads one collector's quota now, past any hold-off after a failure (APP-25, APP-31).
+    public func collect(_ collector: String) async -> CheckFailure? {
+        // A collector may wait 120 s for its provider.
+        switch await run(["collect", "--only=\(collector)", "--force"], timeout: 180) {
+        case .success: nil
+        case .failure(let failure): failure
+        }
+    }
+
+    private func run(_ command: [String], timeout: TimeInterval) async -> Result<Data, CheckFailure> {
+        // The collectors look for the provider CLIs on PATH, so corral gets the login shell's.
+        let environment = await loginShellEnvironment()
+        guard let corral = locate(searchPath: environment["PATH"] ?? "") else { return .failure(.corralNotFound) }
+        switch await runProcess(corral, arguments(command), environment: environment, timeout: timeout) {
+        case .failure(.notStarted): return .failure(.corralNotFound)
+        case .failure(.timedOut): return .failure(.timedOut)
+        case .success(let result):
+            return result.status == 0 ? .success(result.output) : .failure(.failed(status: result.status))
+        }
+    }
+
+    func arguments(_ command: [String]) -> [String] {
+        ["quota"] + (settings.configPath.isEmpty ? [] : ["--config=\(expand(settings.configPath))"]) + command
     }
 
     func locate(searchPath: String) -> String? {
-        let candidates = settings.corralPath.isEmpty
-            ? searchPath.split(separator: ":").map { "\($0)/corral" }
-            : [expand(settings.corralPath)]
-        return candidates.first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
+        guard !settings.corralPath.isEmpty else { return findProgram("corral", searchPath: searchPath) }
+        // A configured path is never looked up on PATH.
+        let path = expand(settings.corralPath)
+        return path.hasPrefix("/") ? findProgram(path, searchPath: "") : nil
     }
 
     private func expand(_ path: String) -> String { (path as NSString).expandingTildeInPath }
-
-    /// An app started by launchd has only a minimal PATH.
-    private func loginShellPath() async -> String? {
-        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let result = await runProcess(shell, ["-lc", "/usr/bin/printenv PATH"], timeout: 15)
-        guard case .success(let output) = result, output.status == 0 else { return nil }
-        // A profile may print before the command does.
-        return String(decoding: output.output, as: UTF8.self).split(whereSeparator: \.isNewline).last.map(String.init)
-    }
 }

@@ -1,5 +1,27 @@
 [
   {
+    "collector": "claude-lab",
+    "pools": [
+      "claude-lab"
+    ],
+    "kind": "claude-oauth",
+    "state": "expired",
+    "renewable": true,
+    "expires_at": "2030-05-14T20:50:00Z",
+    "account_hint": "max",
+    "last_error": "auth_expired",
+    "login": {
+      "argv": [
+        "claude",
+        "auth",
+        "login"
+      ],
+      "env": {
+        "CLAUDE_CONFIG_DIR": "/opt/example/claude-lab"
+      }
+    }
+  },
+  {
     "collector": "claude-work",
     "pools": [
       "claude-work"
@@ -16,7 +38,9 @@
         "auth",
         "login"
       ],
-      "env": {}
+      "env": {
+        "CLAUDE_CONFIG_DIR": "/opt/example/claude work"
+      }
     }
   },
   {
@@ -36,7 +60,9 @@
         "auth",
         "login"
       ],
-      "env": {}
+      "env": {
+        "CLAUDE_CONFIG_DIR": "/opt/example/claude-home"
+      }
     }
   },
   {

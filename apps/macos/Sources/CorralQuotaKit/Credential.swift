@@ -14,9 +14,11 @@ public struct Credential: Decodable, Equatable, Sendable {
     public let expiresAt: Date?
     public let accountHint: String?
     public let lastError: String?
+    /// Nil when there is no sign-in command, or when it was refused.
+    let login: LoginCommand?
 
     private enum Key: String, CodingKey {
-        case collector, pools, kind, state, renewable
+        case collector, pools, kind, state, renewable, login
         case expiresAt = "expires_at"
         case accountHint = "account_hint"
         case lastError = "last_error"
@@ -32,6 +34,7 @@ public struct Credential: Decodable, Equatable, Sendable {
         expiresAt = fields.time(.expiresAt)
         accountHint = fields.text(.accountHint)
         lastError = fields.lenient(String.self, .lastError)
+        login = fields.lenient(LoginCommand.self, .login)
     }
 
     public static func decodeReport(_ data: Data) throws -> [Credential] {
@@ -39,10 +42,10 @@ public struct Credential: Decodable, Equatable, Sendable {
     }
 
     /// Whether this state alone needs a person (APP-4).
-    var needsPerson: Bool {
+    func needsPerson(renewalFailed: Bool) -> Bool {
         switch state {
         case .ok, .unknown: false
-        case .expiring, .expired: !renewable
+        case .expiring, .expired: !renewable || renewalFailed
         // Corral's services may load the key from an environment the app does not have.
         case .missing: kind != "api-key"
         }

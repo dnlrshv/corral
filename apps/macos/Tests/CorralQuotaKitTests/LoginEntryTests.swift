@@ -35,9 +35,51 @@ struct LoginEntryTests {
         let login = try entry(
             credential(state: "expiring", renewable: true, expires: "2030-05-14T22:10:00Z", hint: "team"))
         #expect(login.kind == "Claude sign-in, team")
-        #expect(login.detail == "Ends 22:10, Claude Code renews it when used")
+        #expect(login.detail == "Ends 22:10, renews by itself")
         let later = try entry(credential(state: "ok", renewable: true, expires: "2030-05-15T11:45:00Z"))
         #expect(later.detail.hasPrefix("Ends tomorrow 11:45"))
+    }
+
+    @Test("APP-23: with keep fresh off, the text does not promise a renewal")
+    func claudeNotKeptFresh() throws {
+        let entries = LoginEntry.managed(
+            [try claude(state: "expiring", expires: "2030-05-14T22:10:00Z")], rows: [], renewal: RenewalStatus(isAutomatic: false), clock: try testClock())
+        #expect(entries.first?.detail == "Ends 22:10, Claude Code renews it when used")
+    }
+
+    @Test("APP-4, APP-23: a login whose renewal failed asks for a sign-in")
+    func claudeRenewalFailed() throws {
+        let login = try claude(state: "expired", expires: "2030-05-14T16:00:00Z")
+        let entries = LoginEntry.managed(
+            [login], rows: [], renewal: RenewalStatus(failed: [login.collector]), clock: try testClock())
+        #expect(entries.first?.detail == "Ended 16:00, renewal failed, sign in again")
+        #expect(entries.first?.color == .red)
+    }
+
+    @Test("APP-22: every login with a sign-in command offers Sign in, whatever the state", arguments: [
+        "ok", "expiring", "expired", "missing", "unknown",
+    ])
+    func signInButton(state: String) throws {
+        let login = try entry(credential(kind: "codex-login", state: state, login: ["argv": ["codex", "login"]]))
+        #expect(login.action == .signIn && login.mainAction == nil)
+        #expect(try entry(credential(kind: "command", state: state)).action == nil)
+    }
+
+    @Test("APP-23: Renew now appears for a renewable Claude login that has expired only")
+    func renewButton() throws {
+        for (state, renewable, action) in [
+            ("expired", true, LoginAction.renew), ("expiring", true, nil), ("ok", true, nil),
+            ("missing", true, nil), ("expired", false, nil),
+        ] as [(String, Bool, LoginAction?)] {
+            let login = try entry(claude(state: state, renewable: renewable))
+            #expect(login.mainAction == action && login.action == .signIn, "\(state), \(renewable)")
+        }
+    }
+
+    @Test("APP-24: an API key offers Set key only", arguments: ["ok", "expired", "missing"])
+    func keyButton(state: String) throws {
+        let key = try entry(credential(kind: "api-key", state: state))
+        #expect(key.action == .setKey && key.mainAction == nil)
     }
 
     @Test("APP-21: an expired login without a refresh token needs a sign-in")
@@ -71,6 +113,7 @@ struct LoginEntryTests {
         let entries = LoginEntry.unmanaged([try credential(["a"], state: "ok")], rows: rows)
         #expect(entries.map(\.pools) == [["b"]])
         #expect(entries.first?.state == "Unmanaged")
+        #expect(entries.first?.action == nil && entries.first?.mainAction == nil)
         #expect(entries.first?.detail == "Last reading 7h old, collected on another machine")
     }
 }

@@ -1,8 +1,8 @@
 import CorralQuotaKit
 import SwiftUI
 
-/// Draws one view from files into a PNG, without the network or the keychain:
-/// `CorralApp --render <popover|logins|titles> --display <json> --check <json>
+/// Draws one view from files into a PNG, without the network, the keychain or other programs:
+/// `CorralApp --render <popover|logins|fixes|titles> --display <json> --check <json>
 /// --appearance <light|dark> --out <png>`.
 @MainActor
 enum RenderMode {
@@ -43,16 +43,20 @@ enum RenderMode {
         poll.apply(.success(display), at: now)
 
         let view: AnyView
-        switch try value("--render") {
+        let kind = try value("--render")
+        switch kind {
         case "popover":
             view = AnyView(PopoverView(poll: poll, credentials: credentials, clock: WallClock(now: now)))
-        case "logins":
+        case "logins", "fixes":
             _ = try value("--check")
-            let logins = LoginsState(credentials: credentials, checkedAt: now)
-            view = AnyView(LoginsView(logins: logins, rows: display.rows, clock: WallClock(now: now)).frame(width: 720))
+            var logins = LoginsState(credentials: credentials, checkedAt: now)
+            if kind == "fixes" { logins.progress = sampleProgress(credentials ?? []) }
+            view = AnyView(
+                LoginsView(logins: logins, rows: display.rows, clock: WallClock(now: now))
+                    .frame(width: LoginsView.width))
         case "titles":
             view = AnyView(TitleStates(rows: display.rows))
-        default: throw Failure(text: "--render takes popover, logins or titles")
+        default: throw Failure(text: "--render takes popover, logins, fixes or titles")
         }
 
         let scheme: ColorScheme
@@ -62,6 +66,16 @@ enum RenderMode {
         default: throw Failure(text: "--appearance takes light or dark")
         }
         try png(view, scheme: scheme).write(to: URL(filePath: value("--out")))
+    }
+
+    /// The logins again, each at another point of a fix.
+    private static func sampleProgress(_ credentials: [Credential]) -> [String: FixProgress] {
+        let samples: [FixProgress] = [
+            .working("Renewing…"),
+            .problem(TerminalWindow.Outcome.denied.problem ?? "", command: "example"),
+            .problem(CheckFailure.failed(status: 1).readingText),
+        ]
+        return Dictionary(zip(credentials.map(\.collector), samples)) { first, _ in first }
     }
 
     private static func contents(_ path: String) throws -> Data {

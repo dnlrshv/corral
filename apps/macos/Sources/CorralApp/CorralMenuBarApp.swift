@@ -12,6 +12,12 @@ struct CorralMenuBarApp: App {
         _model = State(initialValue: model)
         windows = AppWindows(model: model)
         model.start()
+        // APP-22: the user may be back from a sign-in in Terminal.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in await model.becameActive() }
+        }
     }
 
     var body: some Scene {
@@ -32,6 +38,7 @@ private struct PopoverWindow: View {
     var body: some View {
         PopoverView(
             poll: model.poll, credentials: model.logins.credentials,
+            failedRenewals: model.logins.renewals.failed,
             actions: PopoverActions(
                 refresh: { Task { await model.refreshDisplay() } },
                 fix: { pool in

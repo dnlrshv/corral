@@ -4,6 +4,22 @@
   "rows": [
     {
       "kind": "w",
+      "name": "Claude lab",
+      "win": "weekly",
+      "big": "5",
+      "pct": 5,
+      "color": "green",
+      "reset": "6d 2h",
+      "pace": "~30% at reset",
+      "pc": "grey",
+      "p5": -1,
+      "usable": true,
+      "diagnostic": "auth_expired",
+      "pool": "claude-lab",
+      "flag": "10m old"
+    },
+    {
+      "kind": "w",
       "name": "Claude work",
       "win": "weekly",
       "big": "37",

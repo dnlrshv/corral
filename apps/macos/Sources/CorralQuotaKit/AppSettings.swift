@@ -7,6 +7,8 @@ public struct AppSettings: Equatable, Sendable {
     public var corralPath = ""
     /// Empty means corral's default configuration.
     public var configPath = ""
+    /// Renew idle Claude logins (APP-23).
+    public var keepsClaudeFresh = true
 
     public init() {}
 
@@ -14,12 +16,14 @@ public struct AppSettings: Equatable, Sendable {
         aggregatorURL = defaults.string(forKey: "aggregatorURL") ?? ""
         corralPath = defaults.string(forKey: "corralPath") ?? ""
         configPath = defaults.string(forKey: "configPath") ?? ""
+        keepsClaudeFresh = defaults.object(forKey: "keepsClaudeFresh") as? Bool ?? true
     }
 
     public func save(to defaults: UserDefaults) {
         defaults.set(aggregatorURL, forKey: "aggregatorURL")
         defaults.set(corralPath, forKey: "corralPath")
         defaults.set(configPath, forKey: "configPath")
+        defaults.set(keepsClaudeFresh, forKey: "keepsClaudeFresh")
     }
 
     /// The first thing to correct before saving, in words.

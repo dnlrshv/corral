@@ -10,9 +10,15 @@ public struct LoginEntry: Equatable, Sendable, Identifiable {
     public let state: String
     public let color: RowColor
     public let detail: String
+    /// The orange button.
+    public var mainAction: LoginAction?
+    /// The grey button.
+    public var action: LoginAction?
 
-    public static func managed(_ credentials: [Credential], rows: [DisplayRow], clock: WallClock) -> [LoginEntry] {
-        credentials.map { LoginEntry($0, rows: rows, clock: clock) }
+    public static func managed(
+        _ credentials: [Credential], rows: [DisplayRow], renewal: RenewalStatus = RenewalStatus(), clock: WallClock
+    ) -> [LoginEntry] {
+        credentials.map { LoginEntry($0, rows: rows, renewal: renewal, clock: clock) }
     }
 
     /// Pools that no credential on this Mac feeds.
@@ -29,21 +35,34 @@ public struct LoginEntry: Equatable, Sendable, Identifiable {
     }
 }
 
+/// What the app does about Claude logins that expire.
+public struct RenewalStatus: Sendable {
+    let isAutomatic: Bool
+    let failed: Set<String>
+
+    public init(isAutomatic: Bool = true, failed: Set<String> = []) {
+        self.isAutomatic = isAutomatic
+        self.failed = failed
+    }
+}
+
 extension LoginEntry {
-    init(_ credential: Credential, rows: [DisplayRow], clock: WallClock) {
+    init(_ credential: Credential, rows: [DisplayRow], renewal: RenewalStatus = RenewalStatus(), clock: WallClock) {
         let own = rows.filter { row in row.pool.map(credential.pools.contains) ?? false }
         let names = credential.pools.map { pool in
             own.first { $0.pool == pool }?.name ?? Redaction.redact(pool)
         }
-        let label = stateLabel(credential)
+        let hasFailed = renewal.failed.contains(credential.collector)
+        let label = stateLabel(credential, renewalFailed: hasFailed)
         self.init(
             id: credential.collector, pools: credential.pools,
             name: names.isEmpty ? Redaction.redact(credential.collector) : names.joined(separator: ", "),
             kind: [kindLabel(credential.kind), credential.accountHint].compactMap(\.self).joined(separator: ", "),
             state: label.text, color: label.color,
             detail: credential.kind == "claude-oauth"
-                ? claudeDetail(credential, clock: clock)
-                : credential.kind == "api-key" ? keyDetail(credential, rows: own) : loginDetail(credential))
+                ? claudeDetail(credential, isAutomatic: renewal.isAutomatic, renewalFailed: hasFailed, clock: clock)
+                : credential.kind == "api-key" ? keyDetail(credential, rows: own) : loginDetail(credential),
+            mainAction: credential.mainAction, action: credential.action)
     }
 }
 
@@ -59,18 +78,22 @@ private func kindLabel(_ kind: String) -> String {
     }
 }
 
-private func stateLabel(_ credential: Credential) -> (text: String, color: RowColor) {
+private func stateLabel(_ credential: Credential, renewalFailed: Bool) -> (text: String, color: RowColor) {
     switch credential.state {
     case .ok: ("OK", .green)
     case .expiring: ("Expiring", .amber)
-    case .expired: ("Expired", credential.renewable ? .amber : .red)
+    case .expired: ("Expired", credential.renewable && !renewalFailed ? .amber : .red)
     case .missing: credential.kind == "api-key" ? ("Key not visible to the app", .grey) : ("Missing", .red)
     case .unknown: ("Unknown", .grey)
     }
 }
 
-private func claudeDetail(_ credential: Credential, clock: WallClock) -> String {
-    let renewal = credential.renewable ? "Claude Code renews it when used" : "then needs a new sign-in"
+private func claudeDetail(
+    _ credential: Credential, isAutomatic: Bool, renewalFailed: Bool, clock: WallClock
+) -> String {
+    let renewal = !credential.renewable ? "then needs a new sign-in"
+        : renewalFailed ? "renewal failed, sign in again"
+        : isAutomatic ? "renews by itself" : "Claude Code renews it when used"
     guard credential.state != .missing else { return "No sign-in found" }
     guard credential.state != .unknown else { return loginDetail(credential) }
     guard let expiresAt = credential.expiresAt else {

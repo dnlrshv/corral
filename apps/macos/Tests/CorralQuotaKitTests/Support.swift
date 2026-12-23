@@ -27,7 +27,7 @@ func balance(_ pool: String, _ big: String, _ color: String, usable: Bool = true
 
 func credential(
     _ pools: [String] = ["a"], kind: String = "claude-oauth", state: String, renewable: Bool = false,
-    expires: String? = nil, hint: String? = nil, error: String? = nil
+    expires: String? = nil, hint: String? = nil, error: String? = nil, login: [String: Any]? = nil
 ) throws -> Credential {
     var fields: [String: Any] = [
         "collector": "source-\(pools[0])", "pools": pools, "kind": kind, "state": state, "renewable": renewable,
@@ -35,7 +35,28 @@ func credential(
     fields["expires_at"] = expires
     fields["account_hint"] = hint
     fields["last_error"] = error
+    fields["login"] = login
     return try Credential.decodeReport(JSONSerialization.data(withJSONObject: [fields]))[0]
+}
+
+/// A Claude login that has expired and can renew itself.
+func claude(
+    _ pool: String = "a", state: String = "expired", renewable: Bool = true, expires: String? = "2030-05-14T16:00:00Z",
+    program: String = "claude", env: [String: String] = [:]
+) throws -> Credential {
+    try credential(
+        [pool], state: state, renewable: renewable, expires: expires,
+        login: ["argv": [program, "auth", "login"], "env": env])
+}
+
+/// An executable script in a new folder; the caller removes the folder.
+func script(_ body: String, name: String = "corral") throws -> (folder: URL, path: String) {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "corral-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appending(path: name)
+    try Data("#!/bin/sh\n\(body)\n".utf8).write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path(percentEncoded: false))
+    return (folder, file.path(percentEncoded: false))
 }
 
 /// 14 May 2030, 21:00 UTC, with 24-hour times.

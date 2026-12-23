@@ -15,7 +15,7 @@ final class AppWindows {
         let window = logins ?? makeWindow("Logins", LoginsWindow(model: model), resizable: true)
         logins = window
         present(window)
-        Task { await model.checkLogins() }
+        Task { await model.checkAndRenew() }
     }
 
     func showSettings() {

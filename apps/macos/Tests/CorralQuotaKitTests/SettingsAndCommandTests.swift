@@ -12,16 +12,6 @@ struct SettingsAndCommandTests {
         return settings
     }
 
-    /// An executable script in a new folder; the caller removes the folder.
-    private func script(_ body: String) throws -> (folder: URL, path: String) {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "corral-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let file = folder.appending(path: "corral")
-        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: file)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path())
-        return (folder, file.path())
-    }
-
     @Test("APP-40: settings are stored and read back; nothing is set at first")
     func roundTrip() throws {
         let name = "corral-test-\(UUID().uuidString)"
@@ -30,8 +20,14 @@ struct SettingsAndCommandTests {
         #expect(AppSettings(defaults: defaults) == AppSettings())
         var changed = settings(corral: "/opt/example/bin/corral", config: "/opt/example/quota.yaml")
         changed.aggregatorURL = "http://100.64.0.5:8787"
+        changed.keepsClaudeFresh = false
         changed.save(to: defaults)
         #expect(AppSettings(defaults: defaults) == changed)
+    }
+
+    @Test("APP-23: Claude logins are kept fresh unless the user turns it off")
+    func keepFreshDefault() {
+        #expect(AppSettings().keepsClaudeFresh)
     }
 
     @Test("APP-40, APP-50: a URL that may not receive the token is a problem; an empty one is not")
@@ -51,9 +47,9 @@ struct SettingsAndCommandTests {
 
     @Test("APP-20, APP-40: the check uses the configured file, or corral's default")
     func arguments() {
-        #expect(CorralCommand(settings: settings()).arguments == ["quota", "check", "--json"])
+        #expect(CorralCommand(settings: settings()).arguments(["check", "--json"]) == ["quota", "check", "--json"])
         let configured = CorralCommand(settings: settings(config: "/opt/example/quota.yaml"))
-        #expect(configured.arguments == ["quota", "--config=/opt/example/quota.yaml", "check", "--json"])
+        #expect(configured.arguments(["check", "--json"]) == ["quota", "--config=/opt/example/quota.yaml", "check", "--json"])
     }
 
     @Test("APP-40: corral is found on the PATH, unless a path is set")
@@ -94,12 +90,45 @@ struct SettingsAndCommandTests {
         #expect(Date().timeIntervalSince(started) < 25)
     }
 
-    @Test("APP-50: only text that can be a bearer token is stored")
+    @Test("APP-25, APP-31: a fix reads that collector again, past any hold-off")
+    func collect() async throws {
+        let (folder, path) = try script(#"printf '%s\n' "$@" > "$0.log""#)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        #expect(await CorralCommand(settings: settings(corral: path)).collect("source-a") == nil)
+        let arguments = try String(contentsOfFile: path + ".log", encoding: .utf8).split(separator: "\n")
+        #expect(arguments == ["quota", "collect", "--only=source-a", "--force"])
+    }
+
+    @Test("APP-25, APP-52: a reading that fails is reported without corral's output")
+    func collectFailure() async throws {
+        let (folder, path) = try script("echo private-detail; exit 1")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let failure = await CorralCommand(settings: settings(corral: path)).collect("source-a")
+        #expect(failure == .failed(status: 1))
+        #expect(failure?.readingText == "Quota could not be read again (exit 1).")
+    }
+
+    @Test("APP-24, APP-30: a key has its own item, and the line names it")
+    func keyItem() {
+        #expect(KeychainItem.apiKey(collector: "source-a").service == "corral:source-a")
+        #expect(KeychainItem.apiKey(collector: "source-a").configurationLine == "keychain_service: corral:source-a")
+        #expect(KeychainItem.aggregatorToken.service == "corral:aggregator-read")
+    }
+
+    @Test("APP-24, APP-50: only text that can be a key or a token is stored")
     func token() {
-        #expect(KeychainToken.clean(" abc-123 \n") == "abc-123")
-        #expect(KeychainToken.clean("  ") == nil)
-        #expect(KeychainToken.clean("two words") == nil)
-        #expect(KeychainToken.clean("a\r\nX-Header: b") == nil)
+        #expect(KeychainItem.clean(" abc-123 \n") == "abc-123")
+        #expect(KeychainItem.clean("  ") == nil)
+        #expect(KeychainItem.clean("two words") == nil)
+        #expect(KeychainItem.clean("a\r\nX-Header: b") == nil)
+    }
+
+    /// Bad text is refused before the keychain is touched, so this writes nothing.
+    @Test("APP-24, APP-50: a badly formed key is told apart from a failed write")
+    func storeFailures() async {
+        #expect(await KeychainItem(service: "corral:test").store("two words") == .failure(.malformed))
+        let texts = [KeychainItem.StoreFailure.malformed, .notWritten].map { $0.text("key") }
+        #expect(Set(texts).count == 2 && texts.allSatisfy { $0.contains("key") })
     }
 }
 

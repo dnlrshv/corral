@@ -13,6 +13,7 @@ struct PopoverActions {
 struct PopoverView: View {
     let poll: PollState
     let credentials: [Credential]?
+    var failedRenewals: Set<String> = []
     var actions = PopoverActions()
     var clock = WallClock()
 
@@ -51,7 +52,8 @@ struct PopoverView: View {
 
     @ViewBuilder
     private func box(_ row: DisplayRow) -> some View {
-        let fix = !isStale && row.needsFix(credentials: credentials) ? { actions.fix(row.pool) } : nil
+        let needsFix = !isStale && row.needsFix(credentials: credentials, failedRenewals: failedRenewals)
+        let fix = needsFix ? { actions.fix(row.pool) } : nil
         Group {
             if row.isBalance {
                 BalanceBox(row: row, isStale: isStale, fix: fix)

@@ -688,3 +688,244 @@ def test_advice_holds_are_per_repo_and_mode_and_text_reports_mode(env, capsys):
     result = advice("owner-x/separate")
     assert not result["advice"]["held"] and result["advice"]["mode"] == "separated"
     assert "separated mode" in result["text"]
+
+
+# ----------------------------------------------------------------------------- refusal cooldown until reset
+
+
+def _refusal_obs(pool: str, at_delta: timedelta, *constraints: tuple[str, str | None, int | None],
+                 confidence: str = "live") -> dict:
+    from corral.quota.schema import iso
+
+    return {
+        "schema_version": 1, "observed_at": iso(NOW + at_delta), "collector": "manual",
+        "pool": pool, "kind": "subscription", "confidence": confidence, "diagnostic": None,
+        "constraints": [{"id": cid, "pct_used": 99.0, "resets_at": resets, "window_minutes": window}
+                        for cid, resets, window in constraints],
+        "balance": None,
+    }
+
+
+def _configure_refusal_windows(env, patterns, *, cooldown_minutes: int = 15, shared: bool = False):
+    beta_constraints = "[a:5h, b:weekly]" if shared else "[b:weekly]"
+    launch = json.dumps({"argv": ["fake-alpha"], "refusal_patterns": patterns,
+                         "early_exit_seconds": 10, "cooldown_minutes": cooldown_minutes})
+    text = f"""schema_version: 1
+mode: pooled
+default_context: personal
+accounts:
+  a: {{home_contexts: [personal]}}
+  b: {{home_contexts: [org]}}
+constraints:
+  a:custom: {{window_minutes: 60}}
+pools:
+  alpha:
+    account: a
+    kind: subscription
+    constraints: [a:5h, a:weekly, a:custom, a:monthly]
+    collector: {{type: manual}}
+    launch: {launch}
+  beta:
+    account: b
+    kind: subscription
+    constraints: {beta_constraints}
+    collector: {{type: manual}}
+    launch: {{argv: [fake-beta], refusal_patterns: ['usage limit'], early_exit_seconds: 1}}
+"""
+    env["config"].write_text(text)
+    env["config"].chmod(0o600)
+
+
+@pytest.mark.parametrize("bad, match", [
+    ([{"pattern": "limit", "constraint": "b:weekly"}], "declared by the pool"),
+    ([{"pattern": "limit", "constraint": "missing:5h"}], "declared by the pool"),
+    ([{"pattern": "limit", "constraint": "a:monthly"}], "window_minutes"),
+    ([{"pattern": "limit"}], "missing or unknown fields"),
+    ([{"pattern": "limit", "constraint": "a:5h", "extra": 1}], "missing or unknown fields"),
+    ([{"pattern": "[", "constraint": "a:5h"}], "invalid refusal pattern"),
+    ([123], "strings or"),
+    ([None], "strings or"),
+])
+def test_refusal_pattern_mapping_validation(tmp_path, bad, match):
+    path = tmp_path / "quota.yaml"
+    path.write_text(f"""schema_version: 1
+accounts:
+  a: {{home_contexts: [personal]}}
+  b: {{home_contexts: [org]}}
+pools:
+  alpha:
+    account: a
+    kind: subscription
+    constraints: [a:5h, a:monthly]
+    collector: {{type: manual}}
+    launch: {{argv: [fake-alpha], refusal_patterns: {json.dumps(bad)}}}
+  beta:
+    account: b
+    kind: subscription
+    constraints: [b:weekly]
+    collector: {{type: manual}}
+""")
+    with pytest.raises(QuotaError, match=match):
+        load_quota_config(path)
+
+
+def test_refusal_pattern_round_trips_and_stays_hidden_in_advice(env, capsys):
+    from corral.quota.config import RefusalPattern
+    from corral.quota.read_only import read_only_config
+
+    patterns = ["usage limit", {"pattern": "5-hour", "constraint": "a:5h"},
+                {"pattern": "custom", "constraint": "a:custom"}]
+    launch = json.dumps({"argv": ["fake-alpha"], "refusal_patterns": patterns,
+                         "read_only": {"argv": ["fake-alpha", "--ro"]}})
+    env["config"].write_text(f"""schema_version: 1
+mode: pooled
+default_context: personal
+accounts:
+  a: {{home_contexts: [personal]}}
+constraints:
+  a:custom: {{window_minutes: 60}}
+pools:
+  alpha:
+    account: a
+    kind: subscription
+    constraints: [a:5h, a:custom]
+    collector: {{type: manual}}
+    launch: {launch}
+""")
+    env["config"].chmod(0o600)
+    expected = (RefusalPattern("usage limit"), RefusalPattern("5-hour", "a:5h"),
+                RefusalPattern("custom", "a:custom"))
+    loaded = load_quota_config(env["config"])
+    assert loaded.pools["alpha"].launch.refusal_patterns == expected
+    assert read_only_config(loaded, None).pools["alpha"].launch.refusal_patterns == expected
+    assert corral_main(["quota", "--config", str(env["config"].parent / "corral.yaml"),
+                        "--state", str(env["state"]), "advise", "--format", "json"]) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["ranking"][0]["launchable"] is True
+    assert "5-hour" not in out and "refusal_patterns" not in out
+
+
+def test_refusal_cooldown_string_entry_unchanged(env, monkeypatch):
+    from corral.quota.schema import iso
+
+    _configure_refusal_windows(env, ["usage limit"], cooldown_minutes=15)
+    store(env).append_observation(_refusal_obs("alpha", timedelta(minutes=-5),
+                                               ("a:5h", iso(NOW + timedelta(hours=3)), 300)))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+    (cooldown,) = store(env).cooldowns("alpha")
+    assert cooldown["until"] == iso(NOW + timedelta(minutes=15))
+
+
+def test_refusal_cooldown_uses_known_future_reset_and_stale_reading(env, monkeypatch):
+    from corral.quota.schema import iso
+
+    reset_at = NOW + timedelta(hours=3)
+    _configure_refusal_windows(env, [{"pattern": "usage limit", "constraint": "a:5h"}],
+                               cooldown_minutes=15, shared=True)
+    # Stale reading from 4 hours earlier, followed by a newer reading with resets_at=None.
+    quota_store = store(env)
+    quota_store.append_observation(_refusal_obs("alpha", timedelta(hours=-4),
+                                                ("a:5h", iso(reset_at), 300), confidence="stale"))
+    quota_store.append_observation(_refusal_obs("alpha", timedelta(minutes=-10),
+                                                ("a:5h", None, 300), confidence="stale"))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+    (cooldown,) = quota_store.cooldowns("alpha")
+    assert cooldown["until"] == iso(reset_at)
+
+    # Cooldown stays pool-local: beta sharing a:5h is not blocked, and a newer live reading ends alpha's pause.
+    from corral.quota.advice import advise
+
+    config = load_quota_config(env["config"])
+    later = NOW + timedelta(minutes=1)
+    assert [row["pool"] for row in advise(quota_store, config, later)["blocked"]] == ["alpha"]
+    assert [row["pool"] for row in advise(quota_store, config, later)["ranking"]] == ["beta"]
+    quota_store.append_observation(_refusal_obs("alpha", timedelta(minutes=1),
+                                                ("a:5h", iso(reset_at), 300), confidence="live"))
+    assert advise(quota_store, config, later)["blocked"] == []
+
+
+@pytest.mark.parametrize("case, obs_list, expected_minutes", [
+    ("no_reading", [], 15),
+    ("past_reset", [(-10, -5, 300)], 15),
+    ("equal_now", [(-10, 0, 300)], 15),
+    ("too_distant", [(-10, 301, 300)], 15),
+    ("window_boundary", [(-10, 300, 300)], 300),
+    ("shorter_than_cooldown", [(-10, 5, 300)], 15),
+    ("newer_past_does_not_reuse_older_future", [(-20, 120, 300), (-10, -5, 300)], 15),
+])
+def test_refusal_cooldown_fallbacks_and_bounds(env, monkeypatch, case, obs_list, expected_minutes):
+    from corral.quota.schema import iso
+
+    _configure_refusal_windows(env, [{"pattern": "usage limit", "constraint": "a:5h"}], cooldown_minutes=15)
+    quota_store = store(env)
+    for obs_min, reset_min, window in obs_list:
+        quota_store.append_observation(_refusal_obs(
+            "alpha", timedelta(minutes=obs_min), ("a:5h", iso(NOW + timedelta(minutes=reset_min)), window)))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+    (cooldown,) = quota_store.cooldowns("alpha")
+    assert cooldown["until"] == iso(NOW + timedelta(minutes=expected_minutes)), case
+
+
+def test_refusal_cooldown_several_matches_picks_latest_end(env, monkeypatch):
+    from corral.quota.schema import iso
+
+    five_h = NOW + timedelta(hours=2)
+    weekly = NOW + timedelta(days=3)
+    _configure_refusal_windows(env, [
+        "usage limit",
+        {"pattern": "limit reached", "constraint": "a:5h"},
+        {"pattern": "usage", "constraint": "a:weekly"},
+    ], cooldown_minutes=15)
+    store(env).append_observation(_refusal_obs(
+        "alpha", timedelta(minutes=-5),
+        ("a:5h", iso(five_h), 300),
+        ("a:weekly", iso(weekly), 10080),
+    ))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+    (cooldown,) = store(env).cooldowns("alpha")
+    assert cooldown["until"] == iso(weekly)
+
+
+def test_refusal_cooldown_uses_only_the_matched_constraint(env, monkeypatch):
+    from corral.quota.schema import iso
+
+    five_h = NOW + timedelta(hours=2)
+    _configure_refusal_windows(env, [
+        {"pattern": "usage limit", "constraint": "a:5h"},
+        {"pattern": "weekly limit", "constraint": "a:weekly"},
+    ])
+    store(env).append_observation(_refusal_obs(
+        "alpha", timedelta(minutes=-5),
+        ("a:5h", iso(five_h), 300), ("a:weekly", iso(NOW + timedelta(days=3)), 10080)))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+    (cooldown,) = store(env).cooldowns("alpha")
+    assert cooldown["until"] == iso(five_h)
+
+
+def test_refusal_cooldown_reads_a_shared_constraint_and_the_configured_window(env, monkeypatch):
+    from corral.quota.schema import iso
+
+    reset_at = NOW + timedelta(hours=2)
+    _configure_refusal_windows(env, [{"pattern": "usage limit", "constraint": "a:5h"}], shared=True)
+    # Only the other pool has a reading, and it does not carry the window length.
+    store(env).append_observation(_refusal_obs("beta", timedelta(minutes=-5), ("a:5h", iso(reset_at), None)))
+    monkeypatch.setenv("FAKE_ALPHA", "refuse")
+    assert run_cli(env, "--pin", "alpha", "--", "task") == 77
+    (cooldown,) = store(env).cooldowns("alpha")
+    assert cooldown["until"] == iso(reset_at)
+
+
+def test_refusal_cooldown_falls_back_on_an_unusable_stored_row(env):
+    from corral.quota.run import refusal_cooldown_until
+    from corral.quota.schema import iso
+
+    _configure_refusal_windows(env, [{"pattern": "usage limit", "constraint": "a:5h"}])
+    config = load_quota_config(env["config"])
+    row = _refusal_obs("alpha", timedelta(minutes=-5), ("a:5h", iso(NOW + timedelta(hours=2)), "300"))
+    until = refusal_cooldown_until(config, config.pools["alpha"].launch, {"a:5h"}, {"alpha": [row]}, NOW)
+    assert until == NOW + timedelta(minutes=15)

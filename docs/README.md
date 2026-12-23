@@ -35,7 +35,7 @@ Shared
 ## Design specs
 
 - [Quota-aware routing](specs/quota-routing.md): problem, engine formulas, acceptance fixtures and numbered requirements.
-- [Menu-bar app](quota-app.md): a desktop app for quota and login status; the Corral parts (phase 1) are implemented.
+- [Menu-bar app](quota-app.md): a desktop app for quota and login status. The Corral parts and the read-only [app](../apps/macos/README.md) (phases 1 and 2) are implemented.
 
 ## Examples
 

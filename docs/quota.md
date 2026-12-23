@@ -700,7 +700,7 @@ on `127.0.0.1:8787`; `--bind` and `--port` override the `aggregator` settings.
 | Endpoint | Returns |
 | --- | --- |
 | `GET /v1/quota/snapshot` | The same JSON as `snapshot --json`. |
-| `GET /v1/quota/display` | Schema-v2 display rows; optional `display.order` and `display.labels` default to registry pool order and capitalized names. |
+| `GET /v1/quota/display` | Schema-v2 display rows, each with `usable` (`false` when the pool cannot take work now); optional `display.order` and `display.labels` default to registry pool order and capitalized names. |
 | `GET /v1/quota/advice` | Advice. Query parameters `role`, `context`, `repo`, `format` (`json` default, or `text`). |
 | `GET /v1/quota/healthz` | Counts and reading ages; with the read token, also `observed_at`, `age_seconds` and `effective_confidence` per collector and pool. |
 | `POST /v1/quota/observations` | One observation or a batch of up to 64. Writer token required. |

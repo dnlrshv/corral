@@ -1,4 +1,4 @@
-"""Display row formatting and HTTP display route (APP-10, APP-11, APP-13)."""
+"""Display row formatting and HTTP display route (APP-10, APP-11, APP-13, APP-14)."""
 
 from __future__ import annotations
 
@@ -195,6 +195,7 @@ def test_app11_balance_colours():
         "pace": "",
         "pc": "grey",
         "flag": "",
+        "usable": True,
     }
     assert one(balance_pool("d", 2))["color"] == "amber"
     empty = one(balance_pool("d", 0))
@@ -290,6 +291,41 @@ def test_app13_rows_carry_pool_diagnostic_and_exhausts_at():
     assert failing["diagnostic"] == "very_long_diagnostic_code_here"
     assert failing["flag"] == "5h old"
     assert failing["exhausts_at"] == exhausts
+
+
+def test_app14_window_row_is_unusable_when_blocked_or_full():
+    """APP-14: a blocked window or 100% used means the pool cannot take work now."""
+    full = one(window_pool("a", constraint("a:weekly", 100)))
+    assert full["usable"] is False
+    blocked = constraint("a:weekly", 40, blocked=timedelta(hours=2))
+    assert one(window_pool("a", blocked))["usable"] is False
+    pool = window_pool("a", constraint("a:weekly", 40))
+    pool["derived"]["blocked_until"] = iso(timedelta(hours=2))
+    assert one(pool)["usable"] is False
+
+
+def test_app14_window_row_is_usable_until_it_is_blocked_or_full():
+    """APP-14: an expired block, a red pace or a nearly full window can still take work."""
+    past = constraint("a:weekly", 40, blocked=timedelta(hours=-1))
+    assert one(window_pool("a", past))["usable"] is True
+    soon = constraint("a:weekly", 99.6, exhausts=timedelta(minutes=5))
+    row = one(window_pool("a", soon))
+    assert (row["color"], row["pct"], row["usable"]) == ("red", 100, True)
+
+
+def test_app14_no_reading_is_usable():
+    """APP-14: a pool without a reading is not known to be exhausted."""
+    empty = {"pool": "a", "kind": "subscription", "derived": {"constraints": []}}
+    assert one(empty)["usable"] is True
+    assert one(window_pool("a", constraint("a:weekly", None)))["usable"] is True
+    assert one(balance_pool("d", None))["usable"] is True
+
+
+def test_app14_metered_row_is_unusable_when_the_balance_is_empty():
+    """APP-14: an empty balance cannot take work; a low one still can."""
+    assert one(balance_pool("d", 0))["usable"] is False
+    assert one(balance_pool("d", -1))["usable"] is False
+    assert one(balance_pool("d", 0.5))["usable"] is True
 
 
 def _make_server(tmp_path, monkeypatch, display_block=None):

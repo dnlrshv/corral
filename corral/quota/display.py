@@ -81,6 +81,7 @@ def _row_balance(pool: dict, label: str) -> dict:
         "color": color,
         "pace": "empty" if empty else "",
         "pc": "red" if empty else "grey",
+        "usable": not empty,
     }
 
 
@@ -109,6 +110,7 @@ def _row_window(pool: dict, label: str, now: datetime) -> dict:
         "pace": "no reading",
         "pc": "grey",
         "p5": -1,
+        "usable": True,
     }
     binding = _binding(derived)
     if binding is None:
@@ -127,12 +129,15 @@ def _row_window(pool: dict, label: str, now: datetime) -> dict:
     if exhausts is not None:
         row["exhausts_at"] = raw_exhausts
     projected_left = _num(binding.get("projected_left_at_reset_pct"))
-    if blocked and blocked > now:
+    is_blocked = blocked is not None and blocked > now
+    is_full = used is not None and used >= 100
+    row["usable"] = not (is_blocked or is_full)
+    if is_blocked:
         row["color"], row["pace"] = (
             "red",
             f"blocked {duration((blocked - now).total_seconds())}",
         )
-    elif used is not None and used >= 100:
+    elif is_full:
         row["color"], row["pace"] = "red", "full until reset"
     elif exhausts and (resets is None or exhausts < resets):
         until = (exhausts - now).total_seconds()

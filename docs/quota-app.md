@@ -1,6 +1,6 @@
-# Corral menu-bar app — design spec (draft 3)
+# Corral menu-bar app — design spec (draft 4)
 
-Status: phase 1 (corral pieces) implemented; Swift app phases pending.
+Status: phases 1 (corral pieces) and 2 (app shell, `apps/macos/`) implemented; phases 3 and 4 pending.
 Requirement IDs (`APP-…`) are stable: tests and reviews cite them. IDs that
 draft 1 had and draft 2 dropped are listed in §12 and are not reused.
 
@@ -86,11 +86,16 @@ Non-goals for v1:
 ## 4. Requirements: menu bar and popover
 
 - **APP-1.** The menu-bar title shows the most urgent pool as `<label>
-  <used>%`, coloured like its box.
+  <used>%`, on a badge in its box's colour. Coloured text alone is hard to read
+  over a wallpaper.
   - Most urgent is the first match: red before amber before green, then
-    earliest `exhausts_at`, then highest percent used.
+    highest percent used, then earliest `exhausts_at`.
+  - Pools that cannot take work now (`usable` is `false`, APP-14) are skipped:
+    nothing can be done about them until they reset. Their boxes stay red.
   - Rows without a `pool` field (APP-13) are never chosen.
-  - If every pool is green, the title shows a neutral icon only.
+  - If every usable pool is green, the title shows a neutral icon only.
+  - If no pool is usable, the title is `full` in red.
+  - A metered pool shows its balance (`big`) instead of a percentage.
 - **APP-2.** The popover shows one box per pool, in the order the display
   route returns, with the same fields and colours.
 - **APP-3.** The app fetches the display route every 30 s, and once more each
@@ -101,6 +106,11 @@ Non-goals for v1:
   (`auth_expired`, `no_credential`), or whose local credential state
   (APP-21) is not `ok`, shows a "Fix" action. It opens that credential in the
   Logins panel.
+  - "Fix" appears only when a person has to act. A `renewable` credential that
+    is `expiring` or `expired` renews itself (APP-23), so it shows no "Fix"
+    unless a renewal was tried and failed.
+  - `unknown` alone shows no "Fix", because the failure may not be the login. It
+    does when the row says `auth_expired` or `no_credential`.
 
 ## 5. Requirements: display route (corral)
 
@@ -127,6 +137,11 @@ Non-goals for v1:
   - `exhausts_at`: ISO 8601 time from the engine's `derived` block, or absent.
 
   The display's short `flag` text is unchanged.
+- **APP-14.** Each row carries `usable`, a boolean. It is `false` when the pool
+  cannot take work now: its window is blocked, it is 100% used, or its metered
+  balance is empty. Otherwise it is `true`, also when there is no reading. When
+  the field is absent (an older aggregator), the app treats a row as unusable
+  if `pct` is 100 or more, or if it is a metered row in red (an empty balance).
 
 ## 6. Requirements: credentials
 
@@ -173,8 +188,8 @@ the host that holds it. The app shows the state and offers a fix.
     without a refresh token needs sign-in (APP-22).
 - **APP-21a.** The app shows `unmanaged` for pools that appear in the display
   route but in no `check` entry, local or remote, with the age of their last
-  reading. It offers no fix for them, only the hint "add the collecting host
-  in Settings".
+  reading. It offers no fix for them, only the hint "collected on another
+  machine" (with phase 4: "add the collecting host in Settings").
 - **APP-22.** **Sign in.** For every entry with a `login` field the Logins
   panel always offers "Sign in", whatever the state. corral builds `login`
   from:
@@ -329,8 +344,9 @@ Each phase is its own PR, with tests derived from the requirements above.
 1. **corral pieces:** APP-10, APP-11, APP-13, APP-20, APP-21, APP-30 to
    APP-32. Python, pytest.
 2. **App shell:** a Swift package under `apps/macos/`, covering APP-1 to
-   APP-4, APP-21a, APP-40, APP-41 and APP-50 to APP-53.
-   - XCTest covers urgency ordering, row decoding, state mapping, the token
+   APP-4, APP-14, APP-21a, APP-40, APP-41 and APP-50 to APP-53. The Logins
+   panel is read-only until phase 3.
+   - Swift Testing covers urgency ordering, row decoding, state mapping, the token
      origin rule and redaction.
 3. **Logins:** APP-22 to APP-25 and APP-54. Each provider gets a manual test
    script for the interactive parts.
@@ -338,6 +354,10 @@ Each phase is its own PR, with tests derived from the requirements above.
    remote host.
 
 ## 12. Changes from draft 1
+
+Draft 4 (owner, 2026-12-23, after a mockup): the title skips pools that cannot
+take work (APP-1, APP-14), and "Fix" appears only when a person has to act
+(APP-4).
 
 Draft 2 follows a second-opinion review against the code.
 

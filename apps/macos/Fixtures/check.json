@@ -1,0 +1,105 @@
+[
+  {
+    "collector": "claude-work",
+    "pools": [
+      "claude-work"
+    ],
+    "kind": "claude-oauth",
+    "state": "expiring",
+    "renewable": true,
+    "expires_at": "2030-05-14T22:10:00Z",
+    "account_hint": "team",
+    "last_error": "rate_limited",
+    "login": {
+      "argv": [
+        "claude",
+        "auth",
+        "login"
+      ],
+      "env": {}
+    }
+  },
+  {
+    "collector": "claude-home",
+    "pools": [
+      "claude-home"
+    ],
+    "kind": "claude-oauth",
+    "state": "expired",
+    "renewable": false,
+    "expires_at": "2030-05-14T16:00:00Z",
+    "account_hint": "max",
+    "last_error": "auth_expired",
+    "login": {
+      "argv": [
+        "claude",
+        "auth",
+        "login"
+      ],
+      "env": {}
+    }
+  },
+  {
+    "collector": "codex",
+    "pools": [
+      "codex"
+    ],
+    "kind": "codex-login",
+    "state": "ok",
+    "renewable": false,
+    "expires_at": null,
+    "account_hint": null,
+    "last_error": null,
+    "login": {
+      "argv": [
+        "codex",
+        "login"
+      ],
+      "env": {}
+    }
+  },
+  {
+    "collector": "agy",
+    "pools": [
+      "gemini",
+      "agy-models"
+    ],
+    "kind": "agy-login",
+    "state": "ok",
+    "renewable": false,
+    "expires_at": null,
+    "account_hint": null,
+    "last_error": null,
+    "login": {
+      "argv": [
+        "agy",
+        "login"
+      ],
+      "env": {}
+    }
+  },
+  {
+    "collector": "deepseek",
+    "pools": [
+      "deepseek"
+    ],
+    "kind": "api-key",
+    "state": "missing",
+    "renewable": false,
+    "expires_at": null,
+    "account_hint": null,
+    "last_error": null
+  },
+  {
+    "collector": "kimi",
+    "pools": [
+      "kimi"
+    ],
+    "kind": "api-key",
+    "state": "ok",
+    "renewable": false,
+    "expires_at": null,
+    "account_hint": null,
+    "last_error": null
+  }
+]

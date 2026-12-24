@@ -1,7 +1,7 @@
 # Security model
 
-What Corral protects, whom it trusts and what it leaves alone. It exists so that people and
-AI agents put care where it matters and do not harden against cases that do not apply.
+What Corral protects, whom it trusts and what it leaves alone, so that people and
+AI agents put care where it matters.
 
 ## Setting
 
@@ -17,7 +17,7 @@ a private network.
 | What gets executed | `corral quota run` and command collectors start commands with the user's rights. | `run` and `collect` use only the user's own configuration or a file named with `--config`, never one found in a repository. `run` also refuses files that others can write ([13.6](specs/quota-routing.md#136-trusted-configuration)). Name only files you trust. |
 | Task content | Prompts and answers can be private. | Quota run records hold labels, sizes, digests and counts, never content. Session capture for the [retrospective](retro.md) is separate and only runs if you add its hook. |
 | The judge | A change must not weaken the check that judges it. | The optional governance gate runs its validator from the base branch and reads the change as data ([governance](governance.md#trusted-base-gate-topology)). |
-| Quota readings | Wrong readings send work to the wrong place. | Beyond loopback the API needs a read token and at least one writer, each with its own token and pools. Only the basic health check is open. Use HTTPS or an encrypted private network. |
+| Quota readings | Wrong readings send work to the wrong place, also to a paid pool. | Beyond loopback the API needs a read token and at least one writer, each with its own token and pools. Only the basic health check is open. Use HTTPS or an encrypted private network. |
 
 ## Whom Corral trusts
 
@@ -31,18 +31,14 @@ A delegated agent has the rights that the user's launch command gives it. Corral
 sandbox it. [Read-only jobs](quota.md#read-only-jobs) limit its tools, with the limits
 described there.
 
-## Not threats here
+## Out of scope
 
-Do not add code, checks or review findings for:
+An attacker who already runs code as the user, or is root, is out of scope. So is the user
+deliberately misusing their own configuration. Skip speculative hardening and isolated,
+harmless retries or delays.
 
-- an attacker who already runs code as the user, or is root;
-- the user deliberately misusing their own configuration;
-- a provider lying about its own usage numbers;
-- anything whose only consequence is a retry, a delay, a clear error or a slightly wrong
-  quota estimate, such as an unlikely race or a hand-edited database.
-
-The test is what is lost. A leaked credential, an unintended command or lost work always
-deserves care, also when an ordinary mistake, a corrupt file or a rare race causes it.
+Report credible loss, disclosure, unintended execution, repeated cost or failure of a
+promised behaviour, also when an ordinary mistake or a rare race causes it.
 
 ## Report a vulnerability
 

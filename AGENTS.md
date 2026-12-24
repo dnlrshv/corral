@@ -14,13 +14,13 @@ have their own.
    other ([overview](README.md#parts)).
 4. **Say what is known.** A stale, estimated or missing reading is shown as such. Do not
    guess a value or hide a failure.
-5. **Spec first.** Change the spec or doc, then the code. Tests check the spec.
+5. **Spec first.** When changing documented behaviour, update its specification and tests.
+   For a bug fix, test the existing promise.
 
 ## Security
 
 Read [docs/SECURITY.md](docs/SECURITY.md) before touching launching, credentials, the HTTP
-API or anything that reads a repository. It also says what is *not* a threat here: do not
-add protection against those cases, and do not report them in a review.
+API or anything that reads a repository. It also says what is out of scope.
 
 ## Public repository
 

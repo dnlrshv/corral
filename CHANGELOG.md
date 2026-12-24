@@ -40,6 +40,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Fixed
 
+- The OpenAI-compatible seat adapter no longer follows redirects, which would have sent its bearer token to the new address.
 - Preflight reads the model's text blocks by type, so responses that begin with thinking blocks no longer fail.
 - The prompt and validator agree on the `surfaces_in_scope` cap (8); both read it from one constant. Over-cap lists are truncated to their cap instead of failing the brief.
 

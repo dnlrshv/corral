@@ -41,7 +41,7 @@ def _local_state() -> Path:
 
 
 def _options(parser, default, command: str | None = None) -> None:
-    lookup = {"run": "Path to corral.yaml (default: your own configuration only)",
+    lookup = {"own": "Path to corral.yaml (default: your own configuration only)",
               "store": "Accepted but not needed: this command reads only the Store"}.get(
         command, "Path to corral.yaml (default: your own configuration, then the nearest above cwd)")
     parser.add_argument("--config", type=Path, default=default, help=lookup)
@@ -117,7 +117,7 @@ def add_quota_parser(sub) -> None:
     for parser in (collect, record, refusal, bank, expect, snapshot, check, advise, assign,
                    outcome, runs, serve, run_parser):
         _options(parser, argparse.SUPPRESS,
-                 "run" if parser is run_parser else "store" if parser in (outcome, runs) else None)
+                 "own" if parser in (run_parser, collect) else "store" if parser in (outcome, runs) else None)
         parser.set_defaults(handler=_run)
 
 

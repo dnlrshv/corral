@@ -58,7 +58,8 @@ role_preferences:
 # pools:
 #   pool-a:
 #     launch: {argv: [vendor-cli, -p], harness: vendor-cli, tier: standard,
-#              refusal_patterns: ["usage limit"],
+#              refusal_patterns: ["usage limit",
+#                                 {pattern: "5-hour limit", constraint: acct-a:5h}],
 #              # For --read-only jobs: a command whose tools only read (docs/quota.md).
 #              read_only: {argv: [vendor-cli, -p, --read-only-flags]}}
 #   pool-b:

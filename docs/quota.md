@@ -295,8 +295,8 @@ Give each pool you want to delegate to a `launch` block, in your own configurati
 | --- | --- |
 | `argv` | The command, run directly without a shell. `argv[0]` must be an absolute path or a bare name found on a trusted `PATH` entry. |
 | `env` | Variables to set (`~` is expanded), for example the config directory of a second login. |
-| `refusal_patterns` | Regular expressions (case-insensitive) that mark a quick failure as a quota refusal. |
-| `early_exit_seconds`, `cooldown_minutes` | What counts as a quick failure (default 30 s), and how long a refused pool rests (default 15 min). |
+| `refusal_patterns` | Regular expressions (case-insensitive) that mark a quick failure as a quota refusal. Each entry is a string, or `{pattern, constraint}` naming one of the pool's resetting constraints so the cooldown lasts until that window's stored reset time. |
+| `early_exit_seconds`, `cooldown_minutes` | What counts as a quick failure (default 30 s), and how long a refused pool rests at least (default 15 min). |
 | `prompt_in_argv` | Allow a `{prompt}` argument (default false; process lists show arguments). |
 | `pass_env`, `strip_env` | Credential variables to keep, or extra ones to remove. |
 | `harness`, `tier`, `requested_model`, `requested_effort` | Your own labels, copied to the run record. `harness` and `tier` also select rules. |
@@ -507,8 +507,24 @@ The requirements are RO-01 to RO-07 and RES-01 to RES-03 in
 
 An exit within `early_exit_seconds` is a quota refusal if stderr matches a
 `refusal_patterns` entry on a non-zero exit, or if structured JSON errors
-(`claude-json-v1`, `codex-jsonl-v1`, `qwen-json-v1`) match even on exit 0. The pool rests for
-`cooldown_minutes` (this blocks only that pool, not a shared limit), and `run` exits 77
+(`claude-json-v1`, `codex-jsonl-v1`, `qwen-json-v1`) match even on exit 0. An entry may
+be a regex string or a mapping naming one of the pool's resetting constraints:
+
+```yaml
+refusal_patterns:
+  - "usage limit"
+  - {pattern: "5-hour limit", constraint: acct-a:5h}
+```
+
+When a matched entry names a constraint, the pool rests until that constraint's
+`resets_at` from the newest stored reading that has one (including stale readings), if
+that time is after now and no further away than the window length. Otherwise, and for
+plain strings, it rests for `cooldown_minutes`. When several entries match, the latest
+end wins, and the cooldown is never shorter than `cooldown_minutes`. It stays
+pool-local (never blocking a shared limit), and a newer live reading for the pool still
+ends it. Corral does not parse times out of the provider's message. Match the refusal
+sentence itself (`weekly limit reached`, not `weekly`), or a message that only mentions
+another limit can pause the pool until that limit resets. `run` exits 77
 and prints the next pick. It retries once on that pick only with `--replay-safe`; a pin
 is never switched. A later match, or a match only in normal output, is an ordinary failure.
 

@@ -23,20 +23,20 @@ import time
 import uuid
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from corral.quota.advice import HISTORY_LIMIT
 from corral.quota.aging import Aging
-from corral.quota.config import MODEL_PLACEHOLDER, REPOSITORY, LaunchConfig, QuotaConfig
+from corral.quota.config import MODEL_PLACEHOLDER, REPOSITORY, LaunchConfig, QuotaConfig, RefusalPattern
 from corral.quota.config import load_quota_config, user_config_path
-from corral.quota.engine import EngineParams, Request, all_states, allocate, effective_mode, preference
-from corral.quota.engine import resolve_context, routed_shares, with_cooldowns
+from corral.quota.engine import EngineParams, Request, _item, _window, all_states, allocate, constraint_histories
+from corral.quota.engine import effective_mode, preference, resolve_context, routed_shares, with_cooldowns
 from corral.quota.read_only import inherited_env, read_only_config, refuse_paths_inside, write_result
 from corral.quota.run_output import RunOutput, read_errors, read_output
 from corral.quota.run_rules import load_run_rules, render_prompt, render_rules, select_rules
-from corral.quota.schema import QuotaError, iso, number, safe_alias
+from corral.quota.schema import QuotaError, iso, number, safe_alias, timestamp
 from corral.quota.store import QuotaStore, open_store, pick_pool
 from corral.rules import RuleRecord
 from corral.rules.loader import inside_worktree
@@ -380,13 +380,41 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
             Path(prompt_file).unlink(missing_ok=True)
 
 
-def early_refusal(launch: LaunchConfig, code: int, seconds: float, stderr: bytes, errors: list[str]) -> bool:
-    """A refusal before work began: a quick exit with a refusal pattern in the tool's errors."""
+def matched_refusals(launch: LaunchConfig, code: int, seconds: float, stderr: bytes,
+                     errors: list[str]) -> tuple[RefusalPattern, ...]:
+    """The refusal patterns matched before work began: a quick exit with errors."""
     if code < 0 or seconds > launch.early_exit_seconds:
-        return False
+        return ()
     # Stderr of a successful run proves nothing, but a reported error does, even with exit 0.
     texts = [*errors, stderr.decode("utf-8", "replace")] if code else errors
-    return any(re.search(pattern, text, re.IGNORECASE) for pattern in launch.refusal_patterns for text in texts)
+    return tuple(entry for entry in launch.refusal_patterns
+                 if any(re.search(entry.pattern, text, re.IGNORECASE) for text in texts))
+
+
+def _latest_reset(config: QuotaConfig, rows: list[dict], constraint_id: str, now: datetime) -> datetime | None:
+    """Reset time from the newest reading that has one, if after now and within its window length."""
+    for observation in reversed(rows):
+        item = _item(observation, constraint_id)
+        if item.get("resets_at") is None:
+            continue
+        resets_at = timestamp(item["resets_at"])
+        window = _window(config, item)
+        if window is not None and now < resets_at <= now + timedelta(minutes=window):
+            return resets_at
+        return None
+    return None
+
+
+def refusal_cooldown_until(config: QuotaConfig, launch: LaunchConfig, constraints: set[str],
+                           histories: dict[str, list[dict]], now: datetime) -> datetime:
+    """When a pool-local cooldown after an early refusal ends (spec 13.3)."""
+    until = now + timedelta(minutes=launch.cooldown_minutes)
+    try:
+        ordered = constraint_histories(histories, now)
+        resets = [_latest_reset(config, ordered.get(cid, []), cid, now) for cid in constraints]
+    except (ValueError, OverflowError, KeyError, TypeError):
+        return until                    # an unusable stored row must not lose the end of the run
+    return max([until, *(moment for moment in resets if moment is not None)])
 
 
 # ----------------------------------------------------------------------------- command
@@ -487,16 +515,23 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
         return pool_id
 
     def finish(attempt: int, status: str, reason: str, exit_status: int | None = None, *,
-               cooldown: float | None = None, measured: RunOutput | None = None) -> bool:
+               refused: tuple[LaunchConfig, tuple[RefusalPattern, ...]] | None = None,
+               measured: RunOutput | None = None) -> bool:
         now = now_fn()
         ending = {"ended_at": iso(now), "end_reason": reason, "exit_status": exit_status,
                   "usage": measured.usage if measured else None,
                   "observed_model": measured.observed_model if measured else None}
         reserved.update(ending)
         try:
-            store.set_reservation_status(
-                job_id, attempt, status,
-                cooldown=None if cooldown is None else (now + timedelta(minutes=cooldown), now), run=ending)
+            cooldown = None
+            if refused is not None:
+                launch_used, matches = refused
+                constraints = {entry.constraint for entry in matches if entry.constraint is not None}
+                histories = ({pid: store.history(pid, limit=HISTORY_LIMIT)
+                              for pid, pool in config.pools.items()
+                              if constraints.intersection(pool.constraints)} if constraints else {})
+                cooldown = (refusal_cooldown_until(config, launch_used, constraints, histories, now), now)
+            store.set_reservation_status(job_id, attempt, status, cooldown=cooldown, run=ending)
         except (OSError, sqlite3.Error):
             print("corral: warning: could not record the end of this run", file=sys.stderr)
             return False
@@ -546,8 +581,9 @@ def _delegate(args, config: QuotaConfig, request: Request, executables: dict[str
             finish(attempt, "failed", "failed")
             _status(pool_id, attempt, job_id, "could not finish reading the launch result")
             return EXIT_SPAWN
-        if early_refusal(launch, code, seconds, stderr, errors):
-            if not finish(attempt, "refused", "refused", code, cooldown=launch.cooldown_minutes, measured=measured):
+        matches = matched_refusals(launch, code, seconds, stderr, errors)
+        if matches:
+            if not finish(attempt, "refused", "refused", code, refused=(launch, matches), measured=measured):
                 # The Store is unusable, so neither a retry nor a next pick is possible.
                 _status(pool_id, attempt, job_id, "quota refusal, not retried")
                 return EXIT_REFUSED

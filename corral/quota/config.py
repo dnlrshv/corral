@@ -78,11 +78,18 @@ class ReadOnlyLaunch:
 
 
 @dataclass(frozen=True)
+class RefusalPattern:
+    """One ``launch.refusal_patterns`` entry, optionally bound to a resetting constraint."""
+    pattern: str
+    constraint: str | None = None
+
+
+@dataclass(frozen=True)
 class LaunchConfig:
     """How to delegate one task to a pool (13.2). Trusted only from user configuration."""
     argv: tuple[str, ...]
     env: dict[str, str]
-    refusal_patterns: tuple[str, ...]
+    refusal_patterns: tuple[RefusalPattern, ...]
     prompt_in_argv: bool = False
     pass_env: tuple[str, ...] = ()
     strip_env: tuple[str, ...] = DEFAULT_STRIP_ENV
@@ -384,7 +391,7 @@ def _parse(raw: Any, root: Path) -> QuotaConfig:
             prior = number(entry["prior_weight"])
             if prior <= 0:
                 raise QuotaError("invalid prior_weight")
-        launch = _launch(entry["launch"]) if "launch" in entry else None
+        launch = _launch(entry["launch"], constraints, lengths) if "launch" in entry else None
         policy = _repository_policy(entry.get("repositories", {}))
         pools[pool_id] = Pool(pool_id, account, kind, constraints, collector, spend, prior,
                               launch, policy)
@@ -454,7 +461,36 @@ def _env(value: Any) -> dict[str, str]:
     return env
 
 
-def _launch(value: Any) -> LaunchConfig:
+def _refusal_patterns(value: Any, constraints: tuple[str, ...],
+                      lengths: dict[str, int | None]) -> tuple[RefusalPattern, ...]:
+    if not isinstance(value, list) or len(value) > MAX_ITEMS:
+        raise QuotaError("refusal_patterns must be a list")
+    import re as _re
+
+    result = []
+    for entry in value:
+        if isinstance(entry, str):
+            pattern, constraint = _text(entry), None
+        elif isinstance(entry, dict):
+            row = fields(entry, {"pattern", "constraint"})
+            pattern = _text(row["pattern"])
+            constraint = safe_alias(row["constraint"])
+            if constraint not in constraints:
+                raise QuotaError("refusal pattern constraint must be declared by the pool")
+            if lengths.get(constraint) is None:
+                raise QuotaError("refusal pattern constraint must have a known window_minutes")
+        else:
+            raise QuotaError("refusal_patterns entries must be strings or {pattern, constraint} mappings")
+        try:
+            _re.compile(pattern, _re.IGNORECASE)
+        except _re.error:
+            raise QuotaError("invalid refusal pattern") from None
+        result.append(RefusalPattern(pattern, constraint))
+    return tuple(result)
+
+
+def _launch(value: Any, constraints: tuple[str, ...],
+            lengths: dict[str, int | None]) -> LaunchConfig:
     raw = fields(value, {"argv"}, {"env", "refusal_patterns", "prompt_in_argv", "pass_env",
                                    "strip_env", "early_exit_seconds", "cooldown_minutes",
                                    "rules_in_argv", "output_format", "read_only", "max_prompt_bytes",
@@ -476,16 +512,7 @@ def _launch(value: Any) -> LaunchConfig:
             raise QuotaError("launch.requested_model must name a model in launch.models")
     argv = _argv(raw["argv"], prompt_in_argv, model_in_argv=bool(models))
     env = _env(raw.get("env", {}))
-    patterns = raw.get("refusal_patterns", [])
-    if not isinstance(patterns, list) or len(patterns) > MAX_ITEMS:
-        raise QuotaError("refusal_patterns must be a list")
-    import re as _re
-
-    for pattern in patterns:
-        try:
-            _re.compile(_text(pattern), _re.IGNORECASE)
-        except _re.error:
-            raise QuotaError("invalid refusal pattern") from None
+    patterns = _refusal_patterns(raw.get("refusal_patterns", []), constraints, lengths)
     early = number(raw.get("early_exit_seconds", 30))
     cooldown = number(raw.get("cooldown_minutes", 15))
     if not 0 < early <= 3600 or not 0 < cooldown <= 24 * 60:
@@ -501,7 +528,7 @@ def _launch(value: Any) -> LaunchConfig:
     max_prompt_bytes = raw.get("max_prompt_bytes")
     if max_prompt_bytes is not None and (type(max_prompt_bytes) is not int or max_prompt_bytes <= 0):
         raise QuotaError("max_prompt_bytes must be a positive whole number")
-    return LaunchConfig(argv, env, tuple(patterns), prompt_in_argv,
+    return LaunchConfig(argv, env, patterns, prompt_in_argv,
                         _env_names(raw.get("pass_env", []), "pass_env"), strip, early, cooldown,
                         rules_in_argv, output_format=output_format, read_only=read_only,
                         max_prompt_bytes=max_prompt_bytes, models=models, **labels)

@@ -600,14 +600,25 @@ corral quota run [--role R] [--repo P | --context C] [--pin POOL] [--model NAME]
      count towards shares) or `refused`.
 6. **Refusal and retry.**
    - **Early refusal:** a non-zero exit within `early_exit_seconds` (default 30) whose stderr
-     matches one of the pool's `refusal_patterns`. With `claude-json-v1`, `codex-jsonl-v1` or `qwen-json-v1`,
+     matches one of the pool's `refusal_patterns`. Each entry is either a regex string or a
+     mapping `{pattern: <regex>, constraint: <constraint id>}`; a named constraint must be
+     one of the pool's own constraints and must have a known `window_minutes` (built-in or
+     configured under top-level `constraints`), otherwise loading the configuration fails.
+     With `claude-json-v1`, `codex-jsonl-v1` or `qwen-json-v1`,
      a match in the error field of the JSON output also counts, even with exit 0 (13.10). Only
      these count as a refusal before work began. Other stdout is never matched, because model
      output can contain any text.
    - On an early refusal, `run` writes a **pool-local cooldown**, a new record kind that blocks
-     only that pool, never a shared constraint. It lasts `cooldown_minutes` (default 15). The
-     engine treats it like a refusal for that pool alone; the next collection supplies the
-     authoritative state. No constraint-level refusal is guessed.
+     only that pool, never a shared constraint. When a matched entry names a constraint, the
+     cooldown lasts until that constraint's `resets_at` from the newest stored reading that has
+     one (also when that reading is stale), provided that time is after now and no further away
+     than the window's length (`window_minutes`). Otherwise, and for plain string entries, it
+     lasts `cooldown_minutes` (default 15). If several entries match, the latest end wins, and
+     the cooldown is never shorter than `cooldown_minutes`. This is not a guess: the owner of
+     the configuration explicitly names the limit the message is about, and Corral never parses
+     times out of the provider's message. The engine still treats it like a refusal for that
+     pool alone; a newer live reading for the pool ends it, and the next collection supplies
+     the authoritative state. No constraint-level refusal is guessed.
    - **Retry only on request:** an early refusal is never retried automatically,
      because a worker may already have changed files or called out before hitting its limit.
      `run` exits `77`, records the cooldown, and prints the next pick, so the orchestrator
@@ -654,6 +665,8 @@ user and must not be group- or world-writable.
 4. **Refusal handling.**
    - An early stderr match writes a pool-local cooldown and exits `77` with the next pick, with
      no retry. With `--replay-safe` it retries once with the same `job_id`.
+   - A matched entry that names a constraint pauses the pool until that constraint's known
+     reset, never another constraint's; without a usable reading it lasts `cooldown_minutes`.
    - A match after `early_exit_seconds`, or one only in stdout, is returned unchanged with no
      cooldown and no retry.
    - A shared constraint's other pools stay unblocked.

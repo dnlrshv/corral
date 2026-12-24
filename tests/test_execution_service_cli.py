@@ -66,7 +66,7 @@ def cli(module: str, *args: object, check=True):
     return json.loads(result.stdout) if check and result.stdout else result
 
 
-def wait_event(service: Service, event_id: str, *, target="completed", seconds=10):
+def wait_event(service: Service, event_id: str, *, target="completed", seconds=60):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         service.tick()
@@ -227,7 +227,7 @@ def test_concurrent_source_preparation_has_one_transfer_owner(tmp_path, monkeypa
     def held(*args, **kwargs):
         calls.append(1)
         entered.set()
-        assert release.wait(5)
+        assert release.wait(30)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(service.controller, "transfer", held)
@@ -235,19 +235,19 @@ def test_concurrent_source_preparation_has_one_transfer_owner(tmp_path, monkeypa
     first = threading.Thread(target=lambda: results.append(
         service.submit("concurrent", "demo", "apply", source_snapshot=snapshot)))
     first.start()
-    assert entered.wait(5)
+    assert entered.wait(30)
     results.append(service.submit("concurrent", "demo", "apply", source_snapshot=snapshot))
     release.set()
-    first.join(5)
+    first.join(30)
     assert calls == [1]
     assert service.status("concurrent")["event"]["status"] == "prepared"
     assert "blocked" not in {item["event"]["status"] for item in results}
 
 
-def test_long_worker_does_not_block_service_or_other_workspace(tmp_path):
+def test_long_worker_does_not_block_service_or_other_workspace(tmp_path, worker_gate):
     first = git_repo(tmp_path / "first")
     second = git_repo(tmp_path / "second")
-    slow = ("import json,time; from pathlib import Path; time.sleep(1); "
+    slow = worker_gate.script() + ("import json; "
             "Path('output.txt').write_text('slow'); Path('result.json').write_text(json.dumps({'ok':1}))")
     config = configs(tmp_path, first, worker=slow)
     raw = json.loads(config.read_text())
@@ -259,14 +259,14 @@ def test_long_worker_does_not_block_service_or_other_workspace(tmp_path):
     config.write_text(json.dumps(raw))
     service = Service(config)
     service.submit("slow", "demo", "slow task")
-    started = time.monotonic()
     service.tick()
-    assert time.monotonic() - started < 0.5
+    worker_gate.wait_until_ready()
     service.submit("fast", "fast", "fast task")
     service.tick()
     fast_status = wait_event(service, "fast")
     assert fast_status["event"]["status"] == "completed"
     assert service.status("slow")["event"]["status"] == "dispatching"
+    worker_gate.release.touch()
     wait_event(service, "slow")
 
 
@@ -301,10 +301,12 @@ def test_active_amendment_changes_behavior_and_continues_same_task(tmp_path):
     worker = """
 import json, os, time
 from pathlib import Path
-for _ in range(100):
+deadline = time.monotonic() + 30
+while True:
     objective = json.loads(Path(os.environ['CORRAL_CONTEXT_PATH']).read_text())['objective']
     if objective == 'write amended behavior':
         break
+    assert time.monotonic() < deadline, 'worker never saw the amended objective'
     time.sleep(0.02)
 Path('output.txt').write_text(objective)
 Path('result.json').write_text(json.dumps({'objective': objective}))
@@ -314,11 +316,12 @@ Path('result.json').write_text(json.dumps({'objective': objective}))
     initial = service.submit("amended", "demo", "write original behavior")
     task_id = initial["event"]["task_id"]
     service.tick()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+    deadline = time.monotonic() + 30
+    while True:
         state = service.controller.status(service.token, task_id)["state"]
         if state.get("status") == "running":
             break
+        assert time.monotonic() < deadline, state
         time.sleep(0.01)
     service.amend("amended", "change-objective", "write amended behavior")
     status = wait_event(service, "amended")

@@ -212,11 +212,11 @@ def test_continuation_refuses_a_task_that_was_never_dispatched(tmp_path):
     assert controller.store.records("continuation") == {}
 
 
-def test_continuation_refuses_a_genuinely_running_worker(tmp_path):
+def test_continuation_refuses_a_genuinely_running_worker(tmp_path, worker_gate):
     env = cs.deterministic_env(tmp_path)
     controller = env["controller"]
     cs.dispatch_stage2(env)
-    task = controller.submit("owner", "running", cs.deterministic_spec(env, sleep_seconds=2.5))
+    task = controller.submit("owner", "running", cs.deterministic_spec(env, worker_prelude=worker_gate.script()))
     finished = threading.Event()
 
     def dispatch():
@@ -228,8 +228,8 @@ def test_continuation_refuses_a_genuinely_running_worker(tmp_path):
     thread = threading.Thread(target=dispatch)
     thread.start()
     try:
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             state = controller.store.get("state", task)
             if state and state["status"] == "running":
                 break
@@ -240,6 +240,7 @@ def test_continuation_refuses_a_genuinely_running_worker(tmp_path):
             controller.continue_task("owner", task, "stage2-days", cs.stage2_continuation(env))
         assert controller.store.records("continuation") == {}
     finally:
+        worker_gate.release.touch()
         assert finished.wait(60) and not thread.join(30)
     assert controller.status("owner", task)["result"]["accepted"] is True
 

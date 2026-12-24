@@ -151,10 +151,10 @@ def test_comment_colon_values_cannot_pass_as_annotations(text):
 def test_blank_run_after_a_credential_key_is_scanned_in_linear_time():
     # Every lazy annotation step once rescanned the rest of the blank run (quadratic).
     text = "api_key: A" + " " * 60_000 + "x\n"
-    started = time.monotonic()
+    started = time.process_time()
     redact_text(text)
     check_outbound_safe(text)
-    assert time.monotonic() - started < 5
+    assert time.process_time() - started < 5
 
 
 def test_redacted_literals_keep_their_prefix_and_stay_idempotent():

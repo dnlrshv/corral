@@ -74,7 +74,7 @@ def test_usable_agent_run_profile_defaults(setup, tmp_path):
 
     # We omit verify and candidate_paths in the run call, they should be injected from profile
     (repo / "test_prof.txt").write_text("initial")
-    result = agent_inst.run(repo, "objective profile", profile_id="my-repo-profile", command=[sys.executable, "-c", "import sys; sys.exit(0)"], timeout=5.0, poll_interval=0.1)
+    result = agent_inst.run(repo, "objective profile", profile_id="my-repo-profile", command=[sys.executable, "-c", "import sys; sys.exit(0)"], timeout=30.0, poll_interval=0.1)
 
     assert result["state"]["status"] == "completed"
     assert result["result"]["accepted"] is True
@@ -105,12 +105,12 @@ def test_usable_agent_run_verified_outcome(setup, tmp_path, monkeypatch):
 
     # We need a command that succeeds
     (repo / "test.txt").write_text("initial")
-    result = agent_inst.run(repo, "objective", candidate_paths=["test.txt"], command=[sys.executable, "-c", "import sys; sys.exit(0)"], verify=[sys.executable, "-c", "import sys; sys.exit(0)"], timeout=5.0, poll_interval=0.1)
+    result = agent_inst.run(repo, "objective", candidate_paths=["test.txt"], command=[sys.executable, "-c", "import sys; sys.exit(0)"], verify=[sys.executable, "-c", "import sys; sys.exit(0)"], timeout=30.0, poll_interval=0.1)
 
     assert result["state"]["status"] == "completed"
     assert result["result"]["accepted"] is True
 
-def test_usable_agent_wave_start_and_disconnect(setup, tmp_path, monkeypatch):
+def test_usable_agent_wave_start_and_disconnect(setup, tmp_path, monkeypatch, worker_gate):
     controller, repo = setup
     controller_config = tmp_path / "controller.json"
     controller_config.write_text(json.dumps({
@@ -131,7 +131,7 @@ def test_usable_agent_wave_start_and_disconnect(setup, tmp_path, monkeypatch):
 
     wave_id = "wave-" + uuid.uuid4().hex
 
-    prod_script = "import time, sys\ntime.sleep(1.5)\nwith open('prod.txt', 'w') as f: f.write('produced data')\nsys.exit(0)"
+    prod_script = worker_gate.script() + "Path('prod.txt').write_text('produced data')\n"
     prod_verify = "import sys\nwith open('prod.txt', 'r') as f: sys.exit(0 if f.read() == 'produced data' else 1)"
 
     cons_script = "import sys\nwith open('in.txt', 'r') as f: data = f.read()\nif data != 'produced data': sys.exit(1)\nwith open('cons.txt', 'w') as f: f.write('consumed ' + data)\nsys.exit(0)"
@@ -180,9 +180,11 @@ def test_usable_agent_wave_start_and_disconnect(setup, tmp_path, monkeypatch):
     # Reconnect immediately and repeat start before producer finishes
     res2 = agent_inst.wave_start(wave_id, tasks, handoffs)
     assert res2["dispatch"] == "already-running-or-uncertain"
+    worker_gate.release.touch()
 
     # Check that autonomous consumer accepted
-    for _ in range(50):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
         wave_status = agent_inst.wave_status(wave_id)
         if wave_status["state"]["status"] == "completed":
             break
@@ -249,7 +251,7 @@ def test_wait_amendment_dispatch(setup, tmp_path, monkeypatch):
     agent_inst.continue_task(task_id, "cont-1", {"objective": "objective 2"})
 
     # Check wait dispatches generation 2 and returns completed
-    res = agent_inst.wait(task_id, poll_interval=0.1, timeout=5.0)
+    res = agent_inst.wait(task_id, poll_interval=0.1, timeout=30.0)
     assert res["state"]["status"] == "completed"
     assert res["lineage"]["current_generation"] == 2
     assert res["state"]["amended_objective_pending"] is False

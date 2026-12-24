@@ -204,12 +204,12 @@ def test_skipped_files_do_not_fail(tmp_path):
 
 
 def test_long_line_is_linear():
-    start = time.monotonic()
+    start = time.process_time()
     assert not run('a' * 200_000)
-    assert time.monotonic() - start < 2
-    start = time.monotonic()
+    assert time.process_time() - start < 2
+    start = time.process_time()
     assert not run('[' * 200_000)
-    assert time.monotonic() - start < 2
+    assert time.process_time() - start < 2
     assert len(run('Stop!! ' * 1000)) == 1000
 
 

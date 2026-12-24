@@ -104,7 +104,7 @@ def command(env, *args):  # noqa: F811
 
 
 def run(env, *args, **kwargs):  # noqa: F811
-    return subprocess.run(command(env, *args), timeout=15, **kwargs)
+    return subprocess.run(command(env, *args), timeout=45, **kwargs)
 
 
 @pytest.mark.parametrize("name, sample, expected, model, code", [
@@ -129,7 +129,7 @@ def test_raw_output_is_visible_during_launch(env, name, raw):  # noqa: F811
     """USE-01, USE-02: inherited stdout and overflow reach the caller before the child exits."""
     visible = env["tmp"] / "stdout"
     fake_output(env, raw, name, after=f"""
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 30
 while Path({str(visible)!r}).stat().st_size < {len(raw)} and time.monotonic() < deadline:
     time.sleep(0.01)
 assert Path({str(visible)!r}).stat().st_size == {len(raw)}
@@ -152,7 +152,7 @@ def test_unknown_format_is_rejected(env, name):  # noqa: F811
 def test_refusal_still_uses_stderr(env, name):  # noqa: F811
     """USE-02: capturing stdout preserves stderr and the classification of a quick exit."""
     raw = b"unstructured stdout\n" * 8192
-    fake_output(env, raw, name, refusal_patterns=["^usage limit$"], early_exit_seconds=10, after=(
+    fake_output(env, raw, name, refusal_patterns=["^usage limit$"], after=(
         "print('usage limit', file=sys.stderr)\nsys.exit(2)\n"))
     result = run(env, capture_output=True)
     assert result.returncode == 77 and result.stdout == raw
@@ -178,7 +178,7 @@ LIMIT = "You have reached your usage limit."
 def test_refusal_inside_json_output(env, name, sample, child, code):  # noqa: F811
     """USE-05: a refusal in the tool's error field counts, the same words in its answer do not."""
     fake_output(env, encode(sample), name, refusal_patterns=["^You have reached your usage limit.$"],
-                early_exit_seconds=10, after=f"sys.exit({child})\n")
+                after=f"sys.exit({child})\n")
     assert run(env, capture_output=True).returncode == code
     assert store(env).runs()[0]["end_reason"] == ("refused" if code == 77 else "failed")
     assert bool(store(env).cooldowns("alpha")) == (code == 77)
@@ -187,14 +187,61 @@ def test_refusal_inside_json_output(env, name, sample, child, code):  # noqa: F8
 @pytest.mark.parametrize("name, raw, after, args, code, reason", [
     (AGY, b'{"status":\xff', "", (), 0, "completed"),
     (CODEX, encode(codex(message(), completed(), completed())), "", (), 0, "completed"),
-    (CLAUDE, encode(claude()), "time.sleep(30)\n", ("--timeout", "6"), 78, "timeout"),
-    # The pause lets Corral store the output first: a signal during the read itself can lose that chunk.
-    (CLAUDE, encode(claude()), "time.sleep(0.5)\nos.kill(os.getppid(), signal.SIGINT)\n", (), 130, "interrupted"),
 ])
 def test_raw_fallback(env, name, raw, after, args, code, reason):  # noqa: F811
     """USE-04: unexpected or stopped output passes through once with unknown usage."""
     fake_output(env, raw, name, after=after)
     result = run(env, *args, capture_output=True)
+    assert result.returncode == code and result.stdout == raw
+    (row,) = store(env).runs()
+    assert row["end_reason"] == reason and row["usage"] is row["observed_model"] is None
+
+
+@pytest.mark.parametrize("reason, code", [("timeout", 78), ("interrupted", 130)])
+def test_raw_fallback_on_stop(env, reason, code):  # noqa: F811
+    raw = encode(claude())
+    captured = env["tmp"] / "stdout-captured"
+    if reason == "timeout":
+        # Advance beyond the timeout only after Corral buffers the full output.
+        args = ("--timeout", "1")
+        after = "time.sleep(30)\n"
+    else:
+        # Let the fake CLI send a real SIGINT once the parent has buffered its output.
+        args = ()
+        after = f"""
+deadline = time.monotonic() + 30
+while not Path({str(captured)!r}).exists():
+    assert time.monotonic() < deadline, 'Corral did not capture stdout'
+    time.sleep(0.01)
+os.kill(os.getppid(), signal.SIGINT)
+time.sleep(30)
+"""
+    fake_output(env, raw, CLAUDE, after=after)
+    bootstrap = f"""
+import signal
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from corral.cli import main
+from corral.quota import run
+
+captured = Path({str(captured)!r})
+
+class SignalingBuffer(bytearray):
+    def extend(self, chunk):
+        super().extend(chunk)
+        if self == {raw!r}:
+            captured.touch()
+
+run.bytearray = SignalingBuffer
+if {reason == "timeout"!r}:
+    run.time = SimpleNamespace(monotonic=lambda: 2.0 if captured.exists() else 0.0, sleep=time.sleep)
+else:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+raise SystemExit(main())
+"""
+    result = subprocess.run([sys.executable, "-c", bootstrap, *command(env, *args)[3:]],
+                            capture_output=True, timeout=45)
     assert result.returncode == code and result.stdout == raw
     (row,) = store(env).runs()
     assert row["end_reason"] == reason and row["usage"] is row["observed_model"] is None

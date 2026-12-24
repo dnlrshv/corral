@@ -13,11 +13,13 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from corral.cli import main as corral_main
 from corral.execution.store import Store
+from corral.quota import run as quota_run
 from corral.quota.config import load_quota_config
 from corral.quota.engine import EngineParams, Request, allocate
 from corral.quota.schema import QuotaError
@@ -53,8 +55,6 @@ if mode == "verbose-refuse":
     sys.exit(2)
 if mode == "refuse":
     print("Error: usage limit reached", file=sys.stderr); sys.exit(2)
-if mode == "late":
-    time.sleep(1.5); print("usage limit reached", file=sys.stderr); sys.exit(2)
 if mode == "stdout":
     print("usage limit reached"); sys.exit(2)
 if mode == "fail":
@@ -105,9 +105,11 @@ def env(trusted_tmp_path, monkeypatch):
 
     def configure(extra_pools: str = "", mode: str = "pooled", alpha_launch: str | None = None,
                   beta_launch: str | None = None) -> None:
+        # Use the default refusal window for real process launches. The boundary
+        # test below drives the launcher's clock independently of process startup.
         alpha = alpha_launch or ("{argv: [fake-alpha], env: {CLAUDE_CONFIG_DIR: '~/.alt'}, "
-                                 "refusal_patterns: ['usage limit'], early_exit_seconds: 1}")
-        beta = beta_launch or "{argv: [fake-beta], refusal_patterns: ['usage limit'], early_exit_seconds: 1}"
+                                 "refusal_patterns: ['usage limit']}")
+        beta = beta_launch or "{argv: [fake-beta], refusal_patterns: ['usage limit']}"
         text = f"""schema_version: 1
 mode: {mode}
 default_context: personal
@@ -389,7 +391,7 @@ def test_early_refusal_cools_down_without_retry_unless_replay_safe(env, monkeypa
 def test_replay_safe_retries_once_on_the_next_pool(env, monkeypatch):
     monkeypatch.setenv("FAKE_ALPHA", "refuse")
     monkeypatch.setenv("FAKE_BETA", "refuse")
-    env["configure"](beta_launch="{argv: [fake-beta], refusal_patterns: ['nomatch'], early_exit_seconds: 1}")
+    env["configure"](beta_launch="{argv: [fake-beta], refusal_patterns: ['nomatch']}")
     # Force the first pick to alpha by giving beta history; then alpha refuses -> retry on beta.
     store(env).reserve({"beta": 1}, job_id="previous", attempt=1, size=5, role=None,
                        at=NOW - timedelta(minutes=1), context="personal", params=EngineParams())
@@ -402,12 +404,28 @@ def test_replay_safe_retries_once_on_the_next_pool(env, monkeypatch):
     assert rows[0]["job_id"] == rows[1]["job_id"]
 
 
-def test_late_or_stdout_refusals_are_plain_failures(env, monkeypatch):
-    monkeypatch.setenv("FAKE_ALPHA", "late")
-    assert run_cli(env, "--pin", "alpha", "--", "task") == 2
-    monkeypatch.setenv("FAKE_ALPHA", "stdout")
-    assert run_cli(env, "--pin", "alpha", "--", "task") == 2
-    assert store(env).cooldowns("alpha") == []
+@pytest.mark.parametrize("mode, elapsed, code", [
+    pytest.param("refuse", 0.5, 77, id="early-stderr"),
+    pytest.param("refuse", 1.0, 77, id="at-cutoff"),
+    pytest.param("refuse", 1.5, 2, id="late-stderr"),
+    pytest.param("stdout", 0.5, 2, id="early-stdout"),
+])
+def test_refusal_window_uses_elapsed_time_and_stderr(env, monkeypatch, mode, elapsed, code):
+    env["configure"](alpha_launch="{argv: [fake-alpha], refusal_patterns: ['usage limit'], early_exit_seconds: 1}")
+    monkeypatch.setenv("FAKE_ALPHA", mode)
+    # Record the launch at zero, then keep the stream and exit at the chosen
+    # time. The subprocess, pipes and CLI lifecycle still run normally.
+    ticks = iter((0.0,))
+    monkeypatch.setattr(quota_run, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks, elapsed), sleep=time.sleep,
+    ))
+    assert run_cli(env, "--pin", "alpha", "--", "task") == code
+    assert bool(store(env).cooldowns("alpha")) == (code == 77)
+
+
+def test_early_stderr_does_not_make_a_late_exit_a_refusal(env):
+    launch = load_quota_config(env["config"]).pools["alpha"].launch
+    assert quota_run.matched_refusals(launch, 2, launch.early_exit_seconds + 1, b"usage limit reached", []) == ()
 
 
 @pytest.mark.parametrize("source", ["banked", "expected"])
@@ -647,7 +665,27 @@ def test_worktree_wait_does_not_reserve_until_lock_and_linked_worktree_can_run(e
         while not launches(env):
             assert first.poll() is None and time.monotonic() < deadline
             time.sleep(0.03)
-        waiting = subprocess.Popen([*command, "--pin", "beta", "--", "wait"], cwd=repo)
+        waiting_for_lock = env["tmp"] / "waiting-for-lock"
+        waiter = [sys.executable, "-c", f"""
+import fcntl
+from pathlib import Path
+from corral.cli import main
+
+flock = fcntl.flock
+
+def mark_wait(handle, operation):
+    if operation == fcntl.LOCK_EX:
+        Path({str(waiting_for_lock)!r}).touch()
+    return flock(handle, operation)
+
+fcntl.flock = mark_wait
+raise SystemExit(main())
+""", *command[3:], "--pin", "beta", "--", "wait"]
+        waiting = subprocess.Popen(waiter, cwd=repo)
+        deadline = time.monotonic() + 30
+        while not waiting_for_lock.exists():
+            assert waiting.poll() is None and time.monotonic() < deadline
+            time.sleep(0.03)
         parallel = subprocess.run([*command, "--no-wait", "--pin", "beta", "--", "parallel"],
                                   cwd=linked, timeout=20)
         assert parallel.returncode == 0 and waiting.poll() is None
@@ -709,7 +747,7 @@ def _refusal_obs(pool: str, at_delta: timedelta, *constraints: tuple[str, str | 
 def _configure_refusal_windows(env, patterns, *, cooldown_minutes: int = 15, shared: bool = False):
     beta_constraints = "[a:5h, b:weekly]" if shared else "[b:weekly]"
     launch = json.dumps({"argv": ["fake-alpha"], "refusal_patterns": patterns,
-                         "early_exit_seconds": 10, "cooldown_minutes": cooldown_minutes})
+                         "cooldown_minutes": cooldown_minutes})
     text = f"""schema_version: 1
 mode: pooled
 default_context: personal
@@ -730,7 +768,7 @@ pools:
     kind: subscription
     constraints: {beta_constraints}
     collector: {{type: manual}}
-    launch: {{argv: [fake-beta], refusal_patterns: ['usage limit'], early_exit_seconds: 1}}
+    launch: {{argv: [fake-beta], refusal_patterns: ['usage limit']}}
 """
     env["config"].write_text(text)
     env["config"].chmod(0o600)

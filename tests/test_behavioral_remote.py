@@ -220,9 +220,6 @@ def test_e_fetch_artifact_remote_forwarding(setup, tmp_path, monkeypatch):
 
     controller.run("outer-owner", task, execution_host="remote-fixture")
 
-    import time
-    time.sleep(0.5)
-
     # 2. Fetch latest (gen 1)
     result = controller.fetch_artifact("outer-owner", task, "result.json")
     import base64
@@ -241,8 +238,6 @@ def test_e_fetch_artifact_remote_forwarding(setup, tmp_path, monkeypatch):
         "verify": [sys.executable, "-c", "import json; assert json.load(open('result.json')) == {'ok':True,'obj':'generation 2 objective'}"]
     })
     controller.run("outer-owner", task, execution_host="remote-fixture")
-    time.sleep(0.5)
-
     # 4. Fetch gen 1 explicitly
     result1 = controller.fetch_artifact("outer-owner", task, "result.json", generation=1)
     data1 = base64.b64decode(result1["data"]).decode("utf-8")

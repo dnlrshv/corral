@@ -28,8 +28,7 @@ TASK = "review the change"
 
 def launch(pool, *, read_only=True, block=None, **options):
     """A launch whose normal and read-only commands differ by a flag the fake logs."""
-    value = {"argv": [f"fake-{pool}", "--normal"], "refusal_patterns": ["usage limit"],
-             "early_exit_seconds": 1, **options}
+    value = {"argv": [f"fake-{pool}", "--normal"], "refusal_patterns": ["usage limit"], **options}
     if read_only:
         value["read_only"] = {"argv": [f"fake-{pool}", "--read-only"],
                               "pass_env": ["FAKE_LOG", f"FAKE_{pool.upper()}"], **(block or {})}

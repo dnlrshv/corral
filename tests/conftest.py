@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -36,6 +37,38 @@ def demo_pkg(tmp_path: Path) -> Path:
     target = tmp_path / "demo_pkg"
     shutil.copytree(FIXTURES_DIR / "demo_pkg", target)
     return target
+
+
+class WorkerGate:
+    """Hold a subprocess at a known point until the test releases it."""
+
+    def __init__(self, root: Path):
+        self.ready = root / "worker-ready"
+        self.release = root / "release-worker"
+
+    def script(self) -> str:
+        return (
+            "import time\n"
+            "from pathlib import Path\n"
+            f"Path({str(self.ready)!r}).touch()\n"
+            "deadline = time.monotonic() + 90\n"
+            f"while not Path({str(self.release)!r}).exists():\n"
+            "    assert time.monotonic() < deadline, 'test did not release worker'\n"
+            "    time.sleep(0.02)\n"
+        )
+
+    def wait_until_ready(self) -> None:
+        deadline = time.monotonic() + 30
+        while not self.ready.exists():
+            assert time.monotonic() < deadline, "worker did not reach gate"
+            time.sleep(0.02)
+
+
+@pytest.fixture
+def worker_gate(tmp_path):
+    gate = WorkerGate(tmp_path)
+    yield gate
+    gate.release.touch()
 
 
 def read_parquet_rows(path: Path) -> list[dict]:

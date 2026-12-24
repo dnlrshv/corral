@@ -10,8 +10,7 @@ Verifies:
 from __future__ import annotations
 
 import sys
-import time
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -32,14 +31,24 @@ def amendment_env(tmp_path):
     return controller, repo, state_dir
 
 
-def test_active_work_amendment_does_not_falsely_close_new_objective(amendment_env):
+def run_with_amendment(controller, task_id, gate, amendment_id, objective):
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        run = executor.submit(controller.run, "owner", task_id, execution_host="fixture")
+        try:
+            gate.wait_until_ready()
+            controller.steer("owner", task_id, amendment_id, {"objective": objective})
+        finally:
+            gate.release.touch()
+        return run.result()
+
+
+def test_active_work_amendment_does_not_falsely_close_new_objective(amendment_env, worker_gate):
     """W3-03: Useful active-work amendment applied at safe boundary; old evidence never falsely closes new objective."""
     controller, repo, _ = amendment_env
 
     # Worker script reads dynamic payload from context to simulate real worker behavior
-    worker_script = (
-        "import os, json, time\n"
-        "time.sleep(0.1)\n"
+    worker_script = worker_gate.script() + (
+        "import os, json\n"
         "ctx_path = os.environ['CORRAL_CONTEXT_PATH']\n"
         "with open(ctx_path) as f:\n"
         "    ctx = json.load(f)\n"
@@ -86,18 +95,9 @@ def test_active_work_amendment_does_not_falsely_close_new_objective(amendment_en
 
     task_id = controller.submit("owner", "req-amend-1", spec)
 
-    def steer_during_run():
-        time.sleep(0.05)
-        controller.steer("owner", task_id, "amendment-hours", {
-            "objective": "Support minutes AND hours format (e.g. 1h 30m)",
-        })
-
-    t = threading.Thread(target=steer_during_run)
-    t.start()
-
-    # Run the initial dispatch (which was launched against objective 1)
-    run_res = controller.run("owner", task_id, execution_host="fixture")
-    t.join()
+    run_res = run_with_amendment(
+        controller, task_id, worker_gate, "amendment-hours", "Support minutes AND hours format (e.g. 1h 30m)",
+    )
     result = run_res["result"]
 
     # CRITICAL: Old-version evidence was accepted against ITS objective, but an amendment is pending
@@ -128,11 +128,11 @@ def test_active_work_amendment_does_not_falsely_close_new_objective(amendment_en
     assert lineage["generations"][1]["accepted"] is True
 
 
-def test_amendment_boundary_exiting_race(amendment_env):
-    """W3-03: Meaningful boundary race coverage. Amendment arrives right as the worker is exiting."""
+def test_amendment_boundary_exiting_race(amendment_env, worker_gate):
+    """W3-03: An amendment during verification is pending after the attempt."""
     controller, repo, _ = amendment_env
 
-    # We want the amendment to arrive EXACTLY when the process finishes, but before verification completes.
+    # Apply the amendment after the worker exits and before verification completes.
     worker_script = (
         "import os, json\n"
         "with open('result.json', 'w') as f:\n"
@@ -142,13 +142,11 @@ def test_amendment_boundary_exiting_race(amendment_env):
     )
 
     verify_script = (
-        "import sys, os, json, time\n"
+        "import sys\n"
         "sys.path.insert(0, '')\n"
         "import duration\n"
         "assert duration.parse('45m') == 45\n"
-        "# Delay verification slightly to allow steering thread to inject amendment\n"
-        "time.sleep(0.2)\n"
-    )
+    ) + worker_gate.script()
 
     spec = {
         "repo": "test-repo",
@@ -162,18 +160,9 @@ def test_amendment_boundary_exiting_race(amendment_env):
 
     task_id = controller.submit("owner", "req-amend-2", spec)
 
-    # Worker executes fast. We steer while it's in verification phase.
-    def steer_during_verify():
-        time.sleep(0.1)
-        controller.steer("owner", task_id, "amendment-race", {
-            "objective": "Support minutes AND hours format",
-        })
-
-    t = threading.Thread(target=steer_during_verify)
-    t.start()
-
-    run_res = controller.run("owner", task_id, execution_host="fixture")
-    t.join()
+    run_res = run_with_amendment(
+        controller, task_id, worker_gate, "amendment-race", "Support minutes AND hours format",
+    )
     result = run_res["result"]
 
     assert result["accepted"] is True

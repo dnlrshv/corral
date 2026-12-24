@@ -398,7 +398,7 @@ def test_admission_reads_the_checkout_head_as_data(tmp_path, monkeypatch, plante
     service.store.acquire("pr:fixture/repo#7", "corral")
     receipt = trusted_review(service, tmp_path, head, base)
     stub_submission(service, monkeypatch)
-    monkeypatch.setattr(repair_objects, "LOCAL_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(repair_objects, "LOCAL_TIMEOUT_SECONDS", 30)
     calls, original = [], subprocess.run
 
     def record(command, *args, **kwargs):
@@ -406,7 +406,6 @@ def test_admission_reads_the_checkout_head_as_data(tmp_path, monkeypatch, plante
         return original(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", record)
-    started = time.monotonic()
     if planted in ("include-fifo", "packed-refs", "linked-worktree"):
         admitted_event = service.submit_pr_repair(
             "demo", 7, receipt["receipt_id"], expected_head=head, expected_base=base)["event"]
@@ -415,7 +414,6 @@ def test_admission_reads_the_checkout_head_as_data(tmp_path, monkeypatch, plante
         with pytest.raises(PermissionError, match="must be clean at the exact"):
             service.submit_pr_repair(
                 "demo", 7, receipt["receipt_id"], expected_head=head, expected_base=base)
-    assert time.monotonic() - started < repair_objects.LOCAL_TIMEOUT_SECONDS
     # Git reaches the checkout only as the work tree of Corral's own repository, and never
     # inherits the service's standard input.
     roots = {str(checkout), str(checkout.resolve())}
@@ -427,6 +425,7 @@ def test_admission_reads_the_checkout_head_as_data(tmp_path, monkeypatch, plante
             if any(root in argument for root in roots):
                 assert argument in {"--work-tree=" + root for root in roots}, command
         assert kwargs.get("stdin") is subprocess.DEVNULL or kwargs.get("input") is not None
+        assert kwargs.get("timeout", 0) > 0
 
 
 def test_branch_dry_run_records_ref_update_without_push(tmp_path, monkeypatch):

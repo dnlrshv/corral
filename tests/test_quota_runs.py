@@ -26,7 +26,7 @@ FIELDS = {
     "started_at", "ended_at", "end_reason", "exit_status", "prompt_bytes", "prompt_sha256", "rules_digest",
     "requested_model", "requested_effort", "observed_model", "usage", "outcomes",
 }
-LABELLED = ("{argv: [fake-alpha, --flag-secret], refusal_patterns: ['usage limit'], early_exit_seconds: 1, "
+LABELLED = ("{argv: [fake-alpha, --flag-secret], refusal_patterns: ['usage limit'], "
             "harness: tool-a, tier: high, requested_model: vendor/model-a, requested_effort: level-2}")
 
 

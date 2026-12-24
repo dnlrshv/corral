@@ -141,7 +141,7 @@ DEFAULT_CHOICES = (("days", STAGE2_SOURCE, STAGE2_STRUCTURED),
                    ("h/m", STAGE1_SOURCE, STAGE1_STRUCTURED))
 
 
-def worker_code(choices=DEFAULT_CHOICES, *, sleep_seconds: float = 0.0, usage=None) -> str:
+def worker_code(choices=DEFAULT_CHOICES, *, usage=None) -> str:
     """Real worker code that reads its objective from the controller-written context.
 
     The command itself is inherited execution authority, so a continuation can only change
@@ -154,9 +154,8 @@ def worker_code(choices=DEFAULT_CHOICES, *, sleep_seconds: float = 0.0, usage=No
     """
     payload = json.dumps([{"marker": marker, "source": source, "structured": structured}
                           for marker, source, structured in choices])
-    lines = ["import json, os, time",
+    lines = ["import json, os",
              "from pathlib import Path",
-             f"time.sleep({sleep_seconds})",
              f"choices = json.loads({payload!r})",
              "context = json.loads(Path(os.environ['CORRAL_CONTEXT_PATH']).read_text())",
              "objective = context.get('objective') or ''",
@@ -175,12 +174,12 @@ def worker_code(choices=DEFAULT_CHOICES, *, sleep_seconds: float = 0.0, usage=No
 
 
 def deterministic_spec(env: dict, *, verifier: str = "verify_stage1.py", choices=DEFAULT_CHOICES,
-                       sleep_seconds: float = 0.0, usage=None, **overrides) -> dict:
+                       worker_prelude: str = "", usage=None, **overrides) -> dict:
     spec = {"repo": "duration-parser", "workspace": str(env["workspace"]),
             "candidate_paths": ["duration.py"], "verifier_paths": [], "external_verifier": True,
             "objective": STAGE1_OBJECTIVE,
             "command": [sys.executable, "-c",
-                        worker_code(choices, sleep_seconds=sleep_seconds, usage=usage)],
+                        worker_prelude + worker_code(choices, usage=usage)],
             "verify": verify_argv(env["roots"], verifier)}
     spec.update(overrides)
     return spec

@@ -110,6 +110,10 @@ def project(tmp_path, monkeypatch):
     repo.mkdir()
     (repo / "corral.yaml").write_text("quota_file: quota.yaml\n")
     monkeypatch.chdir(repo)
+    # The user's own configuration, which `collect` requires.
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/corral").symlink_to(repo)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 
     def write(pools, *, extra=None):
         doc = {

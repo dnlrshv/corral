@@ -13,6 +13,17 @@ committed as shared defaults. Set `CORRAL_OVERLAY_FILE`, or use
 A missing overlay is normal; malformed files and overlays inside the workspace
 are refused.
 
+Put each principle in the layer that owns it:
+
+| What | Where |
+| --- | --- |
+| True for anyone using Corral | Corral itself |
+| True for one product: its risks, what is sensitive, how it is checked | That repository, for example `docs/SECURITY.md` and its rules file |
+| True for you in every repository: how careful to be, when to ask | Your overlay |
+
+An overlay rule can also point to a shared memory or notes tool that your agents can read.
+That keeps one source for all of them and the overlay short.
+
 Each file uses this shape:
 
 ```yaml

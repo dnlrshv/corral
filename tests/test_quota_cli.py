@@ -255,8 +255,8 @@ def test_cli_collect_only_writes_to_explicit_state(project, monkeypatch, capsys,
 
 
 def test_cli_push_requires_configured_aggregator_url(project, capsys):
-    _, db, _, _ = project
-    assert main(["quota", "collect", "--push"]) == 1
+    repo, db, _, _ = project
+    assert main(["quota", "--config", str(repo / "corral.yaml"), "collect", "--push"]) == 1
     assert capsys.readouterr().err == "quota: push_url_not_configured\n"
     assert not db.exists()
 
@@ -359,3 +359,29 @@ def test_expect_reset_replaces_lists_and_clears(project, monkeypatch, capsys):
 def test_reset_commands_validate_inputs(project, capsys, args):
     assert main(["quota", *args]) == 1
     assert capsys.readouterr().err.startswith("quota: ")
+
+
+def test_collect_never_uses_a_repository_configuration(tmp_path, monkeypatch, capsys):
+    ran = tmp_path / "ran"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "corral.yaml").write_text("quota_file: quota.yaml\n")
+    (repo / "quota.yaml").write_text(f"""schema_version: 1
+accounts:
+  a: {{home_contexts: [personal]}}
+pools:
+  alpha:
+    account: a
+    kind: subscription
+    constraints: [a:weekly]
+    collector: {{type: command, name: c, argv: [/usr/bin/touch, {ran}]}}
+""")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "none"))
+    monkeypatch.chdir(repo)
+    state = ["quota", "--state", str(tmp_path / "state")]
+    assert main([*state, "collect"]) == 1
+    assert "no user configuration" in capsys.readouterr().err
+    assert not ran.exists()
+    # The same file runs when the user names it.
+    main([*state, "--config", str(repo / "corral.yaml"), "collect"])
+    assert ran.exists()

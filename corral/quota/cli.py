@@ -121,7 +121,7 @@ def add_quota_parser(sub) -> None:
         parser.set_defaults(handler=_run)
 
 
-def _registry(path: Path | None) -> QuotaConfig:
+def _registry(path: Path | None, *, discover: bool = True) -> QuotaConfig:
     checked = []
     try:
         if path is None:
@@ -129,6 +129,8 @@ def _registry(path: Path | None) -> QuotaConfig:
             checked.append(str(user))
             if user.exists():
                 path = user
+            elif not discover:
+                raise QuotaError("no user configuration")
             else:
                 cwd = Path.cwd()
                 checked.append(f"corral.yaml in {cwd} and its ancestors")
@@ -169,7 +171,8 @@ def _run(args: argparse.Namespace) -> int:
             else:
                 _runs(args, store, utc_now())
             return 0
-        config = _registry(args.config)
+        # collect can run configured commands, so it never uses a repository's configuration (13.6).
+        config = _registry(args.config, discover=command != "collect")
         if command == "collect" and args.push and config.aggregator.url is None:
             raise QuotaError("push_url_not_configured")
         now = utc_now()

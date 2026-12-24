@@ -41,7 +41,7 @@ def _local_state() -> Path:
 
 
 def _options(parser, default, command: str | None = None) -> None:
-    lookup = {"run": "Path to corral.yaml (default: your own configuration only)",
+    lookup = {"own": "Path to corral.yaml (default: your own configuration only)",
               "store": "Accepted but not needed: this command reads only the Store"}.get(
         command, "Path to corral.yaml (default: your own configuration, then the nearest above cwd)")
     parser.add_argument("--config", type=Path, default=default, help=lookup)
@@ -117,11 +117,11 @@ def add_quota_parser(sub) -> None:
     for parser in (collect, record, refusal, bank, expect, snapshot, check, advise, assign,
                    outcome, runs, serve, run_parser):
         _options(parser, argparse.SUPPRESS,
-                 "run" if parser is run_parser else "store" if parser in (outcome, runs) else None)
+                 "own" if parser in (run_parser, collect) else "store" if parser in (outcome, runs) else None)
         parser.set_defaults(handler=_run)
 
 
-def _registry(path: Path | None) -> QuotaConfig:
+def _registry(path: Path | None, *, discover: bool = True) -> QuotaConfig:
     checked = []
     try:
         if path is None:
@@ -129,6 +129,8 @@ def _registry(path: Path | None) -> QuotaConfig:
             checked.append(str(user))
             if user.exists():
                 path = user
+            elif not discover:
+                raise QuotaError("no user configuration")
             else:
                 cwd = Path.cwd()
                 checked.append(f"corral.yaml in {cwd} and its ancestors")
@@ -169,7 +171,8 @@ def _run(args: argparse.Namespace) -> int:
             else:
                 _runs(args, store, utc_now())
             return 0
-        config = _registry(args.config)
+        # collect can run configured commands, so it never uses a repository's configuration (13.6).
+        config = _registry(args.config, discover=command != "collect")
         if command == "collect" and args.push and config.aggregator.url is None:
             raise QuotaError("push_url_not_configured")
         now = utc_now()

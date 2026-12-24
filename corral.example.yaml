@@ -7,7 +7,8 @@
 # seats.example.yaml for the complete adapter schema.
 seats_file: seats.yaml
 
-# Optional quota registry, read only by quota commands. See quota.example.yaml.
+# Optional quota registry, read only by quota commands. See quota.example.yaml. `quota run`
+# and `quota collect` ignore a repository's file: they need ~/.config/corral or --config.
 quota_file: quota.yaml
 
 governance:

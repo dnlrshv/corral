@@ -326,7 +326,7 @@ def configure_push(setup, port):
 
 
 def collect_push(state):
-    return main(["quota", "--state", str(state), "collect", "--push"])
+    return main(["quota", "--state", str(state), "--config", "corral.yaml", "collect", "--push"])
 
 
 def test_collect_push_writes_locally_first_and_posts_one_batch(running, store, setup, tmp_path, monkeypatch):

@@ -68,7 +68,8 @@ Where Corral looks for configuration:
   pass the ownership and mode checks.
 - `runs` and `outcome` use the Store without loading configuration. Every other quota
   command uses `--config PATH` first, then your own `corral.yaml` if it exists, then the
-  nearest `corral.yaml` in the current directory or its ancestors. If the selected
+  nearest `corral.yaml` in the current directory or its ancestors. `collect` skips that
+  last step, because collectors can run configured commands. If the selected
   configuration cannot be loaded, the error lists the locations checked and suggests
   passing `--config PATH`.
 - A relative `quota_file` is resolved beside `corral.yaml`. Relative paths inside the

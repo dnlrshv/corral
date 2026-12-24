@@ -98,7 +98,7 @@ def test_openai_compatible_protocols(
         captured["timeout"] = timeout
         return FakeHTTPResponse(payload)
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("corral.retro.providers.openai_compatible._open", fake_urlopen)
     monkeypatch.setenv("ENDPOINT", "https://provider.invalid/v1")
     monkeypatch.setenv("TOKEN", "secret")
     configured = seat(
@@ -270,7 +270,7 @@ def test_openai_url_suffixing(monkeypatch, base_url: str, protocol: str, expecte
         captured["url"] = request.full_url
         return FakeHTTPResponse(payload)
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("corral.retro.providers.openai_compatible._open", fake_urlopen)
     monkeypatch.setenv("ENDPOINT", base_url)
     monkeypatch.setenv("TOKEN", "secret")
     configured = seat(
@@ -290,7 +290,7 @@ def test_openai_non_200_becomes_error_without_leaking_token(monkeypatch) -> None
     def fake_urlopen(request, timeout):
         raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("corral.retro.providers.openai_compatible._open", fake_urlopen)
     monkeypatch.setenv("ENDPOINT", "https://provider.invalid/v1")
     monkeypatch.setenv("TOKEN", "secret")
     configured = seat(
@@ -305,6 +305,42 @@ def test_openai_non_200_becomes_error_without_leaking_token(monkeypatch) -> None
     assert "secret" not in result.detail
 
 
+def test_openai_never_follows_a_redirect_with_the_token(monkeypatch) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    paths = []
+
+    class Redirecting(BaseHTTPRequestHandler):
+        def do_POST(self):
+            paths.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Redirecting)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("ENDPOINT", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("TOKEN", "secret")
+        configured = seat("openai-compatible-endpoint", auth_env="TOKEN",
+                          options={"base_url_env": "ENDPOINT", "protocol": "responses"})
+        result = OpenAICompatibleSeatRunner().complete(configured, "prompt", timeout=10, max_tokens=9)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == "error"
+    assert paths == ["/v1/responses"]
+
+
 def test_openai_timeout_classified(monkeypatch) -> None:
     import socket
     import urllib.error
@@ -312,7 +348,7 @@ def test_openai_timeout_classified(monkeypatch) -> None:
     def fake_urlopen(request, timeout):
         raise urllib.error.URLError(socket.timeout("timed out"))
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("corral.retro.providers.openai_compatible._open", fake_urlopen)
     monkeypatch.setenv("ENDPOINT", "https://provider.invalid/v1")
     monkeypatch.setenv("TOKEN", "secret")
     configured = seat(
@@ -418,7 +454,7 @@ def test_seat_max_tokens_option_overrides_global(monkeypatch, anthropic_response
         bodies.append(json.loads(request.data))
         return FakeHTTPResponse({"choices": [{"message": {"content": "ok"}}],
                                  "output": [{"content": [{"type": "output_text", "text": "ok"}]}]})
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("corral.retro.providers.openai_compatible._open", fake_urlopen)
     monkeypatch.setenv("ENDPOINT", "https://provider.invalid/v1")
     monkeypatch.setenv("TOKEN", "secret")
     configured = seat(adapter, auth_env="TOKEN", options={"base_url_env": "ENDPOINT", "protocol": protocol, "max_tokens": 8000})

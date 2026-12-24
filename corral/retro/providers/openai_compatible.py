@@ -21,6 +21,16 @@ from corral.retro.providers.base import (
 from corral.retro.seats import Seat
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the bearer token to another address."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_open = urllib.request.build_opener(_NoRedirect).open
+
+
 def _endpoint(seat: Seat) -> str | None:
     env_name = str(seat.options.get("base_url_env", ""))
     return os.environ.get(env_name) or None
@@ -144,7 +154,7 @@ class OpenAICompatibleSeatRunner(SeatRunner):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _open(request, timeout=timeout) as response:
                 decoded = json.loads(response.read().decode("utf-8"))
             if not isinstance(decoded, dict):
                 raise ValueError("response JSON is not an object")

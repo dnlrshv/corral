@@ -29,6 +29,7 @@ Managed execution
 Shared
 
 - [Rules](rules.md): rule file format, merge order and the personal overlay, used by quota runs and executor briefs.
+- [Security model](SECURITY.md): what Corral protects, whom it trusts and what it leaves alone.
 - [Upgrading](upgrading.md): picking up a release as a pinned consumer or on a maintained service.
 - [Releasing](releasing.md): how maintainers tag a release.
 

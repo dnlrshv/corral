@@ -13,6 +13,22 @@ committed as shared defaults. Set `CORRAL_OVERLAY_FILE`, or use
 A missing overlay is normal; malformed files and overlays inside the workspace
 are refused.
 
+Put each principle in the layer that owns it:
+
+| What | Where |
+| --- | --- |
+| True for anyone using Corral | Corral itself |
+| True for one product: its risks, what is sensitive, how it is checked | That repository, for example `docs/SECURITY.md` and its rules file |
+| True for you in every repository: how careful to be, when to ask | Your overlay |
+
+The table says who owns a principle, not which one wins: on the same rule id the overlay
+replaces the repository's record. A worker may also never see a layer. Quota runs send no
+rules unless `run.rules` is set, and read-only jobs leave out repository rules, so put the
+constraints a task depends on in its brief.
+
+An overlay rule can point to a shared memory or notes tool. Keep the essential rule in the
+overlay itself, because some workers cannot reach the tool.
+
 Each file uses this shape:
 
 ```yaml

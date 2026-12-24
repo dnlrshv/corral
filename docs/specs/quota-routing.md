@@ -388,7 +388,8 @@ then the user's `corral.yaml` if it exists, then the nearest `corral.yaml` in th
 current directory or its ancestors. The user path is `$XDG_CONFIG_HOME/corral/corral.yaml`
 when `XDG_CONFIG_HOME` is absolute, and `~/.config/corral/corral.yaml` otherwise. The
 selected file supplies `quota_file`, which defaults to `quota.yaml` and is resolved
-relative to that file. Lookup stops at the selected configuration. If the configuration
+relative to that file. `collect` never takes a `corral.yaml` found in a directory, because
+collectors can run configured commands. Lookup stops at the selected configuration. If the configuration
 or quota file cannot be loaded, the error identifies the locations checked and tells
 the user to pass `--config`, without including file contents. `runs` and `outcome`
 read the Store without loading configuration.

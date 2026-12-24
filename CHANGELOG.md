@@ -7,6 +7,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Added
 
+- [Security model](docs/SECURITY.md) and `AGENTS.md` with the principles for changing Corral. [Rules](docs/rules.md) says which layer a principle belongs in.
 - `corral quota run --model NAME` restricts routing to pools that list the model in `launch.models`. Each pool uses its configured default for ordinary jobs.
 - Mapping entries `{pattern, constraint}` in `launch.refusal_patterns`: when an early refusal matches, the pool-local cooldown lasts until that constraint's `resets_at` from the newest stored reading that has one (including stale readings), bounded to the window length and never shorter than `cooldown_minutes`.
 - Menu-bar quota app core support in `corral.quota`: `GET /v1/quota/display` and `display:` (`order`, `labels`) config in `quota.yaml`, `corral.quota.display` row formatting with `pool`/`diagnostic`/`exhausts_at` (with `examples/quota-display/relay.py` refactored to proxy `/v1/quota/display`), `corral quota check --json` credential status and CLI `login` metadata, `corral quota collect --force` to bypass `POLL_STATE` cooldowns, and `keychain_service` credential support for `metered-balance` and `command` collectors.
@@ -39,11 +40,13 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Fixed
 
+- The OpenAI-compatible seat adapter no longer follows redirects, which would have sent its bearer token to the new address.
 - Preflight reads the model's text blocks by type, so responses that begin with thinking blocks no longer fail.
 - The prompt and validator agree on the `surfaces_in_scope` cap (8); both read it from one constant. Over-cap lists are truncated to their cap instead of failing the brief.
 
 ### Changed
 
+- `corral quota collect` uses only your own configuration or `--config PATH`, never a `corral.yaml` found in the current directory or its ancestors, because a command collector there could run anything.
 - Quota commands that load configuration now use `--config` first, then the user's configuration, then repository discovery. Lookup errors list the locations checked and suggest `--config`. `corral quota run` still uses only the explicit or user configuration.
 - Quota configuration ignores `profile_pools` and emits one stderr warning per load. A later release will refuse the key.
 - A refused or truncated preflight response falls back to the deterministic brief without a second call, with `fallback_reason` `llm_refused` or `llm_truncated`.
@@ -65,6 +68,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Consumer action
 
+- If you ran `corral quota collect` from a directory with its own `corral.yaml`, pass `--config PATH` or move the file to `~/.config/corral/`.
 - None. Quota collection, advice, aggregation, pooled mode and `run` are opt-in and do not change routing on their own.
 - Repositories that set `preflight.max_tokens` explicitly to a small value should raise it before moving to a thinking model. Telemetry consumers that enumerate `fallback_reason` values should accept `llm_refused` and `llm_truncated`.
 - Upgrade the `anthropic` package in environments that install `corral[preflight]`. A `preflight.model` override must name a model that supports structured outputs. Code that imported the internal preflight retry module or YAML parser must switch to `corral.preflight.contract`.

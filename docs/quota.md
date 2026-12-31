@@ -617,7 +617,7 @@ A record holds only these fields:
   `tier`. `--since` takes `14d`, `12h`, `90m` or an ISO timestamp. Each group shows the
   number of runs, end reasons, outcomes, separate shares for unknown usage and unknown
   outcome, and usage sums with the number of runs behind each.
-- The newest 5,000 records are kept. Records never affect which pool is picked.
+- Records are kept for 60 days, however many there are. Records never affect which pool is picked.
 
 The requirements behind these rules are REC-01 to REC-06 in
 [spec section 13.8](specs/quota-routing.md#138-run-records-and-outcomes).

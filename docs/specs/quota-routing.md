@@ -705,8 +705,8 @@ commands are in the [guide](../quota.md#6-records-and-outcomes).
 - **REC-04 Summary.** `corral quota runs` groups records, filters them by time and task key,
   reports the share with unknown usage and unknown outcome, and names the number of runs
   behind every usage sum. No records is an empty summary, not an error.
-- **REC-05 Retention.** The newest 5,000 records are kept. Reservations are stored separately,
-  so pruning records never changes routing, and records never influence a pick.
+- **REC-05 Retention.** Records are kept for 60 days, whatever their number. Reservations and
+  `assign` records are stored separately and also kept for 60 days. Run records never influence a pick.
 - **REC-06 Store failure.** If the final write fails, `run` prints a fixed warning and returns
   the same status as without the failure.
 

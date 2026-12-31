@@ -14,8 +14,8 @@ import pytest
 from corral.cli import main as corral_main
 from corral.execution.store import Store
 from corral.quota.engine import EngineParams
-from corral.quota.schema import iso
-from corral.quota.store import MAX_RUNS, RUN, QuotaStore
+from corral.quota.schema import QuotaError, iso
+from corral.quota.store import ASSIGNMENT, KEEP_RECORDS, RUN, QuotaStore
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_quota_engine import NOW  # noqa: E402
@@ -166,12 +166,16 @@ def test_empty_store_gives_an_empty_summary(env, capsys):  # noqa: F811
     assert capsys.readouterr().out == "No recorded runs.\n"
 
 
-def test_retention_keeps_the_newest_rows_and_routing_does_not_change(tmp_path):
-    """REC-05: old run rows go, assignments stay, and run rows never influence the picks."""
+def test_retention_keeps_sixty_days_and_run_rows_do_not_change_routing(tmp_path):
+    """REC-05: run and assignment rows go by age, never by count, and run rows never influence the picks."""
     recorded, plain = (QuotaStore(Store(tmp_path / name)) for name in ("recorded.sqlite", "plain.sqlite"))
+    old, kept = (iso(NOW - KEEP_RECORDS + timedelta(minutes=m)) for m in (-1, 1))
+    assignment = json.dumps({"pool": "elsewhere", "size": 1, "at": kept})
     with recorded.store.transaction() as db:
-        db.executemany("INSERT INTO records VALUES(?,?,?)",
-                       [(RUN, f"2000-01-01T00:00:00Z!{i:05d}!1", "{}") for i in range(MAX_RUNS)])
+        db.executemany("INSERT INTO records VALUES(?,?,?)", [
+            *((RUN, f"{kept}!{i:05d}!1", "{}") for i in range(6000)),
+            (RUN, f"{old}!gone!1", "{}"), (ASSIGNMENT, f"{old}!gone!1", assignment),
+            (ASSIGNMENT, f"{kept}!stays!1", assignment)])
 
     def picks(quota_store, run):
         return [quota_store.reserve({"a": 0.6, "b": 0.4}, job_id=f"j{i}", attempt=1, size=1, role=None, context=None,
@@ -179,8 +183,19 @@ def test_retention_keeps_the_newest_rows_and_routing_does_not_change(tmp_path):
 
     assert picks(recorded, lambda pool: {"pool": pool}) == picks(plain, None)
     keys = list(recorded.store.records(RUN))
-    assert len(keys) == MAX_RUNS and keys[0].split("!")[1] == "00010" and "!j9!" in keys[-1]
-    assert len(recorded.assignments()) == 10
+    assert len(keys) == 6010 and keys[0].split("!")[1] == "00000" and "!j9!" in keys[-1]
+    assert [key.split("!")[1] for key in recorded.store.records(ASSIGNMENT)] == ["stays", *(f"j{i}" for i in range(10))]
+
+
+def test_finishing_an_attempt_touches_only_that_attempt(tmp_path):
+    """A job ID that ends like another one, or another attempt number, is a different record."""
+    quota_store = QuotaStore(Store(tmp_path / "state.sqlite"))
+    for job in ("job", "x-job", "job-1"):
+        seed(quota_store, job)
+    quota_store.append_outcome("job", 1, "accepted", NOW)
+    assert {row["job_id"]: len(row["outcomes"]) for row in quota_store.runs()} == {"job": 1, "x-job": 0, "job-1": 0}
+    with pytest.raises(QuotaError):
+        quota_store.append_outcome("job", 11, "accepted", NOW)
 
 
 @pytest.mark.parametrize("mode, code", [("ok", 0), ("fail", 5), ("refuse", 77)])

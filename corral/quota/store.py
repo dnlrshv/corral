@@ -26,7 +26,7 @@ BANK = "quota.bank.v1"
 EXPECTED_RESET = "quota.expected-reset.v1"
 RUN = "quota.run.v1"
 MAX_ASSIGNMENTS = 5000
-MAX_RUNS = 5000
+KEEP_RECORDS = timedelta(days=60)      # run and assignment records
 OUTCOMES = ("accepted", "rejected", "partial")
 _POOL_RANGE = "kind=? AND key>? AND key<?"
 
@@ -211,9 +211,8 @@ class QuotaStore:
                 if run is not None:
                     db.execute("INSERT INTO records VALUES(?,?,?)",
                                (RUN, f"{iso(at)}!{job_id}!{attempt}", canonical(run(pool))))
-                    db.execute("""DELETE FROM records WHERE kind=? AND key NOT IN (
-                                    SELECT key FROM records WHERE kind=? ORDER BY key DESC LIMIT ?)""",
-                               (RUN, RUN, MAX_RUNS))
+                db.execute("DELETE FROM records WHERE kind IN (?,?) AND key<?",
+                           (RUN, ASSIGNMENT, iso(at - KEEP_RECORDS)))
         return pool
 
     def set_reservation_status(self, job_id: str, attempt: int, status: str,
@@ -230,10 +229,11 @@ class QuotaStore:
     @staticmethod
     def _update_attempt(db, kind: str, job_id: str, attempt: int, changes: dict) -> list[dict]:
         updated = []
+        suffix = f"!{job_id}!{attempt}"       # keys are "<time>!<job>!<attempt>", so no JSON is read here
         for key, raw in db.execute(
-                """SELECT key, value FROM records WHERE kind=?
-                   AND json_extract(value,'$.job_id')=? AND json_extract(value,'$.attempt')=?""",
-                (kind, job_id, attempt)).fetchall():
+                """SELECT key, value FROM records WHERE kind=? AND key IN (
+                     SELECT key FROM records WHERE kind=? AND substr(key, ?)=?)""",
+                (kind, kind, -len(suffix), suffix)).fetchall():
             row = json.loads(raw) | changes
             db.execute("UPDATE records SET value=? WHERE kind=? AND key=?", (canonical(row), kind, key))
             updated.append(row)

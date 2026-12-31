@@ -46,6 +46,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Changed
 
+- Run records are kept for 60 days instead of the newest 5,000. Routing reservations and `corral quota assign` records, which were never deleted, are now removed after 60 days too. Finishing a job reads its record faster when there are many.
 - `corral quota collect` uses only your own configuration or `--config PATH`, never a `corral.yaml` found in the current directory or its ancestors, because a command collector there could run anything.
 - Quota commands that load configuration now use `--config` first, then the user's configuration, then repository discovery. Lookup errors list the locations checked and suggest `--config`. `corral quota run` still uses only the explicit or user configuration.
 - Quota configuration ignores `profile_pools` and emits one stderr warning per load. A later release will refuse the key.

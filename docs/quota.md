@@ -149,7 +149,7 @@ pools:
     launch:
       argv: [claude, -p]
       env: {CLAUDE_CONFIG_DIR: ~/.claude-personal}
-      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR]
+      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY]
   claude-work:
     account: claude-work
     kind: subscription
@@ -158,7 +158,7 @@ pools:
     launch:
       argv: [claude, -p]
       env: {CLAUDE_CONFIG_DIR: ~/.claude-work}
-      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR]
+      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY]
     repositories: {allow: ["example-org/*"]}
   codex:
     account: codex
@@ -179,11 +179,11 @@ the SHA-256 of its absolute path in Unicode NFC form. Keep the launch directorie
 The default login (`~/.claude`) must not set `CLAUDE_CONFIG_DIR`, because setting it selects
 another Keychain entry. Its pool has `CLAUDE_CONFIG_DIR` in `strip_env` instead, so that a job
 started from another login's session still uses the default one. Every Claude pool also removes
-`ANTHROPIC_AUTH_TOKEN` and `CLAUDE_SECURESTORAGE_CONFIG_DIR`, which would select another login.
+the variables in `strip_env` above, which would select another login or provider.
 [Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management)
 
 `init` maps the windows of Codex's own limit (`codex/5h` and `codex/weekly`), because Codex can
-report further limits. A Codex signed in with an API key has no subscription quota, so `init`
+report further limits. A Codex signed in without a ChatGPT plan has no subscription quota, so `init`
 reports it and adds no pool.
 
 For Antigravity, `init` maps the Gemini group's windows (`gemini-5h` and `gemini-weekly`),

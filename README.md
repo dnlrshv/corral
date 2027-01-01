@@ -112,7 +112,7 @@ uv tool install "corral-ai[all]"             # everything
 With your coding agents installed and signed in:
 
 ```bash
-corral quota init       # finds your Claude Code, Codex and Antigravity logins
+corral quota init       # finds Claude Code, Codex and Antigravity on this machine
 corral quota collect    # reads their limits, without model calls
 corral quota advise
 corral quota run --dry-run -- "Review the last commit"   # in a git checkout with an origin remote

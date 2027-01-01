@@ -217,8 +217,9 @@ def test_codex_status_never_runs_a_binary_from_the_checkout(machine, monkeypatch
     assert env["PATH"] == str(machine.bin.resolve())
 
 
-@pytest.mark.parametrize("status", ["API key configured - {}\n", "Logged in using an API key - {}\n"])
-def test_codex_api_key_is_no_subscription(machine, capsys, status):
+@pytest.mark.parametrize("status", ["API key configured - {}\n", "Logged in using an API key - {}\n",
+                                    "Logged in using Amazon Bedrock AWS access keys\n"])
+def test_codex_without_a_chatgpt_plan_is_no_subscription(machine, capsys, status):
     """INIT-01, INIT-05: reported as unusable, without the status text."""
     machine.install("codex", "agy")
     (machine.home / ".codex").mkdir()
@@ -226,8 +227,33 @@ def test_codex_api_key_is_no_subscription(machine, capsys, status):
     assert main(["quota", "init"]) == 0
     assert list(machine.quota().pools) == ["antigravity"]
     captured = capsys.readouterr()
-    assert "Codex: signed in with an API key, which has no subscription quota" in captured.out
+    assert "Codex: signed in without a ChatGPT plan, so it has no subscription quota" in captured.out
     assert SECRET not in captured.out + captured.err
+
+
+def test_agents_that_run_would_refuse_get_no_pool(machine, monkeypatch, capsys):
+    """INIT-01: a command found only through a relative PATH entry is not set up."""
+    machine.claude(".claude")
+    machine.install("claude", "agy")
+    monkeypatch.chdir(machine.bin.parent)
+    monkeypatch.setenv("PATH", "bin")
+    assert main(["quota", "init"]) == 1
+    assert capsys.readouterr().err.count("not in a location that `corral quota run` trusts") == 2
+    assert not machine.config.exists()
+
+
+def test_failed_write_leaves_no_partial_file(machine, monkeypatch):
+    """INIT-03: the next attempt can start again."""
+    machine.install("agy")
+    real_fdopen = os.fdopen
+
+    def full_disk(fd, *args, **kwargs):
+        real_fdopen(fd, "w").close()
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(quota_init.os, "fdopen", full_disk)
+    assert main(["quota", "init"]) != 0
+    assert not list(machine.config.iterdir())
 
 
 def test_codex_status_text_is_read_from_stderr(tmp_path):
@@ -258,7 +284,8 @@ def test_claude_launches_use_the_measured_login(machine, tmp_path, monkeypatch):
     machine.claude(".claude")
     machine.claude(".claude-work")
     assert main(["quota", "init"]) == 0
-    names = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR")
+    names = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR",
+             "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
     for name in names:
         monkeypatch.setenv(name, "inherited")
     selected = {pool: {name: env[name] for name in names if name in env}

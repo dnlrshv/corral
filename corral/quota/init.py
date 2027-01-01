@@ -25,9 +25,11 @@ from corral.quota.schema import QuotaError, safe_alias
 GUIDE = "https://github.com/dnlrshv/corral/blob/main/docs/quota.md"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 _CHECK_TIMEOUT_S = 10.0
-# Each of these, if inherited, makes Claude Code use another login than the one measured.
+# Each of these, if inherited, makes Claude Code use another login or provider than the one
+# measured.
 # `run` already removes ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN.
-_CLAUDE_STRIP = "ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR"
+_CLAUDE_STRIP = ("ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK, "
+                 "CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY")
 _PLAIN_PATH = re.compile(r"~?/[A-Za-z0-9_./-]+")
 _HEADER = f"""\
 # Written by `corral quota init`. All settings: {GUIDE}
@@ -77,7 +79,7 @@ def _keychain_has(service: str) -> bool:
                         environment(), _CHECK_TIMEOUT_S) == 0
 
 
-def _claude() -> list[Login]:
+def _claude(_binary: str, _trusted: list[str]) -> list[Login]:
     home, mac = Path.home(), sys.platform == "darwin"
     default = home / ".claude"
     # Claude Code keeps .claude.json inside a custom directory; a backup or a tool's folder has none.
@@ -107,19 +109,10 @@ def _claude() -> list[Login]:
     return found
 
 
-def _codex() -> list[Login] | str:
+def _codex(binary: str, trusted: list[str]) -> list[Login] | str:
     path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
     if not path.is_dir():
         return []
-    try:
-        worktree = current_worktree(Path.cwd())[0]
-    except RunError:
-        worktree = Path(os.devnull)  # Not in a checkout: nothing lies inside this path.
-    trusted = trusted_path_entries(os.environ.get("PATH", ""), worktree)
-    try:
-        binary = resolve_executable("codex", trusted, worktree)
-    except RunError:
-        return "installed, but not in a location that `corral quota run` trusts"
     try:
         # Codex reports its login on stderr. The text can hold part of an API key: never print it.
         status = local_output([binary, "login", "status"],
@@ -127,8 +120,8 @@ def _codex() -> list[Login] | str:
                               _CHECK_TIMEOUT_S, stderr=subprocess.STDOUT)
     except CollectorError:
         return []
-    if b"api key" in status.lower():
-        return "signed in with an API key, which has no subscription quota to route by (sign in with `codex login`)"
+    if b"chatgpt" not in status.lower():
+        return "signed in without a ChatGPT plan, so it has no subscription quota to route by (sign in with `codex login`)"
     pool = _pool_name(path, "codex", set())
     # Codex can report further buckets with windows of the same length, so the windows are named.
     return [Login(pool, f"{{type: codex-app-server, config_dir: {_path(path)}, "
@@ -136,7 +129,7 @@ def _codex() -> list[Login] | str:
                   f'{{argv: [codex, exec, "-"], env: {{CODEX_HOME: {_path(path)}}}}}')]
 
 
-def _antigravity() -> list[Login]:
+def _antigravity(_binary: str, _trusted: list[str]) -> list[Login]:
     # agy reports a second group of limits for third-party models, so the windows are named. It
     # takes the prompt only as an argument, and has no local command that reports its login.
     return [Login("antigravity",
@@ -185,16 +178,30 @@ def _write_new(path: Path, text: str) -> None:
         # O_EXCL: never replace a file, also not one that appeared since the check.
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
             handle.write(text)
+    except FileExistsError:
+        raise QuotaError(f"could not write {path}") from None
     except OSError:
+        path.unlink(missing_ok=True)  # Half a file would block the next attempt.
         raise QuotaError(f"could not write {path}") from None
 
 
 def init(*, dry_run: bool) -> int:
     found, report = [], []
+    try:
+        worktree = current_worktree(Path.cwd())[0]
+    except RunError:
+        worktree = Path(os.devnull)  # Not in a checkout: nothing lies inside this path.
+    trusted = trusted_path_entries(os.environ.get("PATH", ""), worktree)
     for label, binary, detect, sign_in in _AGENTS:
         if not binary_ready(binary):
             report.append(f"{label}: not found (`{binary}` is not on PATH)")
-        elif isinstance(logins := detect(), str):
+            continue
+        try:
+            executable = resolve_executable(binary, trusted, worktree)
+        except RunError:
+            report.append(f"{label}: installed, but not in a location that `corral quota run` trusts")
+            continue
+        if isinstance(logins := detect(executable, trusted), str):
             report.append(f"{label}: {logins}")
         elif logins:
             found += logins

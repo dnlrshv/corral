@@ -403,17 +403,19 @@ reference.
   directory that holds `.claude.json` and has its own login), Codex (`CODEX_HOME`, else
   `~/.codex`) and Antigravity (`agy`). An agent counts only if its command is on `PATH`.
   Checks are local: no model call, no provider request, no login started. `agy` has no local
-  login check, so the report says that its sign-in was not checked. The Codex login check runs
-  only an executable that `run` would trust (section 13.2), with a `PATH` of trusted entries.
-  A Codex API-key login is reported as unusable for subscription routing and gets no pool.
+  login check, so the report says that its sign-in was not checked. The command must be
+  one that `run` would trust (section 13.2); the Codex login check uses a `PATH` of trusted
+  entries. A Codex login other than a ChatGPT plan (API key, cloud provider) is reported as
+  unusable for subscription routing and gets no pool.
 - **INIT-02 Claude logins.** On macOS a login is a Keychain entry: `Claude Code-credentials`
   for the default, with `-` and the first 8 hex digits of the SHA-256 of the absolute
   directory path, in Unicode NFC form, for a custom directory. `init` tests that the entry
   exists and never reads the secret. Elsewhere a login is the directory's
   `.credentials.json`, unless that links out of the directory, which the collector refuses. Directories that are the same login by
   symlink count once. The default login's launch never sets `CLAUDE_CONFIG_DIR` and removes an
-  inherited one. Every Claude launch removes `ANTHROPIC_AUTH_TOKEN` and
-  `CLAUDE_SECURESTORAGE_CONFIG_DIR`, which would select another login.
+  inherited one. Every Claude launch removes `ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` and `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` and `_FOUNDRY`,
+  which would select another login or provider.
 - **INIT-03 Files.** It writes the user's `corral.yaml` (section 9) if missing and the quota
   file beside it, or where an existing `corral.yaml` points, both with mode `0600`. It never
   changes an existing file. If `corral.yaml` lacks `quota_file`, it prints the line to add. If

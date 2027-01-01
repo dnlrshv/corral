@@ -21,8 +21,14 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          version="$(python -c 'import corral; print(corral.__version__)')"
-          test "$TAG" = "v$version" || { echo "tag $TAG, version $version" >&2; exit 1; }
+          python - <<'PY'
+          import os, tomllib
+          import corral
+          with open("pyproject.toml", "rb") as handle:
+              versions = {"v" + tomllib.load(handle)["project"]["version"], "v" + corral.__version__}
+          if versions != {os.environ["TAG"]}:
+              raise SystemExit(f"tag {os.environ['TAG']}, package {sorted(versions)}")
+          PY
       - name: Make README links absolute, because PyPI does not resolve relative ones
         env:
           TAG: ${{ github.event.release.tag_name }}

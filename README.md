@@ -194,7 +194,7 @@ hook examples on a small package.
 
 ## Status
 
-Version 0.3.0; configuration and registry schemas may still change. Release notes and
+Version 0.3.1; configuration and registry schemas may still change. Release notes and
 consumer actions are in the [CHANGELOG](CHANGELOG.md), and pinned consumers follow the
 [upgrade guide](docs/upgrading.md). CI runs the tests on Ubuntu and macOS with Python 3.10,
 3.12 and 3.14. Corral records token counts where a tool reports them (quota run records,

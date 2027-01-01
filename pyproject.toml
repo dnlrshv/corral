@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "corral-ai"
-version = "0.3.0"
+version = "0.3.1"
 description = "Use all your AI coding subscriptions without wasting quota: picks the right account for each agent task. Optional code map, task briefs and instruction upkeep. Works across providers."
 readme = "README.md"
 license = "Apache-2.0"

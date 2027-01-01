@@ -27,6 +27,7 @@ downloaded or sent is blocked by Gatekeeper until you allow it.
 | Path to corral | Empty: `corral` on your login shell's `PATH`. |
 | Path to quota.yaml | Empty: Corral's default. `corral.yaml` beside it works too; other file names do not. |
 | Keep Claude logins fresh | On: renews an idle Claude login after it has expired. Turn it off if something else renews your logins. |
+| Show only the icon in the menu bar | Off: the most urgent pool is shown next to the icon, such as "Codex 91%". On: just the icon. |
 | Open at login | Registers the app as a login item. |
 
 ## Logins

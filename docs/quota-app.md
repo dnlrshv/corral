@@ -93,6 +93,8 @@ Non-goals for v1:
   - With no such pool, show the neutral icon. Show `full` in red when pool rows
     exist and all are unusable (APP-14).
   - A metered pool shows its balance (`big`) instead of a percentage.
+  - With "Show only the icon in the menu bar" on (off by default), only the icon is
+    shown, without text or colour. It is still crossed out when quota is not available.
 - **APP-2.** The popover shows one box per pool, in the order the display
   route returns, with the same fields and colours.
 - **APP-3.** The app fetches the display route every 30 s, and once more each
@@ -334,6 +336,7 @@ aggregator (`collect --push`). The app manages its credentials over SSH.
   - the path to `corral` and to `quota.yaml` (defaults: `corral` on `PATH`
     of a login shell, and corral's default config path);
   - "Keep Claude logins fresh" (APP-23);
+  - "Show only the icon in the menu bar" (APP-1);
   - launch at login, through `SMAppService`.
 - **APP-41.** The app never starts, stops or edits the aggregator or
   collector LaunchAgents.

@@ -24,7 +24,7 @@ struct CorralMenuBarApp: App {
         MenuBarExtra {
             PopoverWindow(model: model, windows: windows)
         } label: {
-            MenuBarLabel(title: MenuTitle(poll: model.poll))
+            MenuBarLabel(title: MenuTitle(poll: model.poll), iconOnly: model.settings.showsIconOnly)
         }
         .menuBarExtraStyle(.window)
     }

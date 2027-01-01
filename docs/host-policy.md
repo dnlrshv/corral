@@ -43,7 +43,7 @@ A controller host may declare:
 host's `nice` executable. On macOS, low priority I/O wraps them with
 `taskpolicy -b`; on Linux it uses `ionice -c3`. This applies to the detached
 launcher, seat, and verifier (including reconciliation verification). The
-wrapper stays outside the Seatbelt command. `corral-service validate` refuses a
+wrapper stays outside the Seatbelt command. `corral-service --config <service-config> validate` refuses a
 requested priority tool that is absent on the validating host. Run validation
 on the execution host before use.
 

@@ -72,8 +72,9 @@ Where Corral looks for configuration:
   last step, because collectors can run configured commands. If the selected
   configuration cannot be loaded, the error lists the locations checked and suggests
   passing `--config PATH`.
-- A relative `quota_file` is resolved beside `corral.yaml`. Relative paths inside the
-  quota file are resolved beside the quota file.
+- A relative `quota_file` resolves beside `corral.yaml`. Collector paths resolve beside
+  the quota file. Corral passes command arguments through and runs launch commands
+  in the worktree.
 
 Remove `profile_pools` from existing pool definitions. Corral ignores the value and
 warns once on stderr when it loads the quota file. A later release will refuse the key.
@@ -82,10 +83,9 @@ Readings, advice, reservations and run records live in `controller.sqlite` in th
 directory: `--state DIR`, or `$XDG_STATE_HOME/corral`, or `~/.local/state/corral`. Use
 separate state directories for separate setups that reuse the same aliases.
 
-Check the setup. `check` validates the file and checks only local readiness, such as
-whether an executable, environment variable or configured credential exists. It runs no
-quota commands and makes no provider requests, so a ready probe does not prove that the
-provider accepts the login.
+`check` validates the file and checks local readiness without collecting quota.
+When their readiness probes pass, `check --json` also runs local login-status commands
+for Codex and Bailian.
 
 ```bash
 corral quota check --config ~/.config/corral/corral.yaml
@@ -97,6 +97,53 @@ credential state, non-secret metadata (such as Claude OAuth `expires_at`, `renew
 and `account_hint`), the last poll diagnostic from the local Store, and the CLI `login`
 command where one applies.
 
+### A real setup
+
+Use this as `quota.yaml` with your Codex login. Sign in to each Claude account in
+its own directory, then set the repository mapping and allow-list for your work.
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude-personal claude auth login
+CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+```
+
+```yaml
+schema_version: 1
+default_context: personal
+contexts:
+  repositories: {example-org/work-repo: work}
+accounts:
+  claude-personal: {home_contexts: [personal]}
+  claude-work: {home_contexts: [work]}
+  codex: {home_contexts: [personal]}
+pools:
+  claude-personal:
+    account: claude-personal
+    kind: subscription
+    constraints: [claude-personal:5h, claude-personal:weekly]
+    collector: {type: claude-oauth-usage, config_dir: ~/.claude-personal}
+    launch: {argv: [claude, -p], env: {CLAUDE_CONFIG_DIR: ~/.claude-personal}}
+  claude-work:
+    account: claude-work
+    kind: subscription
+    constraints: [claude-work:5h, claude-work:weekly]
+    collector: {type: claude-oauth-usage, config_dir: ~/.claude-work}
+    launch: {argv: [claude, -p], env: {CLAUDE_CONFIG_DIR: ~/.claude-work}}
+    repositories: {allow: ["example-org/*"]}
+  codex:
+    account: codex
+    kind: subscription
+    constraints: [codex:5h, codex:weekly]
+    collector: {type: codex-app-server, config_dir: ~/.codex}
+    launch: {argv: [codex, exec, "-"], env: {CODEX_HOME: ~/.codex}}
+```
+
+On macOS, Claude Code normally stores logins in Keychain. In each Claude collector,
+replace `config_dir` with `keychain_service` set to that login's entry. Look for
+`Claude Code-credentials` in Keychain Access. Each custom directory has its own
+suffixed entry. Keep the launch directories as shown.
+[Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management)
+
 The examples below leave out `--config` for brevity.
 
 ## 2. Collect readings
@@ -104,8 +151,8 @@ The examples below leave out `--config` for brevity.
 ```bash
 corral quota collect                          # every collector
 corral quota collect --only pool-a --force    # one collector, ignore its poll cooldown
-corral quota record pool-a acct-a:weekly 41 --resets-at 2026-12-21T08:00:00Z
-corral quota refusal pool-a --constraint acct-a:weekly --until 2026-12-21T08:00:00Z
+corral quota record pool-a acct-a:weekly 41 --resets-at 2027-07-12T08:00:00Z
+corral quota refusal pool-a --constraint acct-a:weekly --until 2027-07-12T08:00:00Z
 corral quota snapshot                         # add --json for derived burn and pace
 ```
 
@@ -124,7 +171,7 @@ constraint and expiry. A 100% reading or a generic HTTP 429 is not a refusal.
 | Type | Reads | Settings |
 | --- | --- | --- |
 | `claude-oauth-usage` | Claude subscription usage, with the locally stored OAuth token. | Exactly one of `config_dir` (reads its `.credentials.json`) or `keychain_service` (a named macOS Keychain entry); no environment fallback. Windows `5h` and `weekly` (also `five_hour`, `seven_day`); model-scoped weekly windows such as `weekly-fable` or `weekly_scoped:fable`. Optional `poll_minutes` (5 to 240, default 5): the minimum time between reads. Raise it for a login whose usage checks get rate limited; a change takes effect after the next read. Use the same value on every collector that reads the same login. |
-| `codex-app-server` | `codex app-server` rate limits, all buckets. Falls back to the newest local session-log reading (`cached`). | `config_dir` (required), optional `binary` (default `codex`) and `sessions_dir` (default `sessions/` in the config directory). Windows `bucket/primary`, `bucket/secondary`, or `bucket/5h` and `bucket/weekly` when the duration is known (`bucket` is Codex's local limit-bucket key). |
+| `codex-app-server` | `codex app-server` rate limits, all buckets. Falls back to the newest local session-log reading (`cached`). | `config_dir` (required, usually `~/.codex`), optional `binary` (default `codex`) and `sessions_dir` (default `sessions/` in the config directory). Windows `bucket/primary`, `bucket/secondary`, or `bucket/5h` and `bucket/weekly` when the duration is known (`bucket` is Codex's local limit-bucket key). |
 | `antigravity-agy` | `agy -p /quota --output-format json`. | `home` (required): the directory the CLI uses for its login. Optional `binary` (default `agy`). Select by bucket ID or `group-slug/window`. Disabled buckets give no reading. |
 | `alibaba-token-plan` | `bl usage token-plan --output json` (the official Bailian CLI, which renews its own OAuth session). | `binary` and `home` (both required). Windows such as `5h`, `weekly` or `monthly`, or a response stem such as `per5Hour`. |
 | `metered-balance` | A provider balance API, at most once per hour per source unless `--force` is passed (failed attempts count). | `adapter` (`deepseek` or `moonshot`) and exactly one of `auth_env` (name of the credential variable) or `keychain_service`. Use only on a `metered` pool. |
@@ -139,11 +186,11 @@ Store. Metered balances include month-to-date spend only when the provider repor
 The snapshot format is in [spec section 5](specs/quota-routing.md#5-snapshot-format-schema-v1).
 
 By default a provider window matches a constraint by the part of its ID after the last
-colon, such as `weekly`. For several model buckets or unusual names, map provider
-selectors to constraint IDs with `windows`, for example
-`windows: {group-a/primary: 'acct-a:5h'}`. When `windows` is set, only mapped
-constraints are stored. A pool with ambiguous matches reports `parse_error` instead of
-combining buckets. Provider bucket IDs and labels are never stored.
+colon. For example, Codex 5-hour and weekly windows match `:5h` and `:weekly`.
+Ambiguous matches report `parse_error`. To choose a bucket or handle unusual names,
+map selectors to constraint IDs, for example `windows: {group-a/primary: 'acct-a:5h'}`.
+With `windows` set, Corral stores only mapped constraints. Provider bucket IDs and
+labels are never stored.
 
 The top-level `constraints` mapping can give a window length per ID, for example
 `constraints: {'acct-a:custom': {window_minutes: 60}}`. Unknown lengths stay null.
@@ -200,6 +247,8 @@ damping state unless `--no-record` or `--pin` is passed). How the ranking works:
 - An account whose `home_contexts` do not include the request's context is borrowed:
   it gets only the share its home work is not on pace to use. If no home pool is
   available it is used anyway, with a `borrowed_without_surplus` warning.
+  Separated mode is a routing preference. For repository access control, set
+  `repositories.allow` or `repositories.deny` on the pool.
 - Metered pools take only the share subscriptions cannot sustain (or keep a sustainable
   existing metered share while subscriptions are on pace).
 - Only provider-confirmed exhaustion (`corral quota refusal`, or a reading with
@@ -295,8 +344,8 @@ Give each pool you want to delegate to a `launch` block, in your own configurati
 | Key | Meaning |
 | --- | --- |
 | `argv` | The command, run directly without a shell. `argv[0]` must be an absolute path or a bare name found on a trusted `PATH` entry. |
-| `env` | Variables to set (`~` is expanded), for example the config directory of a second login. |
-| `refusal_patterns` | Regular expressions (case-insensitive) that mark a quick failure as a quota refusal. Each entry is a string, or `{pattern, constraint}` naming one of the pool's resetting constraints so the cooldown lasts until that window's stored reset time. |
+| `env` | Variables to set (`~` is expanded). Use `CLAUDE_CONFIG_DIR` for `argv: [claude, -p]` and `CODEX_HOME` for `argv: [codex, exec, "-"]`. Use the directory for the same login as the collector. |
+| `refusal_patterns` | Regular expressions (case-insensitive) that mark a quick failure as a quota refusal. Each entry is a string, or `{pattern, constraint}` naming a constraint declared by the pool with a known window length so the cooldown lasts until that window's stored reset time. |
 | `early_exit_seconds`, `cooldown_minutes` | What counts as a quick failure (default 30 s), and how long a refused pool rests at least (default 15 min). |
 | `prompt_in_argv` | Allow a `{prompt}` argument (default false; process lists show arguments). |
 | `pass_env`, `strip_env` | Credential variables to keep, or extra ones to remove. |
@@ -559,8 +608,8 @@ other shares adjust around it. An instruction like this is enough:
 run: {rules: personal}   # off (default), personal, or all
 ```
 
-- `personal` adds your personal overlay (`CORRAL_OVERLAY_FILE`, or
-  `~/.config/corral/overlay.yaml`). The file format is in [rules](rules.md).
+- `personal` adds your personal overlay (`CORRAL_OVERLAY_FILE`, otherwise
+  `$XDG_CONFIG_HOME/corral/overlay.yaml`, defaulting to `~/.config/corral/overlay.yaml`). The file format is in [rules](rules.md).
 - `all` also adds the file named by the repository's `executor_brief.rules_file`.
   Repository configuration supplies only rule text, never launch settings. A
   `--read-only` job treats `all` as `personal`.
@@ -617,7 +666,7 @@ A record holds only these fields:
   `tier`. `--since` takes `14d`, `12h`, `90m` or an ISO timestamp. Each group shows the
   number of runs, end reasons, outcomes, separate shares for unknown usage and unknown
   outcome, and usage sums with the number of runs behind each.
-- Records are kept for 60 days, however many there are. Records never affect which pool is picked.
+- Creating a reservation removes run records, routing reservations and manual assignments older than 60 days. Run records never affect which pool is picked.
 
 The requirements behind these rules are REC-01 to REC-06 in
 [spec section 13.8](specs/quota-routing.md#138-run-records-and-outcomes).
@@ -649,7 +698,7 @@ expiry when that comes before the scheduled reset. Codex credits are read from t
 latest reading. Add credits by hand for providers that do not report them:
 
 ```bash
-corral quota bank pool-a --expires 2026-12-20T18:00:00Z --count 2
+corral quota bank pool-a --expires 2027-07-11T18:00:00Z --count 2
 corral quota bank --list
 corral quota bank pool-a --clear       # removes all manual credits for the pool
 ```
@@ -697,7 +746,7 @@ pools:
 ```
 
 ```bash
-corral quota bank example-claude --expires 2027-03-09T07:59:00Z \
+corral quota bank example-claude --expires 2027-09-09T07:59:00Z \
   --refills example-team:5h,example-team:fable-weekly \
   --gives-back example-team:weekly=example-team:fable-weekly
 ```

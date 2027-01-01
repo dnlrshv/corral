@@ -11,6 +11,8 @@ Zero candidates is a successful result when no repeated pattern clears the evide
 
 ## 1. Telemetry becomes evidence
 
+Install `corral[improve]` and set `GITHUB_REPOSITORY=owner/repository` before running the telemetry commands outside GitHub Actions.
+
 The Claude Code `Stop` hook can invoke `corral-telemetry-capture`, which writes a fail-soft session record to the configured spool. The weekly rollup command collects session artifacts and writes `rollup_<week>.parquet` beneath `telemetry.rollup_output_dir`:
 
 ```bash
@@ -19,7 +21,7 @@ corral telemetry rollup
 
 `corral telemetry ci-outcome --pr <number>` reconstructs first-push and final-push required-check outcomes when GitHub exposes them. Missing checks remain unknown rather than being converted to failures.
 
-For defect evidence, the retrospective prefers a committed `fixup_<week>.parquet` matching `retro.fixup_glob` (or the default under the rollup directory). If none is present, it queries merged pull requests for the requested week and derives fix-up pairs. It may also read session learning notes from rollups and explicitly configured file-backed evidence roots under `retro.bridge`. Those roots default to empty; opt in only to understood, sanitized sources.
+The retrospective uses the week-specific fix-up parquet if present, or the last sorted match for `retro.fixup_glob` (by default under the rollup directory). With no match, it queries merged pull requests for the week and derives fix-up pairs. It may also read session learning notes from rollups and explicitly configured file-backed evidence roots under `retro.bridge`. Those roots default to empty; opt in only to understood, sanitized sources.
 
 Self-referential housekeeping is excluded. Configured title patterns prevent the weekly retrospective and rollup PRs from mining themselves, and configured path globs exclude pairs whose only common files are instruction, telemetry, or registry housekeeping.
 
@@ -142,14 +144,14 @@ Dry-run suppresses registry writes and issue filing, but it deliberately perform
 
 ```bash
 corral retro seats check
-corral retro run --dry-run --week 2026-W32
+corral retro run --dry-run --week 2027-W32
 ```
 
 Review the printed summary for grouping quality, distinct incident labels, exclusions, verifier provenance, unverified behavior, and proposed applicability. A safe rollout is:
 
 1. Run with proposals disabled, `issue_sink: stdout`, and `--dry-run`.
 2. Enable live gotcha-registry writes with the single-writer base guard.
-3. Add the scheduled workflow from [`examples/github-actions/retro-weekly.yml`](../examples/github-actions/retro-weekly.yml).
+3. Add the [scheduled workflow](../examples/github-actions/retro-weekly.yml) and set `<pinned-sha>` to a Corral commit with the Improve extra.
 4. Enable instruction proposals only after the [retrieval replay](governance.md#deterministic-retrieval-replay) and trusted-base gate pass in CI.
 
 For adoption from the beginning, return to [`adoption.md`](adoption.md).

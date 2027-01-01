@@ -80,9 +80,8 @@ def run(args: argparse.Namespace) -> int:
     Auth uses ``ANTHROPIC_API_KEY``, ``ANTHROPIC_AUTH_TOKEN``, or
     ``CLAUDE_CODE_OAUTH_TOKEN`` (in that precedence order). Pick exactly one
     mode: ``--issue N``, ``--task TEXT``, or ``--auto`` (branch-based).
-    Without the ``corral[preflight]`` extra — or with no auth configured —
-    the command still succeeds with a deterministic code-map fallback unless
-    ``--strict`` is given.
+    If the SDK supplied by ``corral[brief]`` or auth is unavailable, the
+    command writes a deterministic fallback unless ``--strict`` is given.
     """
     cfg = load_config(getattr(args, "config", None))
     root = Path(args.root) if getattr(args, "root", None) is not None else cfg.root

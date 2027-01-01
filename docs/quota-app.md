@@ -88,13 +88,10 @@ Non-goals for v1:
 - **APP-1.** The menu-bar title shows the most urgent pool as `<label>
   <used>%`, on a badge in its box's colour. Coloured text alone is hard to read
   over a wallpaper.
-  - Most urgent is the first match: red before amber before green, then
-    highest percent used, then earliest `exhausts_at`.
-  - Pools that cannot take work now (`usable` is `false`, APP-14) are skipped:
-    nothing can be done about them until they reset. Their boxes stay red.
-  - Rows without a `pool` field (APP-13) are never chosen.
-  - If every usable pool is green, the title shows a neutral icon only.
-  - If no pool is usable, the title is `full` in red.
+  - Rank usable red pools before usable amber pools, then by highest percent
+    used and earliest `exhausts_at`.
+  - With no such pool, show the neutral icon. Show `full` in red when pool rows
+    exist and all are unusable (APP-14).
   - A metered pool shows its balance (`big`) instead of a percentage.
 - **APP-2.** The popover shows one box per pool, in the order the display
   route returns, with the same fields and colours.

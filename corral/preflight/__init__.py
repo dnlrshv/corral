@@ -2,7 +2,7 @@
 
 ``corral preflight`` compresses the surfaces registry, matching agent-memory
 gotchas, and task context into a small per-task brief an agent reads before
-touching code. When the Anthropic SDK (``corral[preflight]`` extra) or auth
+touching code. When the Anthropic SDK (``corral[brief]`` extra) or auth
 is unavailable, a fully deterministic code-map fallback is emitted instead.
 
 Submodules:

@@ -1,7 +1,7 @@
 # Corral for the macOS menu bar
 
-Shows the most urgent quota pool in the menu bar, every pool in a popover, and the
-state of the logins that quota collection depends on, with a way to fix each. `corral
+Shows urgent quota in the menu bar and the aggregator's display rows in a popover.
+The app shows local collector login states and lets you fix them. `corral
 quota serve` and your scheduled `corral quota collect` keep doing the work. Remote hosts
 are a later phase of the [design spec](../../docs/quota-app.md).
 

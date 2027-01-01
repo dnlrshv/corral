@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,14 @@ def recognized_modules_from_code_map(code_map_dir: Path) -> frozenset[str]:
             continue
         try:
             import pyarrow.parquet as pq
-
+        except ImportError:
+            print(
+                "preflight: could not load pyarrow to read code-map modules. "
+                "Install corral[brief] using the README quickstart.",
+                file=sys.stderr,
+            )
+            return frozenset()
+        try:
             files = pq.read_table(artifact, columns=[column]).column(column).to_pylist()
         except Exception:
             continue

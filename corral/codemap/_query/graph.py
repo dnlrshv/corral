@@ -30,9 +30,16 @@ if TYPE_CHECKING:
     import networkx as nx
 
 
-
 def _nx() -> type[nx]:  # type: ignore[valid-type]
-    import networkx  # type: ignore[import-not-found]
+    try:
+        import networkx  # type: ignore[import-not-found]
+    except ModuleNotFoundError as exc:
+        if exc.name != "networkx":
+            raise
+        raise ModuleNotFoundError(
+            "codemap query requires networkx. Install corral[brief] using the README quickstart.",
+            name="networkx",
+        ) from exc
 
     return networkx
 

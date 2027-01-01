@@ -1,7 +1,7 @@
 # corral configuration.
 #
 # Copy this file to corral.yaml at your repository root and adjust. Every
-# key is optional; omitted keys fall back to the defaults shown here.
+# key is optional. The file includes defaults and example overrides.
 
 # Model-seat registry, relative to this file/repository root. See
 # seats.example.yaml for the complete adapter schema.
@@ -342,7 +342,8 @@ executor_brief:
 telemetry:
   # Spool directory for session records written by the Claude Code Stop hook
   # (`corral telemetry capture` / `corral-telemetry-capture`). Resolution
-  # order: --spool-dir flag, $CORRAL_TELEMETRY_DIR, this key, then the
+  # order: --spool-dir, $CORRAL_TELEMETRY_DIR, this key when the hook passes
+  # --config PATH, then the
   # XDG-style default ~/.cache/corral/telemetry ($XDG_CACHE_HOME honoured).
   spool_dir: null
   # Example:

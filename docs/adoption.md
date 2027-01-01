@@ -48,7 +48,7 @@ Key choices:
 - `preflight.output: null` writes briefs to stdout. Set a repository-relative path only when a shared file is part of your workflow.
 - `preflight.model`, `preflight.effort` and `preflight.max_tokens` control the model-backed brief. The model must support structured outputs; corral sends the brief's JSON schema with the request and writes the YAML brief from the result. Any refusal, truncation or invalid response falls back to the deterministic brief and records `fallback_reason`.
 
-Compare the complete annotated defaults in [`corral.example.yaml`](../corral.example.yaml). Then run:
+See the [annotated configuration example](../corral.example.yaml). Then run:
 
 ```bash
 corral codemap build
@@ -145,7 +145,7 @@ The editor reminder inspects the proposed edit payload before the tool runs. Tel
 
 ## 4. Wire CI
 
-Copy and adapt the workflows in [`examples/github-actions/`](../examples/github-actions/):
+Copy and adapt the workflows in [`examples/github-actions/`](../examples/github-actions/). Set `<pinned-sha>` to a Corral commit with the Improve extra in the telemetry and retrospective install steps.
 
 - `governance-gate.yml` runs the instruction gate from trusted base code. Preserve this topology; see the [governance contract](governance.md#trusted-base-gate-topology).
 - `replay.yml` checks the reviewed retrieval corpus whenever instruction inputs change.

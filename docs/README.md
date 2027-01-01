@@ -4,22 +4,22 @@ Start with the [README](../README.md) for what Corral is and a quickstart.
 
 ## Guides
 
-Route
+Route (`corral`)
 
 - [Quota routing guide](quota.md): set up collection, get advice, delegate with `corral quota run`, rules, records, measured usage and resets.
 
-Brief
+Brief (`corral[brief]`)
 
-- [Adoption guide](adoption.md): `corral.yaml`, `surfaces.yaml`, pre-commit hooks and CI in an existing repository.
+- [Adoption guide](adoption.md): code map, `surfaces.yaml`, pre-commit hooks and CI for an existing repository.
 
-Improve
+Improve (`corral[improve]`)
 
 - [Weekly retrospective](retro.md): from telemetry to verified, human-reviewed instruction proposals.
 - [Seats reference](seats.md): `seats.yaml`, the three model adapters and their security model.
 - [Instruction governance](governance.md): rule registry, proposal contract, trusted-base CI gate, replay and staleness.
 - [Instruction tools](instructions.md): `corral instructions lint` and `sync`.
 
-Managed execution
+Managed execution (`corral`)
 
 - [Managed execution](managed-execution.md): controller, service, clients, waves, verifiers and their limits.
 - [Executor briefs](executor-brief.md): the typed task contract for managed coding agents.

@@ -1,6 +1,6 @@
 # Quota display
 
-A small desk screen that shows the corral quota snapshot: one box per pool
+A small desk screen that shows the corral quota display: one box per displayed pool
 with the percentage used, a usage bar, the time until reset and the pace. It
 runs on its own from any USB charger and polls a read-only relay over Wi-Fi.
 
@@ -27,7 +27,8 @@ These rules are implemented in `corral.quota.display` and proxied by `relay.py`,
 checked by `tests/test_quota_display.py` and `tests/test_quota_display_relay.py`.
 
 - **Order** follows `QUOTA_DISPLAY_POOLS`. Pools not listed are hidden, unless
-  the list contains `*`. With no list, every pool is shown, sorted by name.
+  the list contains `*`. With no list, the relay uses the aggregator's rows and order.
+  The screen draws up to 12 rows.
 - **Subscription pools** (kind `w`) show the binding constraint, which is
   corral's `derived.binding` or else the most used constraint:
   - the big number is the percentage **used**, clamped to 0–100;
@@ -91,8 +92,8 @@ the relay on a trusted LAN: the display token travels in plain HTTP. It caches
 the rows for 20 seconds.
 
 With `QUOTA_DISPLAY_POOLS` set, the relay asks the aggregator for every pool
-(`?all=1`) and applies its own order and labels; without it, the aggregator's
-`display:` order and labels apply. The relay needs an aggregator that serves
+(`?all=1`) and applies its own order. `QUOTA_DISPLAY_LABELS` overrides aggregator
+labels for the pools it names. The relay needs an aggregator that serves
 `/v1/quota/display`: upgrade the aggregator before the relay.
 
 Connections from a screen that has gone silent are closed after 10 seconds. Once

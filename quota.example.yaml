@@ -55,7 +55,7 @@ role_preferences:
 # from your own ~/.config/corral configuration, never from a repository.
 # mode: pooled
 # run: {rules: off}  # personal adds the overlay; all also adds repository rules
-# pools:
+# Merge each launch block into its existing entry under pools.
 #   pool-a:
 #     launch: {argv: [vendor-cli, -p], harness: vendor-cli, tier: standard,
 #              refusal_patterns: ["usage limit",

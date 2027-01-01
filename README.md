@@ -2,13 +2,13 @@
 
 **Use all the AI subscriptions you already have, and waste less of their quota.**
 
-Corral picks which of your coding agents should take the next task, such as Claude Code,
-Codex, Antigravity or Qwen Code. It reads how much of each limit is used and when it resets.
+Corral picks which of your coding agents should take the next task. It reads usage and
+reset times from Claude Code, Codex, Antigravity and Bailian token plans.
 Then it sends work to quota that would otherwise expire, and away from accounts that would
 run dry.
 
 A typical case: you have a personal subscription and your company gave you another one.
-Each has its own 5-hour and weekly limits, and you end up guessing which one to use. Corral
+Each can have its own 5-hour and weekly limits, and you end up guessing which one to use. Corral
 keeps track and starts the task for you:
 
 ```console
@@ -52,13 +52,13 @@ configuration or services.
 
 **Route**
 
-- Collection reads each limit's usage without model calls. Advice ranks the accounts for
+- Collection reads configured limits without model calls. Advice ranks the accounts for
   the next task. Run starts the task with your own launch command.
-- By default each account serves its own context, such as `work` or `personal`, first and
-  lends only what it is not on pace to use. Pooled mode treats them all alike.
+- Separated mode is a routing preference and allows borrowing across contexts.
+  Use pool-level `repositories.allow` or `repositories.deny` to enforce a repository boundary.
 - Your personal rules can go before each task, whichever provider runs it.
 - Records keep one content-free entry per attempt, with optional outcomes and token counts.
-- A [macOS menu-bar app](apps/macos/README.md) shows every limit and the state of each login.
+- A [macOS menu-bar app](apps/macos/README.md) (macOS 14+, built from source with Swift 6) shows the aggregator's quota rows and manages local collector logins.
 
 **Brief**
 
@@ -116,15 +116,18 @@ checkout with an `origin` remote:
 
 ```bash
 C=~/.config/corral/corral.yaml
+chmod 600 "$C" ~/.config/corral/quota.yaml
 corral quota check --config "$C"
-corral quota record pool-a acct-a:weekly 20 --resets-at 2027-01-12T08:00:00Z --config "$C"
+corral quota record pool-a acct-a:5h 10 --resets-at 2027-07-07T12:00:00Z --config "$C"
+corral quota record pool-a acct-a:weekly 20 --resets-at 2027-07-12T08:00:00Z --config "$C"
+corral quota record pool-b acct-b:weekly 70 --resets-at 2027-07-08T08:00:00Z --config "$C"
 corral quota advise --role review --config "$C"
 corral quota run --config "$C" --role review --dry-run -- "Review the last commit"
 ```
 
 The sample uses invented accounts and `cat` instead of an agent, so you can try it safely.
-Next, put in your own accounts, [collectors](docs/quota.md#collectors) and
-[launch commands](docs/quota.md#launch-commands).
+To see pace estimates today, set the three resets about two hours, five days and one day ahead.
+See [A real setup](docs/quota.md#a-real-setup) for personal and work logins.
 
 ### Brief
 

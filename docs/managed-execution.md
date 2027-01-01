@@ -207,8 +207,9 @@ recognized in another.
 
 ## Installed clients and the executor endpoint
 
-Clients run the installed package in isolated mode (`python -I`) from `/`. A source
-checkout is used only with an explicit `development_mode: true`.
+Clients run the installed package in isolated mode (`python -I`). Local clients start it
+from `/`. SSH clients use the remote login directory. A source checkout requires
+`development_mode: true`.
 
 `python -m corral.execution.executor_endpoint --config endpoint.json` is the
 forced-command boundary for a remote executor (for example an SSH `command=` key). It

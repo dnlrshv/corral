@@ -27,7 +27,7 @@ def write(path, rules, **extra):
 
 def test_packaged_defaults_load_and_match_the_schema_file():
     packaged = load_packaged()
-    assert len(packaged.rules) == 4
+    assert len(packaged.rules) == 6
     assert json.loads(files("corral.rules").joinpath("schemas/rules.schema.json").read_text()) == RULES_FILE_SCHEMA_V1
     import jsonschema
     jsonschema.validate(yaml.safe_load(files("corral.rules").joinpath("defaults.yaml").read_text()), RULES_FILE_SCHEMA_V1)
@@ -47,7 +47,7 @@ def test_repo_layer_replaces_a_packaged_rule_by_id_whole(tmp_path):
     repo = load_rules_file(path, source="repo", workspace=tmp_path)
     merged = Layers(load_packaged(), repo, None).merged()
     assert merged[0] == repo.rules[0]
-    assert len(merged) == 4
+    assert len(merged) == 6
 
 
 def test_overlay_replaces_repo_and_packaged(tmp_path):

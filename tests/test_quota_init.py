@@ -256,6 +256,14 @@ def test_failed_write_leaves_no_partial_file(machine, monkeypatch):
     assert not list(machine.config.iterdir())
 
 
+def test_unwritable_location_is_reported(machine, capsys):
+    """INIT-03: a parent that is no directory gives a plain error."""
+    machine.install("agy")
+    machine.config.parent.write_text("")
+    assert main(["quota", "init"]) != 0
+    assert "could not" in capsys.readouterr().err
+
+
 def test_codex_status_text_is_read_from_stderr(tmp_path):
     """INIT-01: the real CLI writes its login to stderr."""
     argv = ["/bin/sh", "-c", "echo API key configured >&2"]

@@ -234,8 +234,8 @@ def _write_stdout(data: bytes | bytearray) -> None:
 
 
 def _pass_through(output) -> None:
-    offset = 0
-    while chunk := os.pread(output.fileno(), 1024 * 1024, offset):
+    offset, size = 0, os.fstat(output.fileno()).st_size  # A background descendant may still write.
+    while chunk := os.pread(output.fileno(), min(1024 * 1024, size - offset), offset):
         _write_stdout(chunk)
         offset += len(chunk)
 

@@ -176,12 +176,14 @@ def _write_new(path: Path, text: str) -> None:
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # O_EXCL: never replace a file, also not one that appeared since the check.
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
-            handle.write(text)
-    except FileExistsError:
-        raise QuotaError(f"could not write {path}") from None
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            path.unlink(missing_ok=True)  # Half a file would block the next attempt.
+            raise
     except OSError:
-        path.unlink(missing_ok=True)  # Half a file would block the next attempt.
         raise QuotaError(f"could not write {path}") from None
 
 

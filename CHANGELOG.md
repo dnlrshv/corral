@@ -9,6 +9,14 @@ Every release section must include a `### Consumer action` subsection, even when
 
 - None.
 
+## [0.3.1] - 2027-01-01
+
+The first version on PyPI. The upload of 0.3.0 failed; the code is the same.
+
+### Consumer action
+
+- See 0.3.0.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

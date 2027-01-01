@@ -46,6 +46,8 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Changed
 
+- Optional modules are installed by name: `corral[brief]`, `corral[improve]` or `corral[all]`. The base package (quota routing and managed execution) no longer installs `pyarrow`. A command whose module is missing says which one to install. `query`, `preflight` and `memory` still work.
+- The README leads with quota routing and describes the other parts as optional modules.
 - Run records are kept for 60 days instead of the newest 5,000. Routing reservations and `corral quota assign` records, which were never deleted, are now removed after 60 days too. Finishing a job reads its record faster when there are many.
 - `corral quota collect` uses only your own configuration or `--config PATH`, never a `corral.yaml` found in the current directory or its ancestors, because a command collector there could run anything.
 - Quota commands that load configuration now use `--config` first, then the user's configuration, then repository discovery. Lookup errors list the locations checked and suggest `--config`. `corral quota run` still uses only the explicit or user configuration.
@@ -69,6 +71,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Consumer action
 
+- If you use `corral codemap`, `lineage`, `preflight`, `telemetry`, `retro` or `governance`, install `corral[brief]`, `corral[improve]` or `corral[all]`; a plain `corral` install no longer includes `pyarrow`.
 - If you ran `corral quota collect` from a directory with its own `corral.yaml`, pass `--config PATH` or move the file to `~/.config/corral/`.
 - None. Quota collection, advice, aggregation, pooled mode and `run` are opt-in and do not change routing on their own.
 - Repositories that set `preflight.max_tokens` explicitly to a small value should raise it before moving to a thinking model. Telemetry consumers that enumerate `fallback_reason` values should accept `llm_refused` and `llm_truncated`.

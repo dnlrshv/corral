@@ -29,16 +29,12 @@ import yaml
 if TYPE_CHECKING:
     import networkx as nx
 
-_NX_IMPORT_ERROR = "networkx is required for codemap query. Install it with: pip install networkx"
 
 
 def _nx() -> type[nx]:  # type: ignore[valid-type]
-    try:
-        import networkx  # type: ignore[import-not-found]
+    import networkx  # type: ignore[import-not-found]
 
-        return networkx
-    except ImportError as exc:
-        raise ImportError(_NX_IMPORT_ERROR) from exc
+    return networkx
 
 
 def _find_repo_root() -> Path:

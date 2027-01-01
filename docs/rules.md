@@ -26,9 +26,6 @@ replaces the repository's record. A worker may also never see a layer. Quota run
 rules unless `run.rules` is set, and read-only jobs leave out repository rules, so put the
 constraints a task depends on in its brief.
 
-An overlay rule can point to a shared memory or notes tool. Keep the essential rule in the
-overlay itself, because some workers cannot reach the tool.
-
 Each file uses this shape:
 
 ```yaml
@@ -68,3 +65,20 @@ Opt-in quota runs omit packaged rules, which assume a native controller.
 Existing repository rules for native phases also apply to quota roles of the
 same name. Use the `harnesses` filter to limit where a rule is sent, including
 when a tool already reads the same instructions. [Quota run rules](quota.md#5-send-rules-with-each-job)
+
+## Shared memory
+
+Agents from different providers can share one memory. Connect a memory server such as
+[Second Brain](https://github.com/pcristin/second-brain-mcp) to each agent over MCP, then
+point every job to it with one rule in your overlay:
+
+```yaml
+schema_version: 1
+rules:
+  - id: personal.memory
+    text: Look up past decisions in the second-brain MCP server before asking or guessing.
+    reason: All my agents share that memory.
+```
+
+Quota runs send overlay rules only when `run.rules` is `personal` or `all` in `quota.yaml`.
+Keep essential rules in the overlay itself, because some workers cannot reach the server.

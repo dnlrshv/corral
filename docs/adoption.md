@@ -1,6 +1,6 @@
 # Adopt corral in an existing repository
 
-This guide gets an existing repository from a local code map to enforced hooks and CI. Start with deterministic components; add model-backed features only after the repository-owned inputs are useful on their own. For the conceptual overview, see the [README](../README.md). For a command-by-command sample, use the [synthetic walkthrough](../examples/demo/WALKTHROUGH.md).
+This guide gets an existing repository from a local code map to enforced hooks and CI. Start with deterministic components; add model-backed features only after the repository-owned inputs are useful on their own. For the conceptual overview, see the [README](../README.md). Install the modules you need first, here `corral[brief]` for sections 1 to 3 and `corral[brief,improve]` for the whole guide ([quickstart](../README.md#quickstart)). For a command-by-command sample, use the [synthetic walkthrough](../examples/demo/WALKTHROUGH.md).
 
 ## 1. Author `corral.yaml`
 

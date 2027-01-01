@@ -5,12 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "corral"
 version = "0.2.1"
-description = "Quota-aware routing across AI subscriptions, task briefs from a code map, and evidence-based instruction governance for teams of coding agents."
+description = "Use all your AI coding subscriptions without wasting quota: picks the right account for each agent task. Optional code map, task briefs and instruction upkeep. Works across providers."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
-    "pyarrow>=14",
     "pyyaml>=6",
 ]
 
@@ -20,13 +19,13 @@ Repository = "https://github.com/dnlrshv/corral"
 Documentation = "https://github.com/dnlrshv/corral/tree/main/docs"
 
 [project.optional-dependencies]
-# `corral codemap query` builds a networkx graph; everything else works
-# without it.
-query = ["networkx>=3"]
-# `corral preflight` LLM brief generation. Without this extra the command
-# still works and emits the deterministic code-map fallback brief.
-preflight = ["anthropic>=0.88", "python-dotenv"]
-# `corral memory validate` JSON-Schema validation.
+# Modules. Quota routing and managed execution need only the base package.
+brief = ["pyarrow>=14", "networkx>=3", "jsonschema>=4", "anthropic>=0.88", "python-dotenv"]
+improve = ["pyarrow>=14", "jsonschema>=4", "anthropic>=0.88"]
+all = ["corral[brief,improve]"]
+# Single features, kept for existing installs.
+query = ["pyarrow>=14", "networkx>=3"]
+preflight = ["pyarrow>=14", "anthropic>=0.88", "python-dotenv"]
 memory = ["jsonschema>=4"]
 
 [project.scripts]

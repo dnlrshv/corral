@@ -10,8 +10,8 @@ have their own.
    using repository, never in code, defaults, tests or docs.
 2. **Lean.** Prefer extending what exists to adding a command, a file or a setting. Delete
    what is replaced. Handle what really happens; skip the case nobody will meet.
-3. **Each group stands alone.** Route, Brief, Improve and Managed execution do not need each
-   other ([overview](README.md#parts)).
+3. **Each module stands alone.** Route, Brief, Improve and Managed execution do not need each
+   other ([overview](README.md#modules)).
 4. **Say what is known.** A stale, estimated or missing reading is shown as such. Do not
    guess a value or hide a failure.
 5. **Spec first.** When changing documented behaviour, update its specification and tests.

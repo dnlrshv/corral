@@ -719,20 +719,37 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Packages that only the optional modules install, and the module to suggest.
+_OPTIONAL = {"pyarrow": "corral[brief] or corral[improve]", "networkx": "corral[brief]",
+             "jsonschema": "corral[brief] or corral[improve]", "anthropic": "corral[brief] or corral[improve]"}
+
+
+def _run(handler, args) -> int:
+    try:
+        return handler(args)
+    except ModuleNotFoundError as exc:
+        module = _OPTIONAL.get((exc.name or "").split(".")[0])
+        if module is None:
+            raise
+        print(f"corral: this command needs {exc.name}, part of an optional module. Install "
+              f"{module}; see the README quickstart.", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # `corral codemap query` delegates to the query CLI, which owns its own
     # richer argument parser. Hand it the remainder verbatim — argparse
     # REMAINDER cannot swallow leading ``--option`` tokens.
     if argv[:2] == ["codemap", "query"]:
-        return _cmd_codemap_query_simple(argv[2:])
+        return _run(_cmd_codemap_query_simple, argv[2:])
     parser = build_parser()
     args = parser.parse_args(argv)
     handler = getattr(args, "handler", None)
     if handler is None:
         parser.print_help()
         return 1
-    return handler(args)
+    return _run(handler, args)
 
 
 if __name__ == "__main__":

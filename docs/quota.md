@@ -20,13 +20,13 @@ Words used below:
 
 ## 1. Set up
 
-Install Corral from a checkout (PyPI publication is pending):
+Install Corral (Python 3.10 or later; it is not on PyPI yet):
 
 ```bash
-pip install -e .
+uv tool install "corral @ git+https://github.com/dnlrshv/corral"   # or pip install
 ```
 
-Quota routing needs no extras and no repository changes. Keep its configuration in your
+Quota routing needs no optional modules and no repository changes. Keep its configuration in your
 own config directory, `~/.config/corral/` (or `$XDG_CONFIG_HOME/corral/`):
 
 ```yaml

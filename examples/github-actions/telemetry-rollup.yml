@@ -32,7 +32,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install corral
-        run: python -m pip install "corral[improve] @ git+https://github.com/<owner>/corral@<pinned-sha>"
+        run: python -m pip install "corral-ai[improve] @ git+https://github.com/<owner>/corral@<pinned-sha>"
 
       - name: Roll up weekly session artifacts into parquet
         run: corral telemetry rollup 2>&1 | tee rollup_summary.md

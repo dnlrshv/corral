@@ -18,7 +18,7 @@ def installed_commit() -> str | None:
     from importlib import metadata
 
     try:
-        raw = metadata.distribution("corral").read_text("direct_url.json")
+        raw = metadata.distribution("corral-ai").read_text("direct_url.json")
         direct_url = json.loads(raw) if raw else {}
         vcs = direct_url.get("vcs_info")
         commit = vcs.get("commit_id") if isinstance(vcs, dict) else None

@@ -108,12 +108,13 @@ def binary_ready(binary: str) -> bool:
     return shutil.which(binary, path=os.environ.get("PATH", os.defpath)) is not None
 
 
-def local_output(argv: list[str], env: dict[str, str], timeout: float) -> bytes:
+def local_output(argv: list[str], env: dict[str, str], timeout: float, *,
+                 stderr: int = subprocess.DEVNULL) -> bytes:
     deadline = time.monotonic() + timeout
     try:
         with subprocess.Popen(
             argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, shell=False,
+            stderr=stderr, shell=False,
         ) as proc:
             try:
                 output = bytearray()

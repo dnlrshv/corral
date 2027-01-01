@@ -80,7 +80,7 @@ def run(args: argparse.Namespace) -> int:
     Auth uses ``ANTHROPIC_API_KEY``, ``ANTHROPIC_AUTH_TOKEN``, or
     ``CLAUDE_CODE_OAUTH_TOKEN`` (in that precedence order). Pick exactly one
     mode: ``--issue N``, ``--task TEXT``, or ``--auto`` (branch-based).
-    If the SDK supplied by ``corral[brief]`` or auth is unavailable, the
+    If the SDK supplied by ``corral-ai[brief]`` or auth is unavailable, the
     command writes a deterministic fallback unless ``--strict`` is given.
     """
     cfg = load_config(getattr(args, "config", None))

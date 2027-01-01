@@ -574,15 +574,20 @@ def user_config_path() -> Path:
     return root / "corral" / "corral.yaml"
 
 
+def parse_quota_config(raw: bytes, root: Path) -> QuotaConfig:
+    """Validate the contents of a quota file whose relative paths resolve in ``root``."""
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise QuotaError("quota configuration exceeds the size limit")
+    try:
+        return _parse(yaml.load(raw, Loader=_UniqueLoader), root)
+    except (yaml.YAMLError, RecursionError, UnicodeError):
+        raise QuotaError("invalid quota YAML") from None
+
+
 def load_quota_config(path: Path) -> QuotaConfig:
     try:
         with Path(path).open("rb") as handle:
             raw = handle.read(MAX_CONFIG_BYTES + 1)
     except OSError:
         raise QuotaError("could not read quota configuration") from None
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise QuotaError("quota configuration exceeds the size limit")
-    try:
-        return _parse(yaml.load(raw, Loader=_UniqueLoader), Path(path).resolve().parent)
-    except (yaml.YAMLError, RecursionError, UnicodeError):
-        raise QuotaError("invalid quota YAML") from None
+    return parse_quota_config(raw, Path(path).resolve().parent)

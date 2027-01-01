@@ -61,8 +61,8 @@ def _validator(schema: dict[str, Any]) -> Any:
         from jsonschema import Draft202012Validator
     except ImportError as exc:
         raise MissingOptionalDependencyError(
-            "schema validation requires jsonschema. Install corral[brief] or "
-            "corral[improve] using the README quickstart."
+            "schema validation requires jsonschema. Install corral-ai[brief] or "
+            "corral-ai[improve] using the README quickstart."
         ) from exc
     return Draft202012Validator(schema)
 

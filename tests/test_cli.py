@@ -181,6 +181,6 @@ def test_missing_optional_package_names_the_module(
     monkeypatch.setitem(sys.modules, package, None)
     assert main(argv) == 1
     assert capsys.readouterr().err == (
-        f"corral: this command needs {package}. Install corral[{extra}] "
+        f"corral: this command needs {package}. Install corral-ai[{extra}] "
         "using the README quickstart.\n"
     )

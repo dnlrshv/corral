@@ -82,6 +82,7 @@ RETIRED = [
     'claude-opus-4-1-20250805', 'claude-opus-4-20250514', 'claude-sonnet-4-0',
     'claude-3-5-sonnet-20241022', 'claude-2.1', 'claude-instant-1.2',
     'Claude Opus 4', 'claude-sonnet-4-5', 'claude-mythos-preview',
+    'claude-opus-4-5-20251101', 'Claude Opus 4.5',
 ]
 
 
@@ -89,13 +90,13 @@ RETIRED = [
 def test_retired_model_ids_flagged_with_replacement(sample):
     found = run(sample)
     assert len(found) == 1
-    assert 'table as of 2026-11-15' in found[0].message
+    assert 'table as of 2027-01-01' in found[0].message
     assert '; use ' in found[0].message
     table = yaml.safe_load(files('corral.instructions').joinpath('data/model_ids.yaml').read_text())
     assert table['schema_version'] == 1
 
 
-ACTIVE = ['claude-opus-4-5', 'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-opus-5', 'claude-opus-5-5', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-mythos-5', 'claude-mythos-5-1', 'Claude Opus 4.8', 'Claude Haiku 4.5', 'Claude Opus 4.5', 'Claude Sonnet 4.6', 'Claude Opus 5.5', 'Claude Sonnet 5.5', 'Claude Haiku 5.5', 'Claude Fable 5.1', 'Claude Mythos 5.1']
+ACTIVE = ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-opus-5', 'claude-opus-5-5', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-mythos-5', 'claude-mythos-5-1', 'Claude Opus 4.8', 'Claude Haiku 4.5', 'Claude Sonnet 4.6', 'Claude Opus 5.5', 'Claude Sonnet 5.5', 'Claude Haiku 5.5', 'Claude Fable 5.1', 'Claude Mythos 5.1']
 
 
 @pytest.mark.parametrize('sample', ACTIVE)

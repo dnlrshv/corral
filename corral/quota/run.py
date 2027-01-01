@@ -233,42 +233,22 @@ def _write_stdout(data: bytes | bytearray) -> None:
         pass
 
 
-def _leftover(pipe):
-    """What a finished child left in its pipe, without waiting for a descendant that holds it."""
-    if pipe is None or pipe.closed:
-        return
-    os.set_blocking(pipe.fileno(), False)
-    try:
-        for _ in range(128):  # 1 MiB, more than a pipe holds
-            if not (chunk := os.read(pipe.fileno(), 8192)):
-                return
-            yield chunk
-    except BlockingIOError:
-        pass
+def _pass_through(output) -> None:
+    offset, size = 0, os.fstat(output.fileno()).st_size  # A background descendant may still write.
+    while chunk := os.pread(output.fileno(), min(1024 * 1024, size - offset), offset):
+        _write_stdout(chunk)
+        offset += len(chunk)
 
 
 def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout: float | None,
-            early: float, output: bytearray | None) -> tuple[int, float, bytes]:
-    """Feed stdin and drain the output pipes while monitoring the deadline."""
+            early: float) -> tuple[int, float, bytes]:
+    """Feed stdin and drain stderr while monitoring the deadline."""
     pending = memoryview(data or b"")
     captured = bytearray()
     ended = None
 
-    def take(chunk: bytes) -> None:
-        nonlocal output
-        if output is not None and len(output) + len(chunk) <= MAX_STDOUT:
-            output.extend(chunk)
-            return
-        if output is not None:
-            chunk = bytes(output) + chunk
-            output.clear()  # Before writing, so that an interrupt cannot print it again.
-            output = None
-        _write_stdout(chunk)
-
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stderr, selectors.EVENT_READ)
-        if proc.stdout is not None:
-            selector.register(proc.stdout, selectors.EVENT_READ)
         if proc.stdin is not None:
             os.set_blocking(proc.stdin.fileno(), False)
             selector.register(proc.stdin, selectors.EVENT_WRITE)
@@ -280,7 +260,7 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                     ended = now
                 # A background descendant may still hold the pipe. Drain output already
                 # in flight without waiting indefinitely for a descendant's EOF.
-                if (proc.stderr.closed and (proc.stdout is None or proc.stdout.closed)) or now >= ended + 0.2:
+                if proc.stderr.closed or now >= ended + 0.2:
                     break
             elif timeout is not None and now - started >= timeout:
                 raise RunError(EXIT_TIMEOUT, "the task exceeded --timeout")
@@ -311,9 +291,6 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
                         continue
-                    if key.fileobj is proc.stdout:
-                        take(chunk)
-                        continue
                     if (ended or now) - started <= early:
                         captured.extend(chunk)
                     try:
@@ -321,8 +298,6 @@ def _stream(proc: subprocess.Popen, data: bytes | None, started: float, timeout:
                         sys.stderr.buffer.flush()
                     except (OSError, AttributeError):
                         pass  # Keep draining even if the caller closed stderr.
-    for chunk in _leftover(proc.stdout):  # A slow caller may have used up the drain time above.
-        take(chunk)
     return code, ended - started, bytes(captured)
 
 
@@ -331,7 +306,7 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                 lock_fd: int | None) -> tuple[int, float, bytes, list[str], RunOutput | None]:
     """Run one attempt and report its status, duration, early stderr, reported errors and measured output."""
     prompt_file = None
-    output = bytearray() if launch.output_format is not None else None
+    output = None
     stdin_data: bytes | None = prompt.encode()
     substitutions = {}
     if launch.requested_model is not None:
@@ -348,34 +323,41 @@ def launch_once(launch: LaunchConfig, executable: str, prompt: str, cwd: Path,
                 substitutions["{prompt}"] = prompt
                 stdin_data = None
             argv = [executable, *(substitutions.get(item, item) for item in launch.argv[1:])]
+            if launch.output_format is not None:
+                # Not a pipe: a Node-based tool that exits right after printing loses what does
+                # not fit in one.
+                output = tempfile.TemporaryFile()
             started = time.monotonic()
             proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
                                     # A live worker keeps the lock even if Corral dies.
                                     pass_fds=() if lock_fd is None else (lock_fd,),
                                     stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE if output is not None else None, stderr=subprocess.PIPE)
+                                    stdout=output, stderr=subprocess.PIPE)
         except (OSError, ValueError):
             raise RunError(EXIT_SPAWN, "the launch command could not be started") from None
         with proc:
             try:
                 code, seconds, stderr = _stream(proc, stdin_data, started, timeout,
-                                               launch.early_exit_seconds if launch.refusal_patterns else 0, output)
-                measured = read_output(launch.output_format, output) if output and code != -signal.SIGINT else None
+                                               launch.early_exit_seconds if launch.refusal_patterns else 0)
+                raw = b""
+                if output is not None and os.fstat(output.fileno()).st_size <= MAX_STDOUT:
+                    raw = os.pread(output.fileno(), MAX_STDOUT, 0)
+                measured = read_output(launch.output_format, raw) if raw and code != -signal.SIGINT else None
             except BaseException:
                 _kill_group(proc)
-                if output:
-                    _write_stdout(output)
-                for chunk in _leftover(proc.stdout):
-                    _write_stdout(chunk)
+                if output is not None:
+                    _pass_through(output)
                 raise
             if measured is not None:
                 answer = measured.answer if measured.answer.endswith("\n") else measured.answer + "\n"
                 _write_stdout(answer.encode())
-            elif output:
-                _write_stdout(output)
-            errors = read_errors(launch.output_format, output) if output and measured is None else []
+            elif output is not None:
+                _pass_through(output)
+            errors = read_errors(launch.output_format, raw) if raw and measured is None else []
             return code, seconds, stderr, errors, measured
     finally:
+        if output is not None:
+            output.close()
         if prompt_file:
             Path(prompt_file).unlink(missing_ok=True)
 

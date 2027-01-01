@@ -20,22 +20,43 @@ Words used below:
 
 ## 1. Set up
 
-Install Corral (Python 3.10 or later; it is not on PyPI yet):
+Install Corral (Python 3.10 or later). The package is `corral-ai`, the command `corral`:
 
 ```bash
-uv tool install "corral @ git+https://github.com/dnlrshv/corral"   # or pip install
+uv tool install corral-ai   # or pip install
 ```
 
-Quota routing needs no optional modules and no repository changes. Keep its configuration in your
-own config directory, `~/.config/corral/` (or `$XDG_CONFIG_HOME/corral/`):
+Quota routing needs no optional modules and no repository changes. With your agents
+installed and signed in, let Corral write the configuration:
+
+```bash
+corral quota init --dry-run   # show what it would write
+corral quota init
+```
+
+`init` looks for Claude Code (the default login and every `~/.claude*` directory with its own
+login), Codex (`~/.codex` or `$CODEX_HOME`) and Antigravity (`agy`). It checks only this
+machine: no model call, no provider request, no sign-in, and it never reads a secret. It
+cannot tell whether `agy` is signed in and says so. Add other tools by hand, with the
+[collectors](#collectors) and [launch commands](#launch-commands) below.
+
+It writes `corral.yaml` and `quota.yaml` in your own config directory, `~/.config/corral/`
+(or `$XDG_CONFIG_HOME/corral/`), readable only by you. It never changes an existing file. If
+there already is a quota file, it prints its proposal on stdout and exits 1. If `corral.yaml`
+has no `quota_file`, it prints the line to add. Every account starts in the context
+`personal`; [a real setup](#a-real-setup) explains the file and shows a work account.
+
+### Without an account
+
+To try Corral with invented accounts, or to write the files yourself:
 
 ```yaml
-# ~/.config/corral/corral.yaml
+# corral.yaml
 quota_file: quota.yaml
 ```
 
 ```yaml
-# ~/.config/corral/quota.yaml — the aliases are fictional; use your own.
+# quota.yaml, beside it — the aliases are fictional; use your own.
 schema_version: 1
 default_context: work
 accounts:
@@ -59,6 +80,8 @@ pools:
 For `corral quota run`, both files must be owned by you and must not be group- or
 world-writable (`chmod 600`). Use aliases, never provider account IDs, organization IDs
 or email addresses. [`quota.example.yaml`](../quota.example.yaml) shows more keys.
+
+### Configuration files
 
 Where Corral looks for configuration:
 
@@ -99,8 +122,9 @@ command where one applies.
 
 ### A real setup
 
-Use this as `quota.yaml` with your Codex login. Sign in to each Claude account in
-its own directory, then set the repository mapping and allow-list for your work.
+This is the kind of file `corral quota init` writes, here with two Claude logins and a work
+account. Sign in to each extra Claude account in its own directory before you run `init`. Then
+set the work account's `home_contexts`, the repository mapping and the allow-list yourself.
 
 ```bash
 CLAUDE_CONFIG_DIR=~/.claude-personal claude auth login
@@ -122,27 +146,50 @@ pools:
     kind: subscription
     constraints: [claude-personal:5h, claude-personal:weekly]
     collector: {type: claude-oauth-usage, config_dir: ~/.claude-personal}
-    launch: {argv: [claude, -p], env: {CLAUDE_CONFIG_DIR: ~/.claude-personal}}
+    launch:
+      argv: [claude, -p]
+      env: {CLAUDE_CONFIG_DIR: ~/.claude-personal}
+      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY]
   claude-work:
     account: claude-work
     kind: subscription
     constraints: [claude-work:5h, claude-work:weekly]
     collector: {type: claude-oauth-usage, config_dir: ~/.claude-work}
-    launch: {argv: [claude, -p], env: {CLAUDE_CONFIG_DIR: ~/.claude-work}}
+    launch:
+      argv: [claude, -p]
+      env: {CLAUDE_CONFIG_DIR: ~/.claude-work}
+      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY]
     repositories: {allow: ["example-org/*"]}
   codex:
     account: codex
     kind: subscription
     constraints: [codex:5h, codex:weekly]
-    collector: {type: codex-app-server, config_dir: ~/.codex}
+    collector:
+      type: codex-app-server
+      config_dir: ~/.codex
+      windows: {codex/5h: "codex:5h", codex/weekly: "codex:weekly"}
     launch: {argv: [codex, exec, "-"], env: {CODEX_HOME: ~/.codex}}
 ```
 
-On macOS, Claude Code normally stores logins in Keychain. In each Claude collector,
-replace `config_dir` with `keychain_service` set to that login's entry. Look for
-`Claude Code-credentials` in Keychain Access. Each custom directory has its own
-suffixed entry. Keep the launch directories as shown.
+On macOS, Claude Code normally stores logins in Keychain, so `init` writes
+`keychain_service` instead of `config_dir`. The default login's entry is
+`Claude Code-credentials`. A custom directory's entry adds `-` and the first 8 hex digits of
+the SHA-256 of its absolute path in Unicode NFC form. Keep the launch directories as shown.
+
+The default login (`~/.claude`) must not set `CLAUDE_CONFIG_DIR`, because setting it selects
+another Keychain entry. Its pool has `CLAUDE_CONFIG_DIR` in `strip_env` instead, so that a job
+started from another login's session still uses the default one. Every Claude pool also removes
+the variables in `strip_env` above, which would select another login or provider.
 [Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management)
+
+`init` maps the windows of Codex's own limit (`codex/5h` and `codex/weekly`), because Codex can
+report further limits. A Codex signed in without a ChatGPT plan has no subscription quota, so `init`
+reports it and adds no pool.
+
+For Antigravity, `init` maps the Gemini group's windows (`gemini-5h` and `gemini-weekly`),
+because `agy` also reports a second group for other models. `agy` takes its prompt as an
+argument, so the prompt is visible in process lists. The launch commands grant no extra
+permissions; add your agent's own flags if a job must edit files unattended.
 
 The examples below leave out `--config` for brevity.
 
@@ -681,10 +728,10 @@ tool's own JSON flag to `launch.argv`. For Qwen Code 0.24.x, use `--output-forma
 launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}
 ```
 
-Stdout then no longer streams. Corral buffers up to 8 MiB, prints the final answer, and
-records the token counts the tool reports and the model it names. On overflow it passes
-stdout through as it arrives. Unexpected output, timeouts and interrupts pass the raw
-bytes through, with usage unknown. If Corral itself is killed, buffered output is lost.
+Stdout then no longer streams. When the tool exits, Corral prints the final answer and
+records the token counts the tool reports and the model it names. Output over 8 MiB,
+unexpected output, timeouts and interrupts pass the raw bytes through, with usage unknown.
+If Corral itself is killed, the output is lost.
 Stderr still streams, and the exit status is kept.
 
 With `claude-json-v1`, `codex-jsonl-v1` and `qwen-json-v1`, `refusal_patterns` are

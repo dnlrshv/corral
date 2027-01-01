@@ -11,15 +11,7 @@ A typical case: you have a personal subscription and your company gave you anoth
 Each has its own limits, and you end up guessing which one to use. Corral keeps track and
 starts the task for you:
 
-```console
-$ corral quota advise --role review
-Quota advice (separated mode, 10:05 UTC, valid until 10:35 UTC) for review/work:
-1. pool-b: ~83% of work. weekly resets in 24.0h with 30% left; on pace to leave ~18%.
-2. pool-a: ~17% of work. weekly resets in 5.0d with 80% left; on pace to leave ~30%.
-Nothing blocked.
-
-$ corral quota run --role review -- "Review the last commit"
-```
+![Corral finds the signed-in agents, ranks them by remaining quota and runs a review on the best one](docs/images/demo.gif)
 
 Optional modules help agents waste less of that quota: a map of the code, short task
 briefs, and instructions that improve on evidence. Everything works across providers, so your
@@ -45,10 +37,10 @@ configuration or services.
 
 | Module | What it does | Install | Maturity |
 | --- | --- | --- | --- |
-| **Route** | Picks the subscription or API for each task and runs it there | `corral` | In daily use |
-| **Brief** | Code map, task briefs and warnings before risky edits | `corral[brief]` | Early |
-| **Improve** | Session telemetry, a weekly retrospective and checks on instruction files | `corral[improve]` | Early |
-| **Managed execution** | A service that runs agents as tasks and verifies the results | included in `corral` | Experimental |
+| **Route** | Picks the subscription or API for each task and runs it there | `corral-ai` | In daily use |
+| **Brief** | Code map, task briefs and warnings before risky edits | `corral-ai[brief]` | Early |
+| **Improve** | Session telemetry, a weekly retrospective and checks on instruction files | `corral-ai[improve]` | Early |
+| **Managed execution** | A service that runs agents as tasks and verifies the results | included in `corral-ai` | Experimental |
 
 **Route**
 
@@ -61,6 +53,11 @@ configuration or services.
 - Records keep one content-free entry per attempt, with optional outcomes and token counts.
 - A [macOS menu-bar app](apps/macos/README.md), built from source, shows your quota and
   manages the logins on that Mac.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-dark.png">
+  <img src="docs/images/app-light.png" width="470" alt="The menu-bar app with four accounts, how much of each limit is used and when it runs out">
+</picture>
 
 **Brief**
 
@@ -98,37 +95,44 @@ provider's terms and your employer's rules fit how you use each account.
 
 ## Quickstart
 
-Corral needs Python 3.10 or later and is installed from GitHub (not on PyPI yet). Pick the
-modules you want:
+Corral needs Python 3.10 or later. The package is called `corral-ai`, the command `corral`.
+Pick the modules you want:
 
 ```bash
-uv tool install "corral @ git+https://github.com/dnlrshv/corral"                  # Route
-uv tool install "corral[brief] @ git+https://github.com/dnlrshv/corral"           # Route and Brief
-uv tool install "corral[brief,improve] @ git+https://github.com/dnlrshv/corral"   # two modules
-uv tool install "corral[all] @ git+https://github.com/dnlrshv/corral"             # everything
+uv tool install corral-ai                    # Route
+uv tool install "corral-ai[brief]"           # Route and Brief
+uv tool install "corral-ai[brief,improve]"   # two modules
+uv tool install "corral-ai[all]"             # everything
 ```
 
 `pip install` takes the same names.
 
 ### Route
 
-Put `quota_file: quota.yaml` in `~/.config/corral/corral.yaml` and copy the sample
-`quota.yaml` from the [routing guide](docs/quota.md#1-set-up) beside it. Then, in a git
-checkout with an `origin` remote:
+With your coding agents installed and signed in:
 
 ```bash
-C=~/.config/corral/corral.yaml
-chmod 600 "$C" ~/.config/corral/quota.yaml
-RESET=$(python3 -c "from datetime import *; print((datetime.now(timezone.utc) + timedelta(days=3)).isoformat())")
-corral quota check --config "$C"
-corral quota record pool-a acct-a:weekly 20 --resets-at "$RESET" --config "$C"
-corral quota record pool-b acct-b:weekly 70 --resets-at "$RESET" --config "$C"
-corral quota advise --role review --config "$C"
-corral quota run --config "$C" --role review --dry-run -- "Review the last commit"
+corral quota init       # finds Claude Code, Codex and Antigravity on this machine
+corral quota collect    # reads their limits, without model calls
+corral quota advise
+corral quota run --dry-run -- "Review the last commit"   # in a git checkout with an origin remote
 ```
 
-The sample uses invented accounts and `cat` instead of an agent, so you can try it safely.
-Then follow [a real setup](docs/quota.md#a-real-setup) with a personal and a work login.
+`init` writes `~/.config/corral/quota.yaml` and never replaces an existing one. Use
+`corral quota init --dry-run` to see the file first. [A real setup](docs/quota.md#a-real-setup)
+explains it and shows how to add a work login.
+
+To try it without an account, save the two sample files from the
+[routing guide](docs/quota.md#without-an-account) in an empty directory. They use invented
+accounts and `cat` instead of an agent. Then, in that directory:
+
+```bash
+chmod 600 corral.yaml quota.yaml
+RESET=$(python3 -c "from datetime import *; print((datetime.now(timezone.utc) + timedelta(days=3)).isoformat())")
+corral quota record pool-a acct-a:weekly 20 --resets-at "$RESET" --config corral.yaml
+corral quota record pool-b acct-b:weekly 70 --resets-at "$RESET" --config corral.yaml
+corral quota advise --config corral.yaml
+```
 
 ### Brief
 
@@ -164,6 +168,7 @@ for a reminder before surface edits and telemetry at session end. The
 
 | Command | Module | What it does |
 | --- | --- | --- |
+| `corral quota init` | Route | Write a setup for the agents signed in on this machine |
 | `corral quota collect`, `record`, `snapshot` | Route | Read and show quota usage |
 | `corral quota advise` | Route | Rank pools for the next task |
 | `corral quota run` | Route | Run a task on the chosen pool |
@@ -189,7 +194,7 @@ hook examples on a small package.
 
 ## Status
 
-Version 0.2.1; configuration and registry schemas may still change. Release notes and
+Version 0.3.0; configuration and registry schemas may still change. Release notes and
 consumer actions are in the [CHANGELOG](CHANGELOG.md), and pinned consumers follow the
 [upgrade guide](docs/upgrading.md). CI runs the tests on Ubuntu and macOS with Python 3.10,
 3.12 and 3.14. Corral records token counts where a tool reports them (quota run records,

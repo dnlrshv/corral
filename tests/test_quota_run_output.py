@@ -124,11 +124,11 @@ def test_measured_run(env, name, sample, expected, model, code):  # noqa: F811
                                     expected, strict=True))
 
 
-@pytest.mark.parametrize("name, raw", [(None, encode(agy())), (AGY, b"x" * (8 * 1024 * 1024) + b"\x00tail")])
-def test_raw_output_is_visible_during_launch(env, name, raw):  # noqa: F811
-    """USE-01, USE-02: inherited stdout and overflow reach the caller before the child exits."""
+def test_raw_output_is_visible_during_launch(env):  # noqa: F811
+    """USE-01: inherited stdout reaches the caller before the child exits."""
+    raw = encode(agy())
     visible = env["tmp"] / "stdout"
-    fake_output(env, raw, name, after=f"""
+    fake_output(env, raw, None, after=f"""
 deadline = time.monotonic() + 30
 while Path({str(visible)!r}).stat().st_size < {len(raw)} and time.monotonic() < deadline:
     time.sleep(0.01)
@@ -138,6 +138,26 @@ assert Path({str(visible)!r}).stat().st_size == {len(raw)}
         result = run(env, stdout=stdout, stderr=subprocess.PIPE)
     assert result.returncode == 0 and visible.read_bytes() == raw
     assert store(env).runs()[0]["usage"] is None
+
+
+def test_oversized_output_passes_through_raw(env):  # noqa: F811
+    """USE-02: more than 8 MiB is printed as it is, without usage."""
+    raw = encode(agy(response="x" * (8 * 1024 * 1024)))
+    fake_output(env, raw, AGY)
+    result = run(env, capture_output=True)
+    assert result.returncode == 0 and result.stdout == raw
+    assert store(env).runs()[0]["usage"] is None
+
+
+def test_tool_that_does_not_wait_for_a_pipe_loses_nothing(env):  # noqa: F811
+    """USE-02: Node-based tools write to a pipe without blocking and exit with the rest unsent."""
+    answer = "x" * 300_000
+    fake_output(env, b"", AGY, after=(
+        "os.set_blocking(1, False)\n"
+        f"os.write(1, {encode(agy(response=answer))!r})\nos._exit(0)\n"))
+    result = run(env, capture_output=True)
+    assert result.returncode == 0 and result.stdout.decode() == answer + "\n"
+    assert store(env).runs()[0]["usage"]["output"] == 318
 
 
 @pytest.mark.parametrize("name", ["fake-format", ["agy-json-v1"]])
@@ -202,20 +222,12 @@ def test_raw_fallback_on_stop(env, reason, code):  # noqa: F811
     raw = encode(claude())
     captured = env["tmp"] / "stdout-captured"
     if reason == "timeout":
-        # Advance beyond the timeout only after Corral buffers the full output.
+        # Advance beyond the timeout only after the full output is written.
         args = ("--timeout", "1")
-        after = "time.sleep(30)\n"
+        after = f"Path({str(captured)!r}).touch()\ntime.sleep(30)\n"
     else:
-        # Let the fake CLI send a real SIGINT once the parent has buffered its output.
         args = ()
-        after = f"""
-deadline = time.monotonic() + 30
-while not Path({str(captured)!r}).exists():
-    assert time.monotonic() < deadline, 'Corral did not capture stdout'
-    time.sleep(0.01)
-os.kill(os.getppid(), signal.SIGINT)
-time.sleep(30)
-"""
+        after = "os.kill(os.getppid(), signal.SIGINT)\ntime.sleep(30)\n"
     fake_output(env, raw, CLAUDE, after=after)
     bootstrap = f"""
 import signal
@@ -227,13 +239,6 @@ from corral.quota import run
 
 captured = Path({str(captured)!r})
 
-class SignalingBuffer(bytearray):
-    def extend(self, chunk):
-        super().extend(chunk)
-        if self == {raw!r}:
-            captured.touch()
-
-run.bytearray = SignalingBuffer
 if {reason == "timeout"!r}:
     run.time = SimpleNamespace(monotonic=lambda: 2.0 if captured.exists() else 0.0, sleep=time.sleep)
 else:
@@ -248,7 +253,7 @@ raise SystemExit(main())
 
 
 def test_slow_caller_gets_the_whole_answer(env):  # noqa: F811
-    """USE-02: output still in the pipe when the child exits is not lost."""
+    """USE-02: a caller that reads slowly does not lose output."""
     answer = "x" * 60_000
     fake_output(env, b"", AGY, after=(
         "sys.stderr.write('e' * 120_000)\nsys.stderr.flush()\n"

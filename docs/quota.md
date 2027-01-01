@@ -728,10 +728,10 @@ tool's own JSON flag to `launch.argv`. For Qwen Code 0.24.x, use `--output-forma
 launch: {argv: [tool-b, --json], output_format: codex-jsonl-v1}
 ```
 
-Stdout then no longer streams. Corral buffers up to 8 MiB, prints the final answer, and
-records the token counts the tool reports and the model it names. On overflow it passes
-stdout through as it arrives. Unexpected output, timeouts and interrupts pass the raw
-bytes through, with usage unknown. If Corral itself is killed, buffered output is lost.
+Stdout then no longer streams. When the tool exits, Corral prints the final answer and
+records the token counts the tool reports and the model it names. Output over 8 MiB,
+unexpected output, timeouts and interrupts pass the raw bytes through, with usage unknown.
+If Corral itself is killed, the output is lost.
 Stderr still streams, and the exit status is kept.
 
 With `claude-json-v1`, `codex-jsonl-v1` and `qwen-json-v1`, `refusal_patterns` are

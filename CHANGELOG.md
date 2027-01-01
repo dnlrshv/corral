@@ -47,6 +47,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Fixed
 
+- `corral quota run` no longer cuts answers off at 64 KB when `launch.output_format` is set and the tool, such as Qwen Code, exits right after printing.
 - Missing optional dependencies now point to Brief or Improve by command. Preflight reports when it cannot load PyArrow to read code-map modules.
 - The OpenAI-compatible seat adapter no longer follows redirects, which would have sent its bearer token to the new address.
 - Preflight reads the model's text blocks by type, so responses that begin with thinking blocks no longer fail.

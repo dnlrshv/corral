@@ -780,10 +780,10 @@ opt in to parsing the tool's own JSON output. The configuration is in the
 - **USE-01 Opt-in formats.** `launch.output_format` accepts only `claude-json-v1`,
   `codex-jsonl-v1`, `agy-json-v1` and `qwen-json-v1`. Without it, stdout is inherited
   and streams to the caller before the child exits.
-- **USE-02 Output and status.** With a format, Corral buffers stdout up to 8 MiB and passes it
-  through as it arrives on overflow. Stderr still streams, a quick exit is classified as
-  before, output still in the pipe at exit is not lost, and a closed stdout does not change
-  the exit status.
+- **USE-02 Output and status.** With a format, stdout goes to a temporary file until the tool
+  exits, so that a tool that exits right after printing loses nothing. Output over 8 MiB is
+  passed through raw, without usage. Stderr still streams, a quick exit is classified as
+  before, and a closed stdout does not change the exit status.
 - **USE-03 Answer and model.** Corral prints the last final answer, skipping commentary, and
   records an observed model only when the output identifies one.
 - **USE-04 Counts.** Available token counts are recorded and missing ones are null.

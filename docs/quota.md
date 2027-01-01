@@ -26,16 +26,37 @@ Install Corral (Python 3.10 or later; it is not on PyPI yet):
 uv tool install "corral @ git+https://github.com/dnlrshv/corral"   # or pip install
 ```
 
-Quota routing needs no optional modules and no repository changes. Keep its configuration in your
-own config directory, `~/.config/corral/` (or `$XDG_CONFIG_HOME/corral/`):
+Quota routing needs no optional modules and no repository changes. With your agents
+installed and signed in, let Corral write the configuration:
+
+```bash
+corral quota init --dry-run   # show what it would write
+corral quota init
+```
+
+`init` looks for Claude Code (the default login and every `~/.claude*` directory with its own
+login), Codex (`~/.codex` or `$CODEX_HOME`) and Antigravity (`agy`). It checks only this
+machine: no model call, no provider request, no sign-in, and it never reads a secret. It
+cannot tell whether `agy` is signed in and says so. Add other tools by hand, with the
+[collectors](#collectors) and [launch commands](#launch-commands) below.
+
+It writes `corral.yaml` and `quota.yaml` in your own config directory, `~/.config/corral/`
+(or `$XDG_CONFIG_HOME/corral/`), readable only by you. It never changes an existing file. If
+there already is a quota file, it prints its proposal on stdout and exits 1. If `corral.yaml`
+has no `quota_file`, it prints the line to add. Every account starts in the context
+`personal`; [a real setup](#a-real-setup) explains the file and shows a work account.
+
+### Without an account
+
+To try Corral with invented accounts, or to write the files yourself:
 
 ```yaml
-# ~/.config/corral/corral.yaml
+# corral.yaml
 quota_file: quota.yaml
 ```
 
 ```yaml
-# ~/.config/corral/quota.yaml — the aliases are fictional; use your own.
+# quota.yaml, beside it — the aliases are fictional; use your own.
 schema_version: 1
 default_context: work
 accounts:
@@ -59,6 +80,8 @@ pools:
 For `corral quota run`, both files must be owned by you and must not be group- or
 world-writable (`chmod 600`). Use aliases, never provider account IDs, organization IDs
 or email addresses. [`quota.example.yaml`](../quota.example.yaml) shows more keys.
+
+### Configuration files
 
 Where Corral looks for configuration:
 
@@ -99,8 +122,9 @@ command where one applies.
 
 ### A real setup
 
-Use this as `quota.yaml` with your Codex login. Sign in to each Claude account in
-its own directory, then set the repository mapping and allow-list for your work.
+This is the kind of file `corral quota init` writes, here with two Claude logins and a work
+account. Sign in to each extra Claude account in its own directory before you run `init`. Then
+set the work account's `home_contexts`, the repository mapping and the allow-list yourself.
 
 ```bash
 CLAUDE_CONFIG_DIR=~/.claude-personal claude auth login
@@ -138,11 +162,20 @@ pools:
     launch: {argv: [codex, exec, "-"], env: {CODEX_HOME: ~/.codex}}
 ```
 
-On macOS, Claude Code normally stores logins in Keychain. In each Claude collector,
-replace `config_dir` with `keychain_service` set to that login's entry. Look for
-`Claude Code-credentials` in Keychain Access. Each custom directory has its own
-suffixed entry. Keep the launch directories as shown.
+On macOS, Claude Code normally stores logins in Keychain, so `init` writes
+`keychain_service` instead of `config_dir`. The default login's entry is
+`Claude Code-credentials`. A custom directory's entry adds `-` and the first 8 hex digits of
+the SHA-256 of its absolute path. Keep the launch directories as shown.
+
+The default login (`~/.claude`) must not set `CLAUDE_CONFIG_DIR`, because setting it selects
+another Keychain entry. Its pool has `strip_env: [CLAUDE_CONFIG_DIR]` instead, so that a job
+started from another login's session still uses the default one.
 [Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management)
+
+For Antigravity, `init` maps the Gemini group's windows (`gemini-5h` and `gemini-weekly`),
+because `agy` also reports a second group for other models. `agy` takes its prompt as an
+argument, so the prompt is visible in process lists. The launch commands grant no extra
+permissions; add your agent's own flags if a job must edit files unattended.
 
 The examples below leave out `--config` for brevity.
 

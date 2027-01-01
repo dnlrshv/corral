@@ -53,6 +53,9 @@ def add_quota_parser(sub) -> None:
     quota = sub.add_parser("quota", help="Collect quota, rank pools, and route tasks across subscriptions")
     _options(quota, None)
     commands = quota.add_subparsers(dest="quota_command", required=True)
+    init = commands.add_parser("init", help="Write a quota setup for the agents signed in on this machine")
+    init.add_argument("--dry-run", action="store_true", help="Print what would be written and write nothing")
+    init.set_defaults(handler=_run)
     collect = commands.add_parser("collect", help="Collect quota without making model calls")
     collect.add_argument("--only", help="Select a collector name or type")
     collect.add_argument("--force", action="store_true",
@@ -164,6 +167,12 @@ def _run(args: argparse.Namespace) -> int:
 
         return run_command(args, (args.state or _local_state()).expanduser() / "controller.sqlite", utc_now)
     try:
+        if command == "init":
+            from corral.quota.init import init
+
+            if args.config is not None:
+                raise QuotaError("init writes only your own configuration and takes no --config")
+            return init(dry_run=args.dry_run)
         if command in {"outcome", "runs"}:  # These read only the Store, so they need no configuration.
             store = _store(args)
             if command == "outcome":

@@ -112,23 +112,30 @@ uv tool install "corral[all] @ git+https://github.com/dnlrshv/corral"           
 
 ### Route
 
-Put `quota_file: quota.yaml` in `~/.config/corral/corral.yaml` and copy the sample
-`quota.yaml` from the [routing guide](docs/quota.md#1-set-up) beside it. Then, in a git
-checkout with an `origin` remote:
+With your coding agents installed and signed in:
 
 ```bash
-C=~/.config/corral/corral.yaml
-chmod 600 "$C" ~/.config/corral/quota.yaml
-RESET=$(python3 -c "from datetime import *; print((datetime.now(timezone.utc) + timedelta(days=3)).isoformat())")
-corral quota check --config "$C"
-corral quota record pool-a acct-a:weekly 20 --resets-at "$RESET" --config "$C"
-corral quota record pool-b acct-b:weekly 70 --resets-at "$RESET" --config "$C"
-corral quota advise --role review --config "$C"
-corral quota run --config "$C" --role review --dry-run -- "Review the last commit"
+corral quota init       # finds your Claude Code, Codex and Antigravity logins
+corral quota collect    # reads their limits, without model calls
+corral quota advise
+corral quota run --dry-run -- "Review the last commit"   # in a git checkout with an origin remote
 ```
 
-The sample uses invented accounts and `cat` instead of an agent, so you can try it safely.
-Then follow [a real setup](docs/quota.md#a-real-setup) with a personal and a work login.
+`init` writes `~/.config/corral/quota.yaml` and never replaces an existing one. Use
+`corral quota init --dry-run` to see the file first. [A real setup](docs/quota.md#a-real-setup)
+explains it and shows how to add a work login.
+
+To try it without an account, save the two sample files from the
+[routing guide](docs/quota.md#without-an-account) in an empty directory. They use invented
+accounts and `cat` instead of an agent. Then, in that directory:
+
+```bash
+chmod 600 corral.yaml quota.yaml
+RESET=$(python3 -c "from datetime import *; print((datetime.now(timezone.utc) + timedelta(days=3)).isoformat())")
+corral quota record pool-a acct-a:weekly 20 --resets-at "$RESET" --config corral.yaml
+corral quota record pool-b acct-b:weekly 70 --resets-at "$RESET" --config corral.yaml
+corral quota advise --config corral.yaml
+```
 
 ### Brief
 
@@ -164,6 +171,7 @@ for a reminder before surface edits and telemetry at session end. The
 
 | Command | Module | What it does |
 | --- | --- | --- |
+| `corral quota init` | Route | Write a setup for the agents signed in on this machine |
 | `corral quota collect`, `record`, `snapshot` | Route | Read and show quota usage |
 | `corral quota advise` | Route | Rank pools for the next task |
 | `corral quota run` | Route | Run a task on the chosen pool |

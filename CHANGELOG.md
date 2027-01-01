@@ -7,6 +7,7 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Added
 
+- `corral quota init` finds the Claude Code, Codex and Antigravity logins on this machine and writes a working `corral.yaml` and `quota.yaml`. It never changes an existing file; `--dry-run` only prints.
 - [Security model](docs/SECURITY.md) and `AGENTS.md` with the principles for changing Corral. [Rules](docs/rules.md) says which layer a principle belongs in.
 - `corral quota run --model NAME` restricts routing to pools that list the model in `launch.models`. Each pool uses its configured default for ordinary jobs.
 - Mapping entries `{pattern, constraint}` in `launch.refusal_patterns`: when an early refusal matches, the pool-local cooldown lasts until that constraint's `resets_at` from the newest stored reading that has one (including stale readings), bounded to the window length and never shorter than `cooldown_minutes`.

@@ -36,7 +36,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install corral
-        run: pip install .
+        run: python -m pip install "corral[improve] @ git+https://github.com/<owner>/corral@<pinned-sha>"
 
       - name: Capture expected base SHA (single-writer guard)
         id: base

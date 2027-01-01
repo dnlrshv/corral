@@ -1,7 +1,7 @@
 """Agent-memory schema, loader, and `corral memory validate` tests.
 
 Schema-validation cases skip cleanly when the optional ``jsonschema`` extra
-(``corral[memory]``) is not installed; loader and schema-data checks always
+(included in Brief and Improve) is not installed; loader and schema-data checks always
 run.
 """
 

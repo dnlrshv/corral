@@ -2,14 +2,14 @@
 
 This demo is a dependency-free Python package with cross-module calls, a tiny `pipeline.yaml` loader, SQL strings, file I/O, and a pipeline-manifest declaration. It is small enough to inspect directly while exercising the real code-map, lineage, hook, preflight, and governance commands.
 
-Run from `examples/demo/`. The captured session below used the repository virtual environment:
+Install `corral[brief]` and run from `examples/demo/`. Skip the `PATH` adjustment if `corral` is already on your `PATH`.
 
 ```bash
 cd examples/demo
 export PATH="../../.venv/bin:$PATH"
 ```
 
-With corral installed normally, no `PATH` adjustment is needed. For configuration details, see the [adoption guide](../../docs/adoption.md); for the policy commands, see [governance](../../docs/governance.md).
+For configuration details, see the [adoption guide](../../docs/adoption.md); for the policy commands, see [governance](../../docs/governance.md).
 
 ## 1. Build the structural map
 
@@ -69,13 +69,13 @@ Magic-number lint: no constants module configured; constants-membership checks s
 
 ## 5. Render a no-auth preflight brief
 
-The captured command explicitly removed all three supported preflight credential variables. The warning detail can differ when the optional SDK is absent, but the fallback brief fields are deterministic for the same task, surfaces, and Git revision.
+Without preflight credentials, Corral prints a notice and writes a deterministic fallback brief. The `preflight_error` value depends on the SDK and is omitted from this excerpt.
 
 ```console
 $ env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
     corral preflight --task \
     'Change acme_pipeline/queries.py to add a curated-orders status filter'
-::warning::Preflight LLM failed; using fallback: TypeError: "Could not resolve authentication method. Expected one of api_key, auth_token, or credentials to be set. Or for one of the `X-Api-Key` or `Authorization` headers to be explicitly omitted"
+::notice::Preflight LLM authentication is not configured; using deterministic fallback.
 # preflight_fingerprint: f81602346ef0
 agent_gotchas: []
 cross_cutting_concerns:
@@ -89,9 +89,6 @@ files_to_read_only:
 files_to_touch: []
 invariants_to_preserve:
 - Preserve high-risk surface controls and production safety rules.
-preflight_error: 'TypeError: "Could not resolve authentication method. Expected one
-  of api_key, auth_token, or credentials to be set. Or for one of the `X-Api-Key`
-  or `Authorization` headers to be explicitly omitted"'
 preflight_status: fallback
 recent_related_prs: []
 surfaces_in_scope:

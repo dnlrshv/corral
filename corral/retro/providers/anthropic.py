@@ -52,7 +52,7 @@ class AnthropicSeatRunner(SeatRunner):
             return availability(
                 seat,
                 SeatStatus.UNAVAILABLE,
-                "anthropic package is not installed; install corral[preflight]",
+                "anthropic package is missing. Install corral[improve] using the README quickstart.",
             )
         except Exception as exc:
             return availability(seat, SeatStatus.UNAVAILABLE, f"SDK probe failed: {exc}")

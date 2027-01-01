@@ -27,7 +27,7 @@ Frontmatter, code, comments and link destinations are masked for prose checks. R
 | retired-model-id | retired error; deprecated warning | same | A pin to a model in the packaged retirement table |
 | thinking-scaffold | warning | error | `Think step by step` |
 | word-cap | warning | warning | `at most 50 words` |
-| history-narrative | info; dated state warning | error | `As of 2026-08-23`, `(#123)` |
+| history-narrative | info; dated state warning | error | `As of 2027-08-23`, `(#123)` |
 | migration-relative | warning; historical sub-patterns info | error | `no longer`, `previously` |
 | grader-vocabulary | warning | error | `You will be graded on precision` |
 | dead-path | import/link error; code/shell warning | warning | `@docs/missing.md` |
@@ -172,6 +172,13 @@ pre-commit run --all-files
 The hook passes staged filenames and keeps `--only-configured` in its entry, so overriding args retains instruction-file filtering. A staged run cannot notice a deleted file referenced by an unchanged instruction file. Run the full lint without paths in CI as well:
 
 ```yaml
-- run: python -m pip install "corral[memory] @ git+https://github.com/<owner>/corral@<pinned-sha>"
+- run: python -m pip install "corral @ git+https://github.com/<owner>/corral@<pinned-sha>"
 - run: corral instructions lint --json > instructions-lint.json; status=$?; cat instructions-lint.json; exit $status
 ```
+
+### Sync pointers and skills
+
+Preview with `corral instructions sync --dry-run` or check drift with
+`corral instructions sync --check`. Running without either flag updates repository
+pointers and skill mirrors configured under `instructions.sync`. Skills default to
+copy mode and can use relative symlinks. `--prune` removes Corral-owned extras and orphans.

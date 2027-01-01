@@ -1,9 +1,29 @@
 # Corral
 
-Corral is a toolkit for teams whose code is written by many AI coding agents at once. It
-picks which AI subscription should take the next task, gives each agent a short brief
-instead of the whole repository, and changes agent instructions only on evidence and
-with human approval.
+**Use all the AI subscriptions you already have, and waste less of their quota.**
+
+Corral picks which of your coding agents should take the next task. It reads how much of
+each limit is used and when it resets, for Claude Code, Codex, Antigravity and Alibaba's
+token plans. Then it sends work to quota that would otherwise expire, and away from
+accounts that would run dry.
+
+A typical case: you have a personal subscription and your company gave you another one.
+Each has its own limits, and you end up guessing which one to use. Corral keeps track and
+starts the task for you:
+
+```console
+$ corral quota advise --role review
+Quota advice (separated mode, 10:05 UTC, valid until 10:35 UTC) for review/work:
+1. pool-b: ~83% of work. weekly resets in 24.0h with 30% left; on pace to leave ~18%.
+2. pool-a: ~17% of work. weekly resets in 5.0d with 80% left; on pace to leave ~30%.
+Nothing blocked.
+
+$ corral quota run --role review -- "Review the last commit"
+```
+
+Optional modules help agents waste less of that quota: a map of the code, short task
+briefs, and instructions that improve on evidence. Everything works across providers, so your
+setup is not tied to one of them.
 
 ## Why I built it
 
@@ -12,83 +32,109 @@ platform for LPs, and most of its code is written by AI coding agents working in
 on one repository. I use the same approach on a market-analysis and signals system of my
 own, which has run more than 10,000 agent sessions over six months.
 
-The hard part was never getting an agent to write code. It was what any growing team runs
-into, at agent speed. Agents loaded half the repository to change one line. They edited
-risky code without knowing it was risky. They repeated a mistake another agent had already
-fixed the week before. And the instructions grew by accretion until nobody could tell which
-rule mattered. In a product with real customers, every change has to be safe to ship.
+Two things kept getting in the way. One was quota: several subscriptions, each with its own
+limits and resets, and no good way to tell which one should take the next task. The other
+was what any growing team runs into, at agent speed. Agents loaded half the repository to
+change one line, edited risky code without knowing it was risky, and repeated a mistake
+another agent had fixed the week before. Corral is what I built to deal with both.
 
-Corral is the framework I built to deal with that. It gives every agent a map of the code,
-marks the areas where a change needs extra care, hands each task a short brief, remembers
-past mistakes, and lets the instructions improve only when there is evidence for a change
-and a human approves it.
+## Modules
 
-## Parts
+Quota routing is the core. The other modules are optional, and none needs another one's
+configuration or services.
 
-Corral has four groups. Each works on its own: none needs another group's configuration or
-services, so you can adopt one group and ignore the rest. All four ship in one package.
+| Module | What it does | Install | Maturity |
+| --- | --- | --- | --- |
+| **Route** | Picks the subscription or API for each task and runs it there | `corral` | In daily use |
+| **Brief** | Code map, task briefs and warnings before risky edits | `corral[brief]` | Early |
+| **Improve** | Session telemetry, a weekly retrospective and checks on instruction files | `corral[improve]` | Early |
+| **Managed execution** | A service that runs agents as tasks and verifies the results | included in `corral` | Experimental |
 
-**Route: quota-aware routing.** Spread work across your AI subscriptions and APIs. It
-aims to use quota before it resets and to keep any pool from running dry early.
+**Route**
 
-- Collection reads each limit's usage without model calls. Advice ranks the pools for the
-  next task. Run starts the task on the chosen pool with your own launch command.
-- Rules: with `run: {rules: personal}`, your personal rules go before each task; `all` also
-  adds repository rules.
-- Records keep one content-free record per attempt, with optional outcomes and token counts.
+- Collection reads configured limits without model calls. Advice ranks the accounts for
+  the next task. Run starts the task with your own launch command.
+- By default each account serves its own context first, such as `work` or `personal`, and
+  lends what it can spare. That is a preference. To keep a repository off an account
+  altogether, use that pool's `repositories` allow or deny list.
+- Your personal rules can go before each task, whichever provider runs it.
+- Records keep one content-free entry per attempt, with optional outcomes and token counts.
+- A [macOS menu-bar app](apps/macos/README.md), built from source, shows your quota and
+  manages the logins on that Mac.
 
-**Brief: context for each task.** Bound what an agent loads and make risky edits visible.
+**Brief**
 
 - The code map and lineage form a queryable graph of symbols, imports, calls, SQL, files,
   config and pipeline manifests.
-- Preflight writes a task brief: files, surfaces, invariants, tests and gotchas. Without
-  model access it falls back to a deterministic brief.
-- Surfaces and hooks: `surfaces.yaml` marks sensitive paths, and editor, commit and CI
-  checks flag edits to them.
-- Memory keeps schema-checked registries of gotchas and refinements.
+- Preflight writes a task brief: files, risky areas, invariants, tests and known gotchas.
+  Without model access it falls back to a deterministic brief.
+- `surfaces.yaml` marks sensitive paths, and editor, commit and CI checks flag edits to them.
 
-**Improve: instructions that change on evidence.**
+**Improve**
 
-- Telemetry captures sessions (fail-soft), rolls them up weekly and records CI outcomes.
-- The weekly retro mines that evidence, drafts candidates, and has a model from another
-  provider verify them.
-- Governance keeps a rule registry and a proposal contract, replays retrieval, checks token
-  budgets and reports stale rules. Instruction changes stay human-reviewed.
-- Instruction tools sync and lint agent instruction files.
+- Telemetry captures sessions, rolls them up weekly and records CI outcomes.
+- The weekly retro looks for repeated mistakes, drafts a fix, and has a model from another
+  provider verify it. A human approves every instruction change.
+- Instruction tools sync and lint agent instruction files and report stale rules.
 
-**Managed execution (optional).** A controller, a service and clients run coding agents
-as tasks with verifiers and typed executor briefs. Rules: generic, repository and personal
-rules merge into each brief's constraints. See [managed execution](docs/managed-execution.md).
+**Managed execution** has a controller, a service and clients that run coding agents as
+tasks with verifiers and typed briefs. See [managed execution](docs/managed-execution.md).
+
+## Shared memory with Second Brain
+
+[Second Brain](https://github.com/pcristin/second-brain-mcp) is a good companion: a separate
+open-source memory server that keeps your notes and decisions in a local Markdown vault.
+Connect it to each agent over MCP, and whichever account Corral picks finds the same memory,
+so that it is not tied to one provider either. Corral needs no extra setup, and
+[one personal rule](docs/rules.md#shared-memory) tells every job to look there first.
+
+## Accounts and logins
+
+Corral starts each provider's own command-line tool with the login you already have. It does
+not create, share or resell accounts. To read usage, the Claude collector uses the login
+stored on your machine and sends it only to Anthropic. If you prefer, leave that collector
+out and [record readings by hand](docs/quota.md#2-collect-readings). Check that your
+provider's terms and your employer's rules fit how you use each account.
 
 ## Quickstart
 
-Install from a checkout (PyPI publication is pending). Add extras for graph queries
-(`query`), model-backed preflight (`preflight`) and JSON Schema validation (`memory`):
+Corral needs Python 3.10 or later and is installed from GitHub (not on PyPI yet). Pick the
+modules you want:
 
 ```bash
-pip install -e .
-pip install -e '.[query,preflight,memory]'   # optional
+uv tool install "corral @ git+https://github.com/dnlrshv/corral"                  # Route
+uv tool install "corral[brief] @ git+https://github.com/dnlrshv/corral"           # Route and Brief
+uv tool install "corral[brief,improve] @ git+https://github.com/dnlrshv/corral"   # two modules
+uv tool install "corral[all] @ git+https://github.com/dnlrshv/corral"             # everything
 ```
+
+`pip install` takes the same names.
 
 ### Route
 
-Put `quota_file: quota.yaml` in `~/.config/corral/corral.yaml` and copy the linked
-sample `quota.yaml` verbatim beside it ([full example](docs/quota.md#1-set-up)). Then,
-in a git checkout with an `origin` remote:
+Put `quota_file: quota.yaml` in `~/.config/corral/corral.yaml` and copy the sample
+`quota.yaml` from the [routing guide](docs/quota.md#1-set-up) beside it. Then, in a git
+checkout with an `origin` remote:
 
 ```bash
 C=~/.config/corral/corral.yaml
+chmod 600 "$C" ~/.config/corral/quota.yaml
+RESET=$(python3 -c "from datetime import *; print((datetime.now(timezone.utc) + timedelta(days=3)).isoformat())")
 corral quota check --config "$C"
-corral quota record pool-a acct-a:weekly 20 --resets-at 2026-12-22T08:00:00Z --config "$C"
+corral quota record pool-a acct-a:weekly 20 --resets-at "$RESET" --config "$C"
+corral quota record pool-b acct-b:weekly 70 --resets-at "$RESET" --config "$C"
 corral quota advise --role review --config "$C"
 corral quota run --config "$C" --role review --dry-run -- "Review the last commit"
 ```
+
+The sample uses invented accounts and `cat` instead of an agent, so you can try it safely.
+Then follow [a real setup](docs/quota.md#a-real-setup) with a personal and a work login.
 
 ### Brief
 
 In the repository, create `corral.yaml` with `codemap: {scan_dirs: [src]}`, and copy
 [`surfaces.example.yaml`](surfaces.example.yaml) to `surfaces.yaml` with your own risky
-paths. Then (the `query` extra is needed for `codemap query`):
+paths. Then, with the `brief` module installed:
 
 ```bash
 corral codemap build
@@ -116,7 +162,7 @@ for a reminder before surface edits and telemetry at session end. The
 
 ## Commands
 
-| Command | Group | What it does |
+| Command | Module | What it does |
 | --- | --- | --- |
 | `corral quota collect`, `record`, `snapshot` | Route | Read and show quota usage |
 | `corral quota advise` | Route | Rank pools for the next task |

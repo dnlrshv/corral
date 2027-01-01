@@ -6,8 +6,8 @@
 
 schema_version: 1
 seats:
-  # Anthropic Messages API through the optional dependency already supplied by
-  # `pip install corral[preflight]`.
+  # The Anthropic Messages API uses the SDK in `corral[improve]`.
+  # See the README quickstart for installation.
   retro-drafter:
     provider: vendor-a
     model: model-id

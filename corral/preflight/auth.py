@@ -15,7 +15,7 @@ variables already present in the environment.
 
 The ``anthropic`` SDK is imported lazily inside the call helper so that
 importing this module — and running the deterministic fallback brief — works
-without the ``corral[preflight]`` extra installed.
+without the ``corral[brief]`` extra installed.
 """
 
 from __future__ import annotations

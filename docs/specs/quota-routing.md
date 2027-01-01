@@ -86,15 +86,15 @@ One observation per pool per collection run:
 ```json
 {
   "schema_version": 1,
-  "observed_at": "2026-12-05T21:00:00Z",
+  "observed_at": "2027-07-05T21:00:00Z",
   "collector": "codex-app-server",
   "pool": "pool-b",
   "kind": "subscription",
   "confidence": "live",
   "diagnostic": null,
   "constraints": [
-    {"id": "acct-b:5h", "pct_used": 41.0, "resets_at": "2026-12-05T23:10:00Z", "window_minutes": 300},
-    {"id": "acct-b:weekly", "pct_used": 12.5, "resets_at": "2026-12-11T08:00:00Z", "window_minutes": 10080,
+    {"id": "acct-b:5h", "pct_used": 41.0, "resets_at": "2027-07-05T23:10:00Z", "window_minutes": 300},
+    {"id": "acct-b:weekly", "pct_used": 12.5, "resets_at": "2027-07-11T08:00:00Z", "window_minutes": 10080,
      "provider_exhausted": false}
   ],
   "balance": null
@@ -475,11 +475,9 @@ stated otherwise. Values are after the soft clip (`m'` ≈ `m` for `m` near 1).
 
 ## 13. Pooled mode and delegation
 
-The design so far keeps accounts separate per context: an account is borrowed only for
-capacity its home work will not use (6.4). Some users want the opposite: one orchestrating
-agent, any repository, with every subscription treated as one pool of capacity. Pooled mode is
-an **alternative** to that behaviour, chosen in configuration. The separated behaviour stays
-the default, and nothing in sections 1–12 changes for users who do not opt in.
+Separated mode prefers an account's home contexts. It borrows surplus capacity or
+borrows without surplus when no eligible home pool is available (6.4). Pooled mode
+treats every account as home. Pool repository rules enforce access in both modes (13.2).
 
 ### 13.1 Mode
 
@@ -499,7 +497,6 @@ contexts:
   - refusals and provider-confirmed exhaustion;
   - metered overflow, pins, and role preferences and eligibility.
 
-  Pooled mode removes the account boundary, not the quality boundary.
 - `mode_by_repository` overrides the global mode per repository. The request's repository and
   context are resolved as in section 3.
 - Advice output reports the effective `mode`.

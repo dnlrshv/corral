@@ -30,7 +30,7 @@ seats:
 export CORRAL_DRAFTER_API_KEY='…'
 ```
 
-`anthropic-sdk` uses the optional `anthropic` dependency supplied by `corral[preflight]`. The probe is local: it checks that `auth_env` is configured and set and that the SDK imports. It does not generate text. Completion creates an Anthropic client with only the explicitly read token and the configured timeout, then sends one user message with the requested output budget. The adapter does not allow the SDK to discover ambient standard credential variables when the named credential is absent.
+`anthropic-sdk` uses the optional `anthropic` dependency supplied by `corral[improve]`. The probe is local: it checks that `auth_env` is configured and set and that the SDK imports. It does not generate text. Completion creates an Anthropic client with only the explicitly read token and the configured timeout, then sends one user message with the requested output budget. The adapter does not allow the SDK to discover ambient standard credential variables when the named credential is absent.
 
 `options.max_tokens` overrides `retro.max_tokens` for this seat. Set a positive integer within the model's output ceiling; corral does not know model ceilings, so a provider rejection is reported as an error.
 
@@ -58,7 +58,7 @@ export CORRAL_VERIFIER_API_KEY='…'
 export CORRAL_VERIFIER_BASE_URL='https://provider.example/v1'
 ```
 
-This adapter uses the Python standard library. `options.base_url_env` is required, and `options.protocol` must be `chat-completions` or `responses`. The adapter appends `/chat/completions` or `/responses` unless the configured URL already ends with that suffix. Probe checks only the named base URL and credential variables. Completion sends a bearer token, model, prompt, timeout, and adapter-appropriate output-token field; it accepts the corresponding response shape.
+This adapter uses the Python standard library. `options.base_url_env` is required, and `options.protocol` must be `chat-completions` or `responses`. The adapter appends `/chat/completions` or `/responses` unless the configured URL already ends with that suffix. Probe checks only the named base URL and credential variables. Completion sends a bearer token, model, prompt, timeout, and adapter-appropriate output-token field; it accepts the corresponding response shape. Use the final endpoint URL. The adapter refuses redirects.
 
 `options.max_tokens` overrides `retro.max_tokens` for endpoints with a smaller output ceiling. It applies to both supported protocols.
 

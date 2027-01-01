@@ -719,20 +719,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_COMMAND_EXTRAS = {
+    "codemap": "brief",
+    "lineage": "brief",
+    "preflight": "brief",
+    "telemetry": "improve",
+    "retro": "improve",
+    "governance": "improve",
+}
+
+
+def _run(handler, args, command: str) -> int:
+    try:
+        return handler(args)
+    except ModuleNotFoundError as exc:
+        extra = _COMMAND_EXTRAS.get(command)
+        if extra is None or exc.name not in {"pyarrow", "networkx"}:
+            raise
+        print(f"corral: this command needs {exc.name}. Install corral[{extra}] "
+              "using the README quickstart.", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # `corral codemap query` delegates to the query CLI, which owns its own
     # richer argument parser. Hand it the remainder verbatim — argparse
     # REMAINDER cannot swallow leading ``--option`` tokens.
     if argv[:2] == ["codemap", "query"]:
-        return _cmd_codemap_query_simple(argv[2:])
+        return _run(_cmd_codemap_query_simple, argv[2:], "codemap")
     parser = build_parser()
     args = parser.parse_args(argv)
     handler = getattr(args, "handler", None)
     if handler is None:
         parser.print_help()
         return 1
-    return handler(args)
+    return _run(handler, args, args.command)
 
 
 if __name__ == "__main__":

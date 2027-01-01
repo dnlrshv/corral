@@ -9,7 +9,7 @@ Two schemas ship as package data:
   written by retrospective tooling; a ledger file is either a single record
   object or a JSON array of records.
 
-Validation uses the ``jsonschema`` package (``corral[memory]`` extra). The
+Validation uses the ``jsonschema`` package included in Brief and Improve. The
 loader itself stays stdlib-only so brief generation never needs the extra.
 """
 
@@ -25,7 +25,7 @@ REFINEMENTS_SCHEMA_NAME = "refinements.schema.json"
 
 
 class MissingOptionalDependencyError(RuntimeError):
-    """Raised when schema validation needs the ``corral[memory]`` extra."""
+    """Raised when schema validation needs jsonschema."""
 
 
 def schema_path(name: str) -> Path:
@@ -61,8 +61,8 @@ def _validator(schema: dict[str, Any]) -> Any:
         from jsonschema import Draft202012Validator
     except ImportError as exc:
         raise MissingOptionalDependencyError(
-            "schema validation requires the jsonschema package; "
-            "install it with: pip install 'corral[memory]'"
+            "schema validation requires jsonschema. Install corral[brief] or "
+            "corral[improve] using the README quickstart."
         ) from exc
     return Draft202012Validator(schema)
 

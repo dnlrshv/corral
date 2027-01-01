@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -161,3 +162,25 @@ def test_instructions_sync_is_registered(capsys):
         main(['instructions', 'sync', '--help'])
     assert exc.value.code == 0
     assert '--scope' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "package", "import_prefix", "extra"),
+    [
+        (["codemap", "build"], "pyarrow", "corral.codemap.build", "brief"),
+        (["codemap", "query", "impact", "example"], "networkx", None, "brief"),
+        (["telemetry", "rollup"], "pyarrow", "corral.telemetry.rollup", "improve"),
+    ],
+)
+def test_missing_optional_package_names_the_module(
+    argv, package, import_prefix, extra, monkeypatch, capsys,
+) -> None:
+    for name in list(sys.modules):
+        if import_prefix is not None and name.startswith(import_prefix):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, package, None)
+    assert main(argv) == 1
+    assert capsys.readouterr().err == (
+        f"corral: this command needs {package}. Install corral[{extra}] "
+        "using the README quickstart.\n"
+    )

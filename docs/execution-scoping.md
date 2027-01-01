@@ -41,7 +41,7 @@ Every seat process drops credential-shaped environment names, including token,
 API key, secret, password, AWS, Anthropic and OpenAI names. A native route forwards
 only names listed in its `credential_env`; the controller must provide their values
 through its private credential configuration. Deterministic workers and verifiers
-have no route credential allowance. Run `corral-service validate` to check route
+have no route credential allowance. Run `corral-service --config <service-config> validate` to check route
 declarations and packet limits; it warns when a write-capable route has no scope.
 
 Native workers and native test verifiers require a demonstrated macOS Seatbelt

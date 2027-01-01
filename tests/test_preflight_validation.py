@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,15 @@ def test_recognized_modules_derived_from_code_map_artifacts(tmp_path: Path) -> N
 
 def test_recognized_modules_missing_artifacts(tmp_path: Path) -> None:
     assert recognized_modules_from_code_map(tmp_path / "nope") == frozenset()
+
+
+def test_recognized_modules_without_pyarrow_warns_once(tmp_path: Path, monkeypatch, capsys) -> None:
+    for name in ("symbols.parquet", "imports.parquet"):
+        (tmp_path / name).touch()
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+
+    assert recognized_modules_from_code_map(tmp_path) == frozenset()
+    assert capsys.readouterr().err.count("Install corral[brief]") == 1
 
 
 def test_fallback_brief_uses_mentioned_paths_for_gotcha_matching(tmp_path: Path) -> None:

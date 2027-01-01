@@ -30,7 +30,7 @@ seats:
 export CORRAL_DRAFTER_API_KEY='…'
 ```
 
-`anthropic-sdk` uses the optional `anthropic` dependency supplied by `corral[improve]`. The probe is local: it checks that `auth_env` is configured and set and that the SDK imports. It does not generate text. Completion creates an Anthropic client with only the explicitly read token and the configured timeout, then sends one user message with the requested output budget. The adapter does not allow the SDK to discover ambient standard credential variables when the named credential is absent.
+`anthropic-sdk` uses the optional `anthropic` dependency supplied by `corral-ai[improve]`. The probe is local: it checks that `auth_env` is configured and set and that the SDK imports. It does not generate text. Completion creates an Anthropic client with only the explicitly read token and the configured timeout, then sends one user message with the requested output budget. The adapter does not allow the SDK to discover ambient standard credential variables when the named credential is absent.
 
 `options.max_tokens` overrides `retro.max_tokens` for this seat. Set a positive integer within the model's output ceiling; corral does not know model ceilings, so a provider rejection is reported as an error.
 

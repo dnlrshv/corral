@@ -12,6 +12,7 @@ Release tags are annotated `vX.Y.Z` tags on the merge commit. The tag and GitHub
 2. Refresh `corral/instructions/data/model_ids.yaml` against the provider deprecation data and update `as_of`, because every model finding reports the snapshot date. Bump the package version in both files, and bump protocol or store schema versions when their contracts change. Run the version commands and tests.
 3. Merge only after required CI is green. Record the exact merge commit SHA.
 4. Create an annotated tag `vX.Y.Z` on that merge commit and publish it. Create a GitHub release for the tag with the corresponding CHANGELOG section as its body.
-5. Notify consumers by opening a pickup issue in each registered consumer repository. Include the tag, SHA, protocol minimum, Consumer action, and a link to [the upgrade procedure](upgrading.md).
+5. Publishing the GitHub release starts `.github/workflows/publish.yml`, which checks that the tag matches the package version and uploads `corral-ai` to PyPI through trusted publishing, so there is no token to store. Check the result with `uvx --from corral-ai==X.Y.Z corral version`. PyPI never accepts the same version twice: fix a bad release with a new version.
+6. Notify consumers by opening a pickup issue in each registered consumer repository. Include the tag, SHA, protocol minimum, Consumer action, and a link to [the upgrade procedure](upgrading.md).
 
 Never tag a pre-merge candidate or advertise a release before the tag and release exist.

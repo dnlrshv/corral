@@ -736,7 +736,7 @@ def _run(handler, args, command: str) -> int:
         extra = _COMMAND_EXTRAS.get(command)
         if extra is None or exc.name not in {"pyarrow", "networkx"}:
             raise
-        print(f"corral: this command needs {exc.name}. Install corral[{extra}] "
+        print(f"corral: this command needs {exc.name}. Install corral-ai[{extra}] "
               "using the README quickstart.", file=sys.stderr)
         return 1
 

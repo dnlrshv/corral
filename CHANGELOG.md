@@ -5,6 +5,12 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ## [Unreleased]
 
+### Consumer action
+
+- None.
+
+## [0.3.0] - 2027-01-01
+
 ### Added
 
 - `corral quota init` finds the Claude Code, Codex and Antigravity logins on this machine and writes a working `corral.yaml` and `quota.yaml`. It never changes an existing file; `--dry-run` only prints.
@@ -48,7 +54,8 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Changed
 
-- Optional modules are installed by name: `corral[brief]`, `corral[improve]` or `corral[all]`. The base package (quota routing and managed execution) no longer installs `pyarrow`. A command whose module is missing says which one to install. `query`, `preflight` and `memory` still work.
+- The package is published on PyPI as `corral-ai`, because PyPI refuses `corral` as too similar to an existing project. The command, the Python import and the repository are still called `corral`.
+- Optional modules are installed by name: `corral-ai[brief]`, `corral-ai[improve]` or `corral-ai[all]`. The base package (quota routing and managed execution) no longer installs `pyarrow`. A command whose module is missing says which one to install. `query`, `preflight` and `memory` still work.
 - The README leads with quota routing and describes the other parts as optional modules. Quota collection, advice, aggregation, pooled mode and `run` remain opt-in.
 - Run records are kept for 60 days instead of the newest 5,000. Routing reservations and `corral quota assign` records, which were never deleted, are now removed after 60 days too. Finishing a job reads its record faster when there are many.
 - `corral quota collect` uses only your own configuration or `--config PATH`, never a `corral.yaml` found in the current directory or its ancestors, because a command collector there could run anything.
@@ -57,7 +64,7 @@ Every release section must include a `### Consumer action` subsection, even when
 - A refused or truncated preflight response falls back to the deterministic brief without a second call, with `fallback_reason` `llm_refused` or `llm_truncated`.
 - The default `preflight.max_tokens` is 16000 (was 1500), because thinking counts toward the limit.
 - Preflight requests the brief with structured outputs (`output_config.format`, a JSON schema) and writes the same YAML brief file from the parsed result. The prompt no longer dictates YAML formatting, and the one-shot retry that replayed an invalid reply is removed: an invalid response falls back to the deterministic brief after one call.
-- Preflight's SDK requires `anthropic>=0.88`, supplied by `corral[brief]`.
+- Preflight's SDK requires `anthropic>=0.88`, supplied by `corral-ai[brief]`.
 - The default preflight model is `claude-haiku-5-5` (was `claude-haiku-4-5-20251001`), sent with `effort: low`.
 - Retro prompts ask for one plain rule sentence with its reason and no longer describe scoring; prompts state the configured evidence floor.
 - Proposal rule lines render as `- <statement>`; `modality` is kept in the registry only.
@@ -73,7 +80,8 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ### Consumer action
 
-- Install `corral[brief]` for code maps, lineage and preflight, or `corral[improve]` for telemetry, the retrospective and governance staleness. A plain `corral` install no longer includes `pyarrow`.
+- Uninstall `corral` before you install `corral-ai`, because both provide the same commands. In requirement lines such as `corral @ git+https://…`, change the name to `corral-ai`.
+- Install `corral-ai[brief]` for code maps, lineage and preflight, or `corral-ai[improve]` for telemetry, the retrospective and governance staleness. A plain `corral-ai` install no longer includes `pyarrow`.
 - If you ran `corral quota collect` from a directory with its own `corral.yaml`, pass `--config PATH` or move the file to `~/.config/corral/`.
 - Repositories that set `preflight.max_tokens` explicitly to a small value should raise it before moving to a thinking model. Telemetry consumers that enumerate `fallback_reason` values should accept `llm_refused` and `llm_truncated`.
 - Upgrade the `anthropic` package in environments that use Preflight. A `preflight.model` override must name a model that supports structured outputs. Code that imported the internal preflight retry module or YAML parser must switch to `corral.preflight.contract`.

@@ -134,7 +134,7 @@ def test_recognized_modules_without_pyarrow_warns_once(tmp_path: Path, monkeypat
     monkeypatch.setitem(sys.modules, "pyarrow", None)
 
     assert recognized_modules_from_code_map(tmp_path) == frozenset()
-    assert capsys.readouterr().err.count("Install corral[brief]") == 1
+    assert capsys.readouterr().err.count("Install corral-ai[brief]") == 1
 
 
 def test_fallback_brief_uses_mentioned_paths_for_gotcha_matching(tmp_path: Path) -> None:

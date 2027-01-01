@@ -37,7 +37,7 @@ def _nx() -> type[nx]:  # type: ignore[valid-type]
         if exc.name != "networkx":
             raise
         raise ModuleNotFoundError(
-            "codemap query requires networkx. Install corral[brief] using the README quickstart.",
+            "codemap query requires networkx. Install corral-ai[brief] using the README quickstart.",
             name="networkx",
         ) from exc
 

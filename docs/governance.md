@@ -123,7 +123,7 @@ The two-window retain/demote design adds hysteresis: recent activity protects a 
 
 Surface selectors resolve through one `surfaces.yaml` mapping for both session matching and high-risk exemptions. Unknown surface IDs fail closed. If `governance.staleness.demote_target_glob` or `governance.reviewer` is absent, the report withholds an actionable demotion proposal rather than inventing a destination or reviewer. Even when configured, staleness renders a proposal for a follow-up—it does not move prose itself.
 
-Install `corral[improve]` for staleness reporting, then start with a dry run.
+Install `corral-ai[improve]` for staleness reporting, then start with a dry run.
 
 ```bash
 corral governance staleness --dry-run

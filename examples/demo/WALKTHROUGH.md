@@ -2,7 +2,7 @@
 
 This demo is a dependency-free Python package with cross-module calls, a tiny `pipeline.yaml` loader, SQL strings, file I/O, and a pipeline-manifest declaration. It is small enough to inspect directly while exercising the real code-map, lineage, hook, preflight, and governance commands.
 
-Install `corral[brief]` and run from `examples/demo/`. Skip the `PATH` adjustment if `corral` is already on your `PATH`.
+Install `corral-ai[brief]` and run from `examples/demo/`. Skip the `PATH` adjustment if `corral` is already on your `PATH`.
 
 ```bash
 cd examples/demo

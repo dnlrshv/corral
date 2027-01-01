@@ -3,8 +3,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "corral"
-version = "0.2.1"
+name = "corral-ai"
+version = "0.3.0"
 description = "Use all your AI coding subscriptions without wasting quota: picks the right account for each agent task. Optional code map, task briefs and instruction upkeep. Works across providers."
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,7 +22,7 @@ Documentation = "https://github.com/dnlrshv/corral/tree/main/docs"
 # Modules. Quota routing and managed execution need only the base package.
 brief = ["pyarrow>=14", "networkx>=3", "jsonschema>=4", "anthropic>=0.88", "python-dotenv"]
 improve = ["pyarrow>=14", "jsonschema>=4", "anthropic>=0.88"]
-all = ["corral[brief,improve]"]
+all = ["corral-ai[brief,improve]"]
 # Single features, kept for existing installs.
 query = ["pyarrow>=14", "networkx>=3"]
 preflight = ["pyarrow>=14", "anthropic>=0.88", "python-dotenv"]

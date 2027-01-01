@@ -172,7 +172,7 @@ pre-commit run --all-files
 The hook passes staged filenames and keeps `--only-configured` in its entry, so overriding args retains instruction-file filtering. A staged run cannot notice a deleted file referenced by an unchanged instruction file. Run the full lint without paths in CI as well:
 
 ```yaml
-- run: python -m pip install "corral @ git+https://github.com/<owner>/corral@<pinned-sha>"
+- run: python -m pip install "corral-ai @ git+https://github.com/<owner>/corral@<pinned-sha>"
 - run: corral instructions lint --json > instructions-lint.json; status=$?; cat instructions-lint.json; exit $status
 ```
 

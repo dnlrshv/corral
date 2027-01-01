@@ -56,7 +56,7 @@ def recognized_modules_from_code_map(code_map_dir: Path) -> frozenset[str]:
         except ImportError:
             print(
                 "preflight: could not load pyarrow to read code-map modules. "
-                "Install corral[brief] using the README quickstart.",
+                "Install corral-ai[brief] using the README quickstart.",
                 file=sys.stderr,
             )
             return frozenset()

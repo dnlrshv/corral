@@ -20,10 +20,10 @@ Words used below:
 
 ## 1. Set up
 
-Install Corral (Python 3.10 or later; it is not on PyPI yet):
+Install Corral (Python 3.10 or later). The package is `corral-ai`, the command `corral`:
 
 ```bash
-uv tool install "corral @ git+https://github.com/dnlrshv/corral"   # or pip install
+uv tool install corral-ai   # or pip install
 ```
 
 Quota routing needs no optional modules and no repository changes. With your agents

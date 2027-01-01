@@ -11,7 +11,7 @@ Zero candidates is a successful result when no repeated pattern clears the evide
 
 ## 1. Telemetry becomes evidence
 
-Install `corral[improve]` and set `GITHUB_REPOSITORY=owner/repository` before running the telemetry commands outside GitHub Actions.
+Install `corral-ai[improve]` and set `GITHUB_REPOSITORY=owner/repository` before running the telemetry commands outside GitHub Actions.
 
 The Claude Code `Stop` hook can invoke `corral-telemetry-capture`, which writes a fail-soft session record to the configured spool. The weekly rollup command collects session artifacts and writes `rollup_<week>.parquet` beneath `telemetry.rollup_output_dir`:
 

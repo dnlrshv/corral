@@ -82,7 +82,7 @@ findings:
 - path: bad/retired_ids.md
   check: retired-model-id
   line: 3
-  severity: warning
+  severity: error
 - path: bad/skills/bloated/SKILL.md
   check: trigger-bloat
   line: 2

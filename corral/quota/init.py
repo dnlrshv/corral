@@ -6,19 +6,28 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
-from corral.quota.collectors.transport import SECURITY_BIN, binary_ready, environment, local_status
+from corral.quota.collectors.base import CollectorError
+from corral.quota.collectors.transport import (
+    SECURITY_BIN, binary_ready, environment, local_output, local_status,
+)
 from corral.quota.config import parse_quota_config, user_config_path
+from corral.quota.run import RunError, current_worktree, resolve_executable, trusted_path_entries
 from corral.quota.schema import QuotaError, safe_alias
 
 GUIDE = "https://github.com/dnlrshv/corral/blob/main/docs/quota.md"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 _CHECK_TIMEOUT_S = 10.0
+# Each of these, if inherited, makes Claude Code use another login than the one measured.
+# `run` already removes ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN.
+_CLAUDE_STRIP = "ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR"
 _PLAIN_PATH = re.compile(r"~?/[A-Za-z0-9_./-]+")
 _HEADER = f"""\
 # Written by `corral quota init`. All settings: {GUIDE}
@@ -81,26 +90,49 @@ def _claude() -> list[Login]:
             continue
         service = KEYCHAIN_SERVICE
         if path != default:
-            service += "-" + hashlib.sha256(str(path).encode()).hexdigest()[:8]
-        if not (_keychain_has(service) if mac else credentials.is_file()):
+            # Claude Code hashes the NFC form, whatever form the file system returns.
+            service += "-" + hashlib.sha256(unicodedata.normalize("NFC", str(path)).encode()).hexdigest()[:8]
+        # The collector refuses a credential file that links out of its directory.
+        if not (_keychain_has(service) if mac else
+                credentials.is_file() and identity.is_relative_to(path.resolve())):
             continue
         seen.add(identity)
         source = f'keychain_service: "{service}"' if mac else f"config_dir: {_path(path)}"
         # Setting CLAUDE_CONFIG_DIR, even to ~/.claude, selects another Keychain entry. Removing it
         # keeps the default login the default when `run` is called from a custom login's session.
-        env = ("strip_env: [CLAUDE_CONFIG_DIR]" if path == default
-               else f"env: {{CLAUDE_CONFIG_DIR: {_path(path)}}}")
+        env = (f"strip_env: [CLAUDE_CONFIG_DIR, {_CLAUDE_STRIP}]" if path == default
+               else f"env: {{CLAUDE_CONFIG_DIR: {_path(path)}}}, strip_env: [{_CLAUDE_STRIP}]")
         found.append(Login(_pool_name(path, "claude", taken), f"{{type: claude-oauth-usage, {source}}}",
                            f"{{argv: [claude, -p], {env}}}"))
     return found
 
 
-def _codex() -> list[Login]:
+def _codex() -> list[Login] | str:
     path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
-    if not path.is_dir() or local_status(["codex", "login", "status"],
-                                         environment(extra={"CODEX_HOME": str(path)}), _CHECK_TIMEOUT_S) != 0:
+    if not path.is_dir():
         return []
-    return [Login(_pool_name(path, "codex", set()), f"{{type: codex-app-server, config_dir: {_path(path)}}}",
+    try:
+        worktree = current_worktree(Path.cwd())[0]
+    except RunError:
+        worktree = Path(os.devnull)  # Not in a checkout: nothing lies inside this path.
+    trusted = trusted_path_entries(os.environ.get("PATH", ""), worktree)
+    try:
+        binary = resolve_executable("codex", trusted, worktree)
+    except RunError:
+        return "installed, but not in a location that `corral quota run` trusts"
+    try:
+        # Codex reports its login on stderr. The text can hold part of an API key: never print it.
+        status = local_output([binary, "login", "status"],
+                              environment(extra={"CODEX_HOME": str(path), "PATH": os.pathsep.join(trusted)}),
+                              _CHECK_TIMEOUT_S, stderr=subprocess.STDOUT)
+    except CollectorError:
+        return []
+    if b"api key" in status.lower():
+        return "signed in with an API key, which has no subscription quota to route by (sign in with `codex login`)"
+    pool = _pool_name(path, "codex", set())
+    # Codex can report further buckets with windows of the same length, so the windows are named.
+    return [Login(pool, f"{{type: codex-app-server, config_dir: {_path(path)}, "
+                        f'windows: {{codex/5h: "{pool}:5h", codex/weekly: "{pool}:weekly"}}}}',
                   f'{{argv: [codex, exec, "-"], env: {{CODEX_HOME: {_path(path)}}}}}')]
 
 
@@ -162,7 +194,9 @@ def init(*, dry_run: bool) -> int:
     for label, binary, detect, sign_in in _AGENTS:
         if not binary_ready(binary):
             report.append(f"{label}: not found (`{binary}` is not on PATH)")
-        elif logins := detect():
+        elif isinstance(logins := detect(), str):
+            report.append(f"{label}: {logins}")
+        elif logins:
             found += logins
             report.append(f"{label}: found, pool{'s' * (len(logins) > 1)} "
                           f"{', '.join(login.pool for login in logins)}{logins[0].note}")

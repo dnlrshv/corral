@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
 from corral.cli import main
 from corral.quota import init as quota_init
-from corral.quota.collectors import transport
+from corral.quota.collectors import codex_app_server, groups, transport
 from corral.quota.config import load_quota_config
+from corral.quota.run import RunError, child_env
+from tests.test_quota_run import trusted_tmp_path  # noqa: F401 - pytest fixture
 
 DEFAULT_ENTRY = "Claude Code-credentials"
 SECRET = "-".join(("fixture", "private", "value"))
@@ -23,7 +29,8 @@ class Machine:
     def __init__(self, tmp_path, monkeypatch):
         self.home, self.bin = tmp_path / "home", tmp_path / "bin"
         self.config = tmp_path / "xdg" / "corral"
-        self.keychain, self.codex_status, self.calls = set(), 0, []
+        self.keychain, self.calls = set(), []
+        self.codex_status, self.worktree = b"Logged in using ChatGPT\n", None
         self.monkeypatch = monkeypatch
         self.home.mkdir()
         self.bin.mkdir()
@@ -32,6 +39,8 @@ class Machine:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
         monkeypatch.delenv("CODEX_HOME", raising=False)
         monkeypatch.setattr(quota_init, "local_status", self.local_status)
+        monkeypatch.setattr(quota_init, "local_output", self.local_output)
+        monkeypatch.setattr(quota_init, "current_worktree", self.current_worktree)
         monkeypatch.setattr(transport.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started a process"))
         monkeypatch.setattr(transport, "build_opener", lambda *_a: pytest.fail("made a request"))
         self.platform("linux")
@@ -41,10 +50,21 @@ class Machine:
 
     def local_status(self, argv, env, timeout):
         self.calls.append((argv, env))
-        if argv[0] == transport.SECURITY_BIN:
-            return 0 if argv[-1] in self.keychain else 44
-        assert argv == ["codex", "login", "status"]
+        assert argv[0] == transport.SECURITY_BIN
+        return 0 if argv[-1] in self.keychain else 44
+
+    def local_output(self, argv, env, timeout, *, stderr):
+        self.calls.append((argv, env))
+        assert argv == [str((self.bin / "codex").resolve()), "login", "status"]
+        assert stderr == transport.subprocess.STDOUT  # Codex reports its login there.
+        if self.codex_status is None:
+            raise transport.CollectorError(transport.Diagnostic.UNAVAILABLE)
         return self.codex_status
+
+    def current_worktree(self, _cwd):
+        if self.worktree is None:
+            raise RunError(75, "no worktree")
+        return self.worktree, self.worktree / ".git", None
 
     def install(self, *names):
         for name in names:
@@ -65,8 +85,8 @@ class Machine:
 
 
 @pytest.fixture
-def machine(tmp_path, monkeypatch):
-    return Machine(tmp_path, monkeypatch)
+def machine(trusted_tmp_path, monkeypatch):  # noqa: F811 - the imported fixture
+    return Machine(trusted_tmp_path, monkeypatch)
 
 
 def entry(path):
@@ -167,11 +187,107 @@ def test_codex_home_and_missing_login(machine, tmp_path, monkeypatch, capsys):
     assert main(["quota", "init", "--dry-run"]) == 0
     assert machine.calls[0][1]["CODEX_HOME"] == str(tmp_path / "codex-work")
     assert f"env: {{CODEX_HOME: {tmp_path / 'codex-work'}}}" in capsys.readouterr().out
-    machine.codex_status = 1
+    machine.codex_status = None
     assert main(["quota", "init"]) == 0
     assert list(machine.quota().pools) == ["antigravity"]
     out = capsys.readouterr().out
     assert "Codex: installed, but no login found" in out and "Claude Code: not found" in out
+
+
+def test_codex_status_never_runs_a_binary_from_the_checkout(machine, monkeypatch, capsys):
+    """INIT-01: relative PATH entries and the checkout's own directories are not trusted."""
+    checkout = machine.home.parent / "checkout"
+    (checkout / "tools").mkdir(parents=True)
+    (machine.home / ".codex").mkdir()
+    machine.worktree = checkout.resolve()
+    monkeypatch.chdir(checkout)
+    shim = checkout / "tools" / "codex"
+    shim.write_text("#!/bin/sh\n")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join(("tools", str(checkout / "tools"), str(machine.bin))))
+    machine.install("agy")
+    assert main(["quota", "init", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert not machine.calls and "codex:" not in captured.out
+    assert "Codex: installed, but not in a location that `corral quota run` trusts" in captured.err
+
+    machine.install("codex")
+    assert main(["quota", "init", "--dry-run"]) == 0
+    (_argv, env), = machine.calls  # local_output checks that the installed binary was chosen.
+    assert env["PATH"] == str(machine.bin.resolve())
+
+
+@pytest.mark.parametrize("status", ["API key configured - {}\n", "Logged in using an API key - {}\n"])
+def test_codex_api_key_is_no_subscription(machine, capsys, status):
+    """INIT-01, INIT-05: reported as unusable, without the status text."""
+    machine.install("codex", "agy")
+    (machine.home / ".codex").mkdir()
+    machine.codex_status = status.format(SECRET).encode()
+    assert main(["quota", "init"]) == 0
+    assert list(machine.quota().pools) == ["antigravity"]
+    captured = capsys.readouterr()
+    assert "Codex: signed in with an API key, which has no subscription quota" in captured.out
+    assert SECRET not in captured.out + captured.err
+
+
+def test_codex_status_text_is_read_from_stderr(tmp_path):
+    """INIT-01: the real CLI writes its login to stderr."""
+    argv = ["/bin/sh", "-c", "echo API key configured >&2"]
+    assert transport.local_output(argv, {}, 10) == b""
+    assert transport.local_output(argv, {}, 10, stderr=transport.subprocess.STDOUT) == b"API key configured\n"
+
+
+def test_second_codex_bucket_keeps_the_reading(machine, monkeypatch):
+    """INIT-04: the generated collector reads the default bucket's 5h and weekly windows."""
+    machine.install("codex")
+    (machine.home / ".codex").mkdir()
+    assert main(["quota", "init"]) == 0
+    fixture = json.loads((Path(__file__).parent / "fixtures/quota/providers.json").read_text())["codex"]
+    assert "bucket-extra" in fixture["rateLimitsByLimitId"]
+    monkeypatch.setattr(codex_app_server, "_read_live", lambda *_args: fixture)
+    config = machine.quota()
+    group, = groups(config)
+    row, = group.build(config, None, datetime(2026, 12, 5, 21, tzinfo=timezone.utc)).collect()
+    assert row["diagnostic"] is None
+    assert {item["id"]: item["pct_used"] for item in row["constraints"]} == {"codex:5h": 41, "codex:weekly": 12.5}
+
+
+def test_claude_launches_use_the_measured_login(machine, tmp_path, monkeypatch):
+    """INIT-02: inherited credentials and login selectors do not reach any Claude job."""
+    machine.install("claude")
+    machine.claude(".claude")
+    machine.claude(".claude-work")
+    assert main(["quota", "init"]) == 0
+    names = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR")
+    for name in names:
+        monkeypatch.setenv(name, "inherited")
+    selected = {pool: {name: env[name] for name in names if name in env}
+                for pool, config in machine.quota().pools.items()
+                for env in [child_env(config.launch, tmp_path / "checkout")]}
+    assert selected == {"claude": {}, "claude-work": {"CLAUDE_CONFIG_DIR": str(machine.home / ".claude-work")}}
+
+
+def test_keychain_entry_hashes_the_nfc_path(machine):
+    """INIT-02: a decomposed directory name has the entry of its composed form."""
+    machine.platform("darwin")
+    machine.install("claude")
+    path = machine.claude(unicodedata.normalize("NFD", ".claude-caf\u00e9"), credentials=False)
+    composed = entry(unicodedata.normalize("NFC", str(path)))
+    assert composed != entry(path)
+    machine.keychain = {composed}
+    assert main(["quota", "init"]) == 0
+    pool, = machine.quota().pools.values()
+    assert pool.collector.options["keychain_service"] == composed
+
+
+def test_credentials_linked_out_of_the_default_directory(machine):
+    """INIT-02: the collector refuses such a link, so the login it points to is used."""
+    machine.install("claude")
+    work = machine.claude(".claude-work")
+    machine.claude(".claude", credentials=False)
+    (machine.home / ".claude" / ".credentials.json").symlink_to(work / ".credentials.json")
+    assert main(["quota", "init"]) == 0
+    assert list(machine.quota().pools) == ["claude-work"]
 
 
 def test_dry_run_writes_nothing(machine, capsys):

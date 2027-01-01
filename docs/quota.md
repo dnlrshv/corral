@@ -146,31 +146,45 @@ pools:
     kind: subscription
     constraints: [claude-personal:5h, claude-personal:weekly]
     collector: {type: claude-oauth-usage, config_dir: ~/.claude-personal}
-    launch: {argv: [claude, -p], env: {CLAUDE_CONFIG_DIR: ~/.claude-personal}}
+    launch:
+      argv: [claude, -p]
+      env: {CLAUDE_CONFIG_DIR: ~/.claude-personal}
+      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR]
   claude-work:
     account: claude-work
     kind: subscription
     constraints: [claude-work:5h, claude-work:weekly]
     collector: {type: claude-oauth-usage, config_dir: ~/.claude-work}
-    launch: {argv: [claude, -p], env: {CLAUDE_CONFIG_DIR: ~/.claude-work}}
+    launch:
+      argv: [claude, -p]
+      env: {CLAUDE_CONFIG_DIR: ~/.claude-work}
+      strip_env: [ANTHROPIC_AUTH_TOKEN, CLAUDE_SECURESTORAGE_CONFIG_DIR]
     repositories: {allow: ["example-org/*"]}
   codex:
     account: codex
     kind: subscription
     constraints: [codex:5h, codex:weekly]
-    collector: {type: codex-app-server, config_dir: ~/.codex}
+    collector:
+      type: codex-app-server
+      config_dir: ~/.codex
+      windows: {codex/5h: "codex:5h", codex/weekly: "codex:weekly"}
     launch: {argv: [codex, exec, "-"], env: {CODEX_HOME: ~/.codex}}
 ```
 
 On macOS, Claude Code normally stores logins in Keychain, so `init` writes
 `keychain_service` instead of `config_dir`. The default login's entry is
 `Claude Code-credentials`. A custom directory's entry adds `-` and the first 8 hex digits of
-the SHA-256 of its absolute path. Keep the launch directories as shown.
+the SHA-256 of its absolute path in Unicode NFC form. Keep the launch directories as shown.
 
 The default login (`~/.claude`) must not set `CLAUDE_CONFIG_DIR`, because setting it selects
-another Keychain entry. Its pool has `strip_env: [CLAUDE_CONFIG_DIR]` instead, so that a job
-started from another login's session still uses the default one.
+another Keychain entry. Its pool has `CLAUDE_CONFIG_DIR` in `strip_env` instead, so that a job
+started from another login's session still uses the default one. Every Claude pool also removes
+`ANTHROPIC_AUTH_TOKEN` and `CLAUDE_SECURESTORAGE_CONFIG_DIR`, which would select another login.
 [Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management)
+
+`init` maps the windows of Codex's own limit (`codex/5h` and `codex/weekly`), because Codex can
+report further limits. A Codex signed in with an API key has no subscription quota, so `init`
+reports it and adds no pool.
 
 For Antigravity, `init` maps the Gemini group's windows (`gemini-5h` and `gemini-weekly`),
 because `agy` also reports a second group for other models. `agy` takes its prompt as an

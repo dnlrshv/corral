@@ -403,22 +403,27 @@ reference.
   directory that holds `.claude.json` and has its own login), Codex (`CODEX_HOME`, else
   `~/.codex`) and Antigravity (`agy`). An agent counts only if its command is on `PATH`.
   Checks are local: no model call, no provider request, no login started. `agy` has no local
-  login check, so the report says that its sign-in was not checked.
+  login check, so the report says that its sign-in was not checked. The Codex login check runs
+  only an executable that `run` would trust (section 13.2), with a `PATH` of trusted entries.
+  A Codex API-key login is reported as unusable for subscription routing and gets no pool.
 - **INIT-02 Claude logins.** On macOS a login is a Keychain entry: `Claude Code-credentials`
   for the default, with `-` and the first 8 hex digits of the SHA-256 of the absolute
-  directory path for a custom directory. `init` tests that the entry exists and never reads
-  the secret. Elsewhere a login is the directory's `.credentials.json`. Directories that are
-  the same login by symlink count once. The default login's launch never sets
-  `CLAUDE_CONFIG_DIR` and removes an inherited one.
+  directory path, in Unicode NFC form, for a custom directory. `init` tests that the entry
+  exists and never reads the secret. Elsewhere a login is the directory's
+  `.credentials.json`, unless that links out of the directory, which the collector refuses. Directories that are the same login by
+  symlink count once. The default login's launch never sets `CLAUDE_CONFIG_DIR` and removes an
+  inherited one. Every Claude launch removes `ANTHROPIC_AUTH_TOKEN` and
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`, which would select another login.
 - **INIT-03 Files.** It writes the user's `corral.yaml` (section 9) if missing and the quota
   file beside it, or where an existing `corral.yaml` points, both with mode `0600`. It never
   changes an existing file. If `corral.yaml` lacks `quota_file`, it prints the line to add. If
   the quota file exists, it prints the proposal to stdout, says so on stderr and exits 1.
   `--dry-run` prints and writes nothing. `--config` is refused.
 - **INIT-04 Content.** Pools are named after the login's directory, or numbered when that is
-  not a valid alias. All accounts get the context `personal`; a comment shows how to mark a
-  work account and limit its repositories. The file passes the validation of section 9 before
-  anything is written.
+  not a valid alias. The Codex collector maps only the windows of the `codex` bucket, so that
+  further buckets cannot make them ambiguous. All accounts get the context `personal`; a
+  comment shows how to mark a work account and limit its repositories. The file passes the
+  validation of section 9 before anything is written.
 - **INIT-05 Report.** One line per agent says what was or was not found, followed by the files
   and the next commands. It contains no email address, account ID or token. If nothing is
   found, it names the supported agents, writes nothing and exits 1.

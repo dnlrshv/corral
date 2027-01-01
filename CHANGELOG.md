@@ -5,6 +5,10 @@ Every release section must include a `### Consumer action` subsection, even when
 
 ## [Unreleased]
 
+### Added
+
+- Menu-bar app: a setting to show only the icon in the menu bar. By default it still shows the most urgent pool.
+
 ### Consumer action
 
 - None.

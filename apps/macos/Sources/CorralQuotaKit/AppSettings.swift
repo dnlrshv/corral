@@ -9,6 +9,8 @@ public struct AppSettings: Equatable, Sendable {
     public var configPath = ""
     /// Renew idle Claude logins (APP-23).
     public var keepsClaudeFresh = true
+    /// The menu bar shows the icon alone, without the most urgent pool (APP-1).
+    public var showsIconOnly = false
 
     public init() {}
 
@@ -17,6 +19,7 @@ public struct AppSettings: Equatable, Sendable {
         corralPath = defaults.string(forKey: "corralPath") ?? ""
         configPath = defaults.string(forKey: "configPath") ?? ""
         keepsClaudeFresh = defaults.object(forKey: "keepsClaudeFresh") as? Bool ?? true
+        showsIconOnly = defaults.bool(forKey: "showsIconOnly")
     }
 
     public func save(to defaults: UserDefaults) {
@@ -24,6 +27,7 @@ public struct AppSettings: Equatable, Sendable {
         defaults.set(corralPath, forKey: "corralPath")
         defaults.set(configPath, forKey: "configPath")
         defaults.set(keepsClaudeFresh, forKey: "keepsClaudeFresh")
+        defaults.set(showsIconOnly, forKey: "showsIconOnly")
     }
 
     /// The first thing to correct before saving, in words.

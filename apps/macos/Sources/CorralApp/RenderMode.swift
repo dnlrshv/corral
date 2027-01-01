@@ -107,14 +107,15 @@ private struct TitleStates: View {
             line("Green pools only", MenuTitle(rows: rows.filter { $0.color == .green }))
             line("Only pools that cannot take work", MenuTitle(rows: rows.filter { !$0.usable }))
             line("Aggregator unreachable", .unreachable)
+            line("All rows, icon only", MenuTitle(rows: rows), iconOnly: true)
         }
         .font(.system(size: 13))
         .padding(24)
     }
 
-    private func line(_ caption: String, _ title: MenuTitle) -> some View {
+    private func line(_ caption: String, _ title: MenuTitle, iconOnly: Bool = false) -> some View {
         HStack(spacing: 24) {
-            MenuTitleView(title: title)
+            MenuTitleView(title: title, iconOnly: iconOnly)
                 .frame(width: 240, height: 30, alignment: .trailing)
                 .padding(.horizontal, 12)
                 .card()

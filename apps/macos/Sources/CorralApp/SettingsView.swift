@@ -31,6 +31,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
+                Toggle("Show only the icon in the menu bar", isOn: $draft.showsIconOnly)
                 Toggle("Open at login", isOn: Binding(get: { login.isOn }, set: { login.set($0) }))
                 if let note = login.note { Text(note).font(.caption).foregroundStyle(.secondary) }
             }

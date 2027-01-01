@@ -21,6 +21,7 @@ struct SettingsAndCommandTests {
         var changed = settings(corral: "/opt/example/bin/corral", config: "/opt/example/quota.yaml")
         changed.aggregatorURL = "http://100.64.0.5:8787"
         changed.keepsClaudeFresh = false
+        changed.showsIconOnly = true
         changed.save(to: defaults)
         #expect(AppSettings(defaults: defaults) == changed)
     }
